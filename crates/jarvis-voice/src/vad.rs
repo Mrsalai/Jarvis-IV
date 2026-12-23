@@ -1,0 +1,328 @@
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+
+use crate::audio::rms_level;
+use crate::config::VadConfig;
+use anyhow::Result;
+use ort::session::Session;
+use ort::value::Tensor;
+use std::collections::VecDeque;
+use std::path::Path;
+
+pub const VAD_CHUNK_SAMPLES: usize = 512; // 32 ms @ 16 kHz
+pub const VAD_V5_CONTEXT_SAMPLES: usize = 64; // Required 4 ms context window for Silero VAD v5 (576 samples total)
+
+enum SileroBackend {
+    V5 {
+        session: Session,
+        state: Vec<f32>, // [2, 1, 128]
+        context: Box<[f32; VAD_V5_CONTEXT_SAMPLES]>,
+    },
+    V4 {
+        session: Session,
+        h: Vec<f32>, // [2, 1, 64]
+        c: Vec<f32>, // [2, 1, 64]
+    },
+    EnergyFallback,
+}
+
+pub struct VadDetector {
+    backend: SileroBackend,
+}
+
+impl VadDetector {
+    pub fn load(model_path: &Path) -> Self {
+        match Self::try_load_silero(model_path) {
+            Ok(det) => det,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to load Silero VAD, using energy fallback");
+                Self {
+                    backend: SileroBackend::EnergyFallback,
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Also used as the fast pre-load placeholder until engines finish loading.
+    pub fn energy_fallback() -> Self {
+        Self {
+            backend: SileroBackend::EnergyFallback,
+        }
+    }
+
+    fn try_load_silero(model_path: &Path) -> Result<Self> {
+        let session = crate::ort_env::build_cpu_session(model_path, Some(1))
+            .map_err(|e| anyhow::anyhow!("failed to load Silero VAD {}: {e}", model_path.display()))?;
+
+        let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
+        let is_v5 = input_names.iter().any(|n| n == "state");
+
+        tracing::info!(inputs = ?input_names, is_v5, "loaded Silero VAD");
+
+        if is_v5 {
+            Ok(Self {
+                backend: SileroBackend::V5 {
+                    session,
+                    state: vec![0.0; 2 * 128],
+                    context: Box::new([0.0; VAD_V5_CONTEXT_SAMPLES]),
+                },
+            })
+        } else {
+            Ok(Self {
+                backend: SileroBackend::V4 {
+                    session,
+                    h: vec![0.0; 2 * 64],
+                    c: vec![0.0; 2 * 64],
+                },
+            })
+        }
+    }
+
+    pub fn reset_state(&mut self) {
+        match &mut self.backend {
+            SileroBackend::V5 { state, context, .. } => {
+                state.fill(0.0);
+                context.fill(0.0);
+            }
+            SileroBackend::V4 { h, c, .. } => {
+                h.fill(0.0);
+                c.fill(0.0);
+            }
+            SileroBackend::EnergyFallback => {}
+        }
+    }
+
+    pub fn process_chunk(&mut self, chunk_512: &[f32]) -> Result<f32> {
+        match &mut self.backend {
+            SileroBackend::V5 {
+                session,
+                state,
+                context,
+            } => {
+                const TOTAL_LEN: usize = VAD_V5_CONTEXT_SAMPLES + VAD_CHUNK_SAMPLES;
+                let mut input_576 = [0.0f32; TOTAL_LEN];
+                input_576[..VAD_V5_CONTEXT_SAMPLES].copy_from_slice(&context[..]);
+                let copy_len = chunk_512.len().min(VAD_CHUNK_SAMPLES);
+                input_576[VAD_V5_CONTEXT_SAMPLES..VAD_V5_CONTEXT_SAMPLES + copy_len]
+                    .copy_from_slice(&chunk_512[..copy_len]);
+                context.copy_from_slice(&input_576[VAD_CHUNK_SAMPLES..]);
+
+                let input_t = ort::value::TensorRef::from_array_view((
+                    [1usize, TOTAL_LEN],
+                    input_576.as_slice(),
+                ))?;
+                let state_t = ort::value::TensorRef::from_array_view((
+                    [2usize, 1usize, 128usize],
+                    state.as_slice(),
+                ))?;
+                let sr_arr = [16_000i64];
+                let sr_t = ort::value::TensorRef::from_array_view(([1usize], sr_arr.as_slice()))?;
+
+                let outputs = session.run(ort::inputs![
+                    "input" => input_t,
+                    "state" => state_t,
+                    "sr" => sr_t
+                ])?;
+
+                let (_os, prob_data) = outputs[0].try_extract_tensor::<f32>()?;
+                let prob = prob_data.first().copied().unwrap_or(0.0);
+
+                let (_ss, new_state) = outputs[1].try_extract_tensor::<f32>()?;
+                if new_state.len() == state.len() {
+                    state.copy_from_slice(new_state);
+                }
+
+                Ok(prob.clamp(0.0, 1.0))
+            }
+            SileroBackend::V4 { session, h, c } => {
+                let mut padded = vec![0.0f32; VAD_CHUNK_SAMPLES];
+                let copy_len = chunk_512.len().min(VAD_CHUNK_SAMPLES);
+                padded[..copy_len].copy_from_slice(&chunk_512[..copy_len]);
+
+                let input_t = Tensor::from_array(([1usize, VAD_CHUNK_SAMPLES], padded))?;
+                let sr_t = Tensor::from_array(([1usize], vec![16_000i64]))?;
+                let h_t = Tensor::from_array(([2usize, 1usize, 64usize], h.clone()))?;
+                let c_t = Tensor::from_array(([2usize, 1usize, 64usize], c.clone()))?;
+
+                let outputs = session.run(ort::inputs![
+                    "input" => input_t,
+                    "sr" => sr_t,
+                    "h" => h_t,
+                    "c" => c_t
+                ])?;
+
+                let (_os, prob_data) = outputs[0].try_extract_tensor::<f32>()?;
+                let prob = prob_data.first().copied().unwrap_or(0.0);
+
+                let (_hs, new_h) = outputs[1].try_extract_tensor::<f32>()?;
+                let (_cs, new_c) = outputs[2].try_extract_tensor::<f32>()?;
+                if new_h.len() == h.len() {
+                    h.copy_from_slice(new_h);
+                }
+                if new_c.len() == c.len() {
+                    c.copy_from_slice(new_c);
+                }
+
+                Ok(prob.clamp(0.0, 1.0))
+            }
+            SileroBackend::EnergyFallback => {
+                let rms = rms_level(chunk_512);
+                Ok((rms * 18.0).clamp(0.0, 1.0))
+            }
+        }
+    }
+}
+
+/// Drains all complete `VAD_CHUNK_SAMPLES` chunks from `buf` into a reusable stack scratch
+/// buffer and invokes `on_chunk` for each, leaving any partial tail in `buf`.
+pub fn drain_chunks(buf: &mut Vec<f32>, mut on_chunk: impl FnMut(&[f32])) {
+    let mut scratch = [0.0f32; VAD_CHUNK_SAMPLES];
+    while buf.len() >= VAD_CHUNK_SAMPLES {
+        for (dst, src) in scratch.iter_mut().zip(buf.drain(..VAD_CHUNK_SAMPLES)) {
+            *dst = src;
+        }
+        on_chunk(&scratch);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UtteranceEvent {
+    Completed(Vec<f32>),
+    TimedOutNoSpeech,
+}
+
+pub struct UtteranceRecorder {
+    start_threshold: f32,
+    continue_threshold: f32,
+    silence_chunks_limit: usize,
+    max_chunks: usize,
+    min_speech_chunks: usize,
+    initial_wait_chunks: usize,
+    pre_roll_chunks: usize,
+
+    pre_roll: VecDeque<Vec<f32>>,
+    recorded: Vec<f32>,
+    in_speech: bool,
+    speech_chunks: usize,
+    silence_chunks: usize,
+    total_wait_chunks: usize,
+}
+
+impl UtteranceRecorder {
+    pub fn new(cfg: &VadConfig) -> Self {
+        let ms_per_chunk = 32.0f64;
+        let start_threshold = cfg.speech_threshold.clamp(0.10, 0.95);
+        // Hysteresis keeps soft trailing syllables alive while preventing low background hum
+        // from resetting the end-of-speech silence countdown once the user stops talking.
+        let continue_threshold = (start_threshold - 0.15).max(0.10);
+        Self {
+            start_threshold,
+            continue_threshold,
+            silence_chunks_limit: ((cfg.silence_ms as f64) / ms_per_chunk).ceil().max(1.0) as usize,
+            max_chunks: ((cfg.max_utterance_secs as f64 * 1000.0) / ms_per_chunk).ceil().max(1.0) as usize,
+            min_speech_chunks: ((cfg.min_speech_ms as f64) / ms_per_chunk).ceil().max(1.0) as usize,
+            initial_wait_chunks: ((cfg.initial_wait_ms as f64) / ms_per_chunk).ceil().max(1.0) as usize,
+            pre_roll_chunks: ((cfg.pre_roll_ms as f64) / ms_per_chunk).ceil().max(1.0) as usize,
+            pre_roll: VecDeque::new(),
+            recorded: Vec::new(),
+            in_speech: false,
+            speech_chunks: 0,
+            silence_chunks: 0,
+            total_wait_chunks: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pre_roll.clear();
+        self.recorded.clear();
+        self.in_speech = false;
+        self.speech_chunks = 0;
+        self.silence_chunks = 0;
+        self.total_wait_chunks = 0;
+    }
+
+    /// Overrides how long the recorder waits for speech to start after a reset.
+    /// Used to keep conversational follow-up listening armed longer after a reply.
+    pub fn set_initial_wait_ms(&mut self, ms: u64) {
+        let ms_per_chunk = 32.0f64;
+        self.initial_wait_chunks = ((ms as f64) / ms_per_chunk).ceil().max(1.0) as usize;
+    }
+
+    /// True while speech has started and the utterance has not yet completed or timed out.
+    pub fn is_recording(&self) -> bool {
+        self.in_speech
+    }
+
+    /// Audio captured for the in-progress utterance (used for streaming partial hypotheses).
+    pub fn current_audio(&self) -> &[f32] {
+        &self.recorded
+    }
+
+    pub fn feed(&mut self, chunk: &[f32], speech_prob: f32) -> Option<UtteranceEvent> {
+        if !self.in_speech {
+            if speech_prob >= self.start_threshold {
+                self.in_speech = true;
+                self.speech_chunks = 1;
+                self.silence_chunks = 0;
+                for prev in self.pre_roll.drain(..) {
+                    self.recorded.extend_from_slice(&prev);
+                }
+                self.recorded.extend_from_slice(chunk);
+            } else {
+                if self.pre_roll.len() >= self.pre_roll_chunks {
+                    self.pre_roll.pop_front();
+                }
+                self.pre_roll.push_back(chunk.to_vec());
+                self.total_wait_chunks += 1;
+                if self.total_wait_chunks >= self.initial_wait_chunks {
+                    self.reset();
+                    return Some(UtteranceEvent::TimedOutNoSpeech);
+                }
+            }
+            return None;
+        }
+
+        self.recorded.extend_from_slice(chunk);
+        // Once silence has begun, require full onset confidence to resume speech so faint
+        // room noise / clicks cannot indefinitely stall automatic end-of-speech detection.
+        let is_active_speech = if self.silence_chunks == 0 {
+            speech_prob >= self.continue_threshold
+        } else {
+            speech_prob >= self.start_threshold
+        };
+        if is_active_speech {
+            self.speech_chunks += 1;
+            self.silence_chunks = 0;
+        } else {
+            self.silence_chunks += 1;
+        }
+
+        let current_chunks = self.recorded.len() / VAD_CHUNK_SAMPLES;
+        if current_chunks >= self.max_chunks {
+            let pcm = std::mem::take(&mut self.recorded);
+            self.reset();
+            return Some(UtteranceEvent::Completed(pcm));
+        }
+
+        if self.silence_chunks >= self.silence_chunks_limit {
+            if self.speech_chunks >= self.min_speech_chunks {
+                let pcm = std::mem::take(&mut self.recorded);
+                self.reset();
+                return Some(UtteranceEvent::Completed(pcm));
+            }
+            // Brief noise burst: discard and keep listening briefly.
+            self.recorded.clear();
+            self.in_speech = false;
+            self.speech_chunks = 0;
+            self.silence_chunks = 0;
+        }
+
+        None
+    }
+}

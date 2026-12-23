@@ -1,0 +1,3873 @@
+#![allow(dead_code, clippy::indexing_slicing)]
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutionOutput {
+    pub text: String,
+    pub image_base64: Option<String>,
+    pub image_mime: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapEdge {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopAuditEntry {
+    pub unix: u64,
+    pub tool: String,
+    pub summary: String,
+    pub outcome: String,
+    pub undoable: bool,
+}
+
+static EMERGENCY_STOP: AtomicBool = AtomicBool::new(false);
+static RECENT_AUDIT: OnceLock<Mutex<Vec<DesktopAuditEntry>>> = OnceLock::new();
+
+pub fn request_emergency_stop() {
+    EMERGENCY_STOP.store(true, Ordering::Release);
+}
+
+pub fn clear_emergency_stop() {
+    EMERGENCY_STOP.store(false, Ordering::Release);
+}
+
+pub fn emergency_stop_requested() -> bool {
+    EMERGENCY_STOP.load(Ordering::Acquire)
+}
+
+fn audit_now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn truncate_audit(value: &str, max: usize) -> String {
+    let mut out: String = value.chars().take(max).collect();
+    if value.chars().count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn summarize_tool_args(name: &str, args: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(obj) = args.as_object() {
+        for key in [
+            "title_query", "query", "window", "control_type", "edge", "direction", "button",
+            "combo", "target", "url", "x", "y", "width", "height", "delta", "double_click",
+        ] {
+            if let Some(value) = obj.get(key) {
+                let rendered = match value {
+                    Value::String(s) => truncate_audit(s, 100),
+                    other => other.to_string(),
+                };
+                parts.push(format!("{key}={rendered}"));
+            }
+        }
+        if obj.get("text").is_some() || obj.get("steps").is_some() {
+            let text_len = obj
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            if text_len > 0 {
+                parts.push(format!("text_chars={text_len}"));
+            }
+            if let Some(steps) = obj.get("steps").and_then(|v| v.as_array()) {
+                parts.push(format!("steps={}", steps.len()));
+            }
+        }
+    }
+    if parts.is_empty() {
+        format!("tool={name}")
+    } else {
+        format!("tool={name} {}", parts.join(" "))
+    }
+}
+
+fn record_desktop_audit(tool: &str, args: &Value, outcome: &str, undoable: bool) {
+    let entry = DesktopAuditEntry {
+        unix: audit_now_unix(),
+        tool: tool.to_string(),
+        summary: summarize_tool_args(tool, args),
+        outcome: truncate_audit(outcome.trim(), 240),
+        undoable,
+    };
+    let store = RECENT_AUDIT.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = store.lock() {
+        guard.push(entry.clone());
+        if guard.len() > 100 {
+            let excess = guard.len() - 100;
+            guard.drain(..excess);
+        }
+    }
+    if let Ok(line) = serde_json::to_string(&entry) {
+        let dir = crate::config::audit_logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("desktop_actions.jsonl"))
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+pub fn audit_local_desktop_action(label: &str, args_summary: &str, result: &str) {
+    let args = json!({ "query": args_summary });
+    record_desktop_audit(label, &args, result, false);
+}
+
+/// Most recent first, up to `limit`.
+pub fn recent_desktop_audit(limit: usize) -> Vec<DesktopAuditEntry> {
+    let store = RECENT_AUDIT.get_or_init(|| Mutex::new(Vec::new()));
+    store
+        .lock()
+        .map(|guard| guard.iter().rev().take(limit).cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn desktop_audit_log_path() -> PathBuf {
+    crate::config::audit_logs_dir().join("desktop_actions.jsonl")
+}
+
+fn policy_rule_matches(target: &str, rule: &str) -> bool {
+    let rule = rule.trim().to_ascii_lowercase();
+    if rule.is_empty() {
+        return false;
+    }
+    let target = target.to_ascii_lowercase();
+    target == rule || target.contains(&rule)
+}
+
+fn check_named_rules(label: &str, target: &str, allow: &[String], deny: &[String]) -> Result<()> {
+    if deny.iter().any(|r| policy_rule_matches(target, r)) {
+        bail!("{label} '{target}' is blocked by the desktop safety deny list");
+    }
+    let allow: Vec<&String> = allow
+        .iter()
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    if !allow.is_empty() && !allow.iter().any(|r| policy_rule_matches(target, r)) {
+        bail!("{label} '{target}' is not on the desktop safety allow list");
+    }
+    Ok(())
+}
+
+pub fn check_app_policy(target: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
+    check_named_rules("Application", target, &cfg.app_allowlist, &cfg.app_denylist)
+}
+
+fn url_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn check_url_policy(url: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
+    let host = url_host(url);
+    let target = if host.is_empty() { url } else { &host };
+    check_named_rules("URL host", target, &cfg.url_allowlist, &cfg.url_denylist)
+}
+
+pub fn check_window_policy(query: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
+    check_named_rules("Window", query, &cfg.app_allowlist, &cfg.app_denylist)
+}
+
+/// Normalizes shortcut tokens and detects shortcuts that can close apps/sessions or lock the PC.
+pub fn is_destructive_key_combo(combo: &str) -> bool {
+    let tokens: Vec<String> = combo
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let has = |name: &str| tokens.iter().any(|t| t == name);
+    (has("alt") && has("f4"))
+        || (has("ctrl") && has("w"))
+        || (has("ctrl") && has("f4"))
+        || (has("win") && has("l"))
+        || (has("ctrl") && has("alt") && has("del"))
+        || (has("ctrl") && has("alt") && has("delete"))
+        || (has("ctrl") && has("shift") && has("esc"))
+        || (has("shift") && has("delete"))
+        || (has("shift") && has("del"))
+}
+
+fn risky_action_allowed(name: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
+    if cfg.allow_risky_actions {
+        Ok(())
+    } else {
+        bail!(
+            "Risky desktop action '{name}' is blocked. Enable 'Allow risky desktop actions' in Settings after reviewing your safety lists."
+        )
+    }
+}
+
+/// Computes the half-screen rectangle for snapping within a monitor work area.
+pub fn snap_rect(work_area: ScreenRect, edge: SnapEdge) -> ScreenRect {
+    let width = work_area.width.max(0);
+    let half = width / 2;
+    match edge {
+        SnapEdge::Left => ScreenRect {
+            x: work_area.x,
+            y: work_area.y,
+            width: half,
+            height: work_area.height.max(0),
+        },
+        SnapEdge::Right => ScreenRect {
+            x: work_area.x + half,
+            y: work_area.y,
+            width: width - half,
+            height: work_area.height.max(0),
+        },
+    }
+}
+
+/// Ranks visible windows for a query, preferring exact title matches, then prefix matches, then
+/// substring matches. Ties preserve enumeration order.
+pub fn rank_window(windows: &[WindowInfo], query: &str) -> Option<WindowInfo> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u8, &WindowInfo)> = None;
+    for window in windows {
+        let title = window.title.to_ascii_lowercase();
+        let score = if title == query {
+            3
+        } else if title.starts_with(&query) {
+            2
+        } else if title.contains(&query) {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, window));
+        }
+    }
+    best.map(|(_, w)| w.clone())
+}
+
+/// Computes the next/previous monitor index in EnumDisplayMonitors order, wrapping around.
+pub fn step_monitor_index(
+    current: usize,
+    count: usize,
+    direction: MonitorDirection,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if count == 1 {
+        return Some(0);
+    }
+    let current = current % count;
+    Some(match direction {
+        MonitorDirection::Next => (current + 1) % count,
+        MonitorDirection::Previous => (current + count - 1) % count,
+    })
+}
+
+/// Ensure the process is DPI-aware so Win32 GDI screen capture, cursor positioning,
+/// and window rectangles all use consistent physical screen coordinates.
+#[cfg(target_os = "windows")]
+pub fn ensure_dpi_aware() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_dpi_aware() {}
+
+/// Clamps a region to the given screen bounds. Returns `None` for empty regions or regions that
+/// do not intersect the bounds at all.
+pub fn clamp_region(region: ScreenRect, bounds: ScreenRect) -> Option<ScreenRect> {
+    if region.width <= 0 || region.height <= 0 || bounds.width <= 0 || bounds.height <= 0 {
+        return None;
+    }
+    let left = i64::from(region.x).max(i64::from(bounds.x));
+    let top = i64::from(region.y).max(i64::from(bounds.y));
+    let right = (i64::from(region.x) + i64::from(region.width))
+        .min(i64::from(bounds.x) + i64::from(bounds.width));
+    let bottom = (i64::from(region.y) + i64::from(region.height))
+        .min(i64::from(bounds.y) + i64::from(bounds.height));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(ScreenRect {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as i32,
+        height: (bottom - top) as i32,
+    })
+}
+
+/// Aspect-preserving downscale dimensions. Never upscales; `max_width == 0` disables scaling.
+pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    if max_width == 0 || width <= max_width {
+        return (width, height);
+    }
+    let target_w = max_width;
+    let target_h = (((height as u64 * target_w as u64) / width as u64).max(1)) as u32;
+    (target_w, target_h)
+}
+
+/// Convert captured BGRA pixels to RGB, apply aspect-preserving downscale and JPEG-encode.
+fn encode_bgra_to_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 {
+        bail!("cannot encode an empty image");
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| anyhow!("image dimensions overflow: {width}x{height}"))?;
+    if pixels.len() < expected {
+        bail!(
+            "captured pixel buffer too small: expected {expected} bytes, got {}",
+            pixels.len()
+        );
+    }
+
+    // Convert BGRA -> RGB directly (3 bytes/px).
+    let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in pixels[..expected].as_chunks::<4>().0 {
+        rgb_bytes.push(px[2]);
+        rgb_bytes.push(px[1]);
+        rgb_bytes.push(px[0]);
+    }
+
+    let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
+        .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
+
+    let (target_w, target_h) = downscale_dimensions(width, height, max_width);
+    let (final_img, img_w, img_h) = if target_w != width || target_h != height {
+        let resized =
+            image::imageops::resize(&rgb, target_w, target_h, image::imageops::FilterType::Triangle);
+        (resized, target_w, target_h)
+    } else {
+        (rgb, width, height)
+    };
+
+    let mut jpeg_bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 75);
+    encoder
+        .encode(
+            final_img.as_raw(),
+            img_w,
+            img_h,
+            image::ExtendedColorType::Rgb8,
+        )
+        .context("failed to encode screenshot to JPEG")?;
+
+    Ok((jpeg_bytes, img_w, img_h))
+}
+
+/// Captures a rectangle of the screen (in physical virtual-screen coordinates) as BGRA bytes.
+#[cfg(target_os = "windows")]
+fn capture_bgra_rect(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    };
+
+    if width <= 0 || height <= 0 {
+        bail!("invalid capture dimensions: {width}x{height}");
+    }
+
+    ensure_dpi_aware();
+
+    unsafe {
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
+            bail!("GetDC(NULL) failed");
+        }
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc == 0 {
+            ReleaseDC(0, screen_dc);
+            bail!("CreateCompatibleDC failed");
+        }
+
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if bitmap == 0 {
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+            bail!("CreateCompatibleBitmap failed");
+        }
+
+        let old_obj = SelectObject(mem_dc, bitmap);
+        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
+
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut dib_ok = 0;
+
+        if blt_ok != 0 {
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // Negative height produces a top-down DIB.
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed(); 1],
+            };
+
+            dib_ok = GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height as u32,
+                pixels.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+        }
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(bitmap);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen_dc);
+
+        if blt_ok == 0 {
+            bail!("BitBlt failed");
+        }
+        if dib_ok == 0 {
+            bail!("GetDIBits failed");
+        }
+
+        Ok(pixels)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn capture_screen_bgra() -> Result<(Vec<u8>, u32, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    ensure_dpi_aware();
+    unsafe {
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        if screen_w <= 0 || screen_h <= 0 {
+            bail!("invalid screen dimensions: {screen_w}x{screen_h}");
+        }
+        let pixels = capture_bgra_rect(0, 0, screen_w, screen_h)?;
+        Ok((pixels, screen_w as u32, screen_h as u32))
+    }
+}
+
+/// Returns the bounding rectangle of the entire virtual desktop (all monitors).
+#[cfg(target_os = "windows")]
+pub fn virtual_screen_rect() -> Result<ScreenRect> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    ensure_dpi_aware();
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if width <= 0 || height <= 0 {
+            bail!("invalid virtual screen dimensions: {width}x{height}");
+        }
+        Ok(ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn virtual_screen_rect() -> Result<ScreenRect> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Capture the primary display as a JPEG image (quality 75) for fast upload and encoding.
+/// Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h)`.
+/// If `max_width > 0` and the screen is wider than `max_width`, the JPEG is downscaled
+/// proportionally while preserving aspect ratio.
+#[cfg(target_os = "windows")]
+pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
+    let (pixels, screen_w, screen_h) = capture_screen_bgra()?;
+    let (jpeg_bytes, img_w, img_h) =
+        encode_bgra_to_jpeg(&pixels, screen_w, screen_h, max_width)?;
+    Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_screen_jpeg(_max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Capture a screen region as a JPEG image (quality 75), clamping the requested rectangle to the
+/// virtual screen bounds. Returns `(jpeg_bytes, img_w, img_h)`.
+#[cfg(target_os = "windows")]
+pub fn capture_region_jpeg(
+    region: ScreenRect,
+    max_width: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    if region.width <= 0 || region.height <= 0 {
+        bail!(
+            "screen region is empty: {}x{}",
+            region.width,
+            region.height
+        );
+    }
+    let bounds = virtual_screen_rect()?;
+    let clamped = clamp_region(region, bounds).ok_or_else(|| {
+        anyhow!(
+            "screen region {}x{}+{}+{} is outside the virtual screen ({}x{}+{}+{})",
+            region.width,
+            region.height,
+            region.x,
+            region.y,
+            bounds.width,
+            bounds.height,
+            bounds.x,
+            bounds.y
+        )
+    })?;
+    let pixels = capture_bgra_rect(clamped.x, clamped.y, clamped.width, clamped.height)
+        .with_context(|| {
+            format!(
+                "failed to capture screen region {}x{}+{}+{}",
+                clamped.width, clamped.height, clamped.x, clamped.y
+            )
+        })?;
+    encode_bgra_to_jpeg(
+        &pixels,
+        clamped.width as u32,
+        clamped.height as u32,
+        max_width,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_region_jpeg(
+    _region: ScreenRect,
+    _max_width: u32,
+) -> Result<(Vec<u8>, u32, u32)> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+mod ai_cursor {
+    use std::ptr;
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
+        GetStockObject, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SelectObject,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, LWA_ALPHA, LWA_COLORKEY, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    const OVERLAY_SIZE: i32 = 24;
+    const AUTO_HIDE_MS: u64 = 3000;
+
+    enum OverlayCmd {
+        ShowAt(i32, i32),
+        Hide,
+    }
+
+    static AI_CURSOR_POS: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+    static OVERLAY_TX: OnceLock<Sender<OverlayCmd>> = OnceLock::new();
+
+    pub fn set_pos(x: i32, y: i32) {
+        let cell = AI_CURSOR_POS.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some((x, y));
+        }
+    }
+
+    pub fn get_pos() -> Option<(i32, i32)> {
+        let cell = AI_CURSOR_POS.get_or_init(|| Mutex::new(None));
+        cell.lock().ok().and_then(|g| *g)
+    }
+
+    fn overlay_sender() -> &'static Sender<OverlayCmd> {
+        OVERLAY_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<OverlayCmd>();
+            let _ = std::thread::Builder::new()
+                .name("jarvis-ai-cursor".to_owned())
+                .spawn(move || run_overlay(rx));
+            tx
+        })
+    }
+
+    pub fn show_at(x: i32, y: i32) {
+        set_pos(x, y);
+        let _ = overlay_sender().send(OverlayCmd::ShowAt(x, y));
+    }
+
+    pub fn hide() {
+        if let Some(tx) = OVERLAY_TX.get() {
+            let _ = tx.send(OverlayCmd::Hide);
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        const WM_PAINT: u32 = 0x000F;
+        if msg == WM_PAINT {
+            // SAFETY: Paints a crisp cyan ring + white-cyan dot over a transparent black color key.
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if hdc != 0 {
+                    let rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: OVERLAY_SIZE,
+                        bottom: OVERLAY_SIZE,
+                    };
+                    let bg = CreateSolidBrush(0x0000_0000 as COLORREF);
+                    let _ = FillRect(hdc, &rc, bg);
+                    let _ = DeleteObject(bg);
+
+                    // Outer cyan halo ring (BGR: #22D3EE -> 0x00EED322)
+                    let pen = CreatePen(PS_SOLID, 2, 0x00EE_D322 as COLORREF);
+                    let old_pen = SelectObject(hdc, pen);
+                    let null_brush = GetStockObject(NULL_BRUSH);
+                    let old_brush = SelectObject(hdc, null_brush);
+                    let _ = Ellipse(hdc, 2, 2, OVERLAY_SIZE - 2, OVERLAY_SIZE - 2);
+                    let _ = SelectObject(hdc, old_brush);
+                    let _ = SelectObject(hdc, old_pen);
+                    let _ = DeleteObject(pen);
+
+                    // Inner bright core dot
+                    let core = CreateSolidBrush(0x00FF_FAEB as COLORREF);
+                    let old_b2 = SelectObject(hdc, core);
+                    let _ = Ellipse(hdc, 9, 9, OVERLAY_SIZE - 9, OVERLAY_SIZE - 9);
+                    let _ = SelectObject(hdc, old_b2);
+                    let _ = DeleteObject(core);
+
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
+            return 0;
+        }
+        // SAFETY: Default window procedure for unhandled Win32 messages.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn run_overlay(rx: mpsc::Receiver<OverlayCmd>) {
+        let class_name = to_wide("JarvisAiCursorOverlay");
+        // SAFETY: Registers a lightweight click-through topmost popup window for the AI cursor.
+        unsafe {
+            let hinstance = GetModuleHandleW(ptr::null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let ex_style = WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                OVERLAY_SIZE,
+                OVERLAY_SIZE,
+                0,
+                0,
+                hinstance,
+                ptr::null(),
+            );
+            if hwnd == 0 {
+                return;
+            }
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                0x0000_0000 as COLORREF,
+                230,
+                LWA_COLORKEY | LWA_ALPHA,
+            );
+
+            let mut msg: MSG = std::mem::zeroed();
+            let mut visible = false;
+            loop {
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+                let timeout = if visible {
+                    Duration::from_millis(AUTO_HIDE_MS)
+                } else {
+                    Duration::from_secs(60)
+                };
+                match rx.recv_timeout(timeout) {
+                    Ok(OverlayCmd::ShowAt(x, y)) => {
+                        let left = x - OVERLAY_SIZE / 2;
+                        let top = y - OVERLAY_SIZE / 2;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            0,
+                            left,
+                            top,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                        );
+                        visible = true;
+                    }
+                    Ok(OverlayCmd::Hide) => {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        visible = false;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if visible {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            visible = false;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn set_real_cursor(x: i32, y: i32) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+    let ok = unsafe { SetCursorPos(x, y) };
+    if ok == 0 {
+        bail!("SetCursorPos({x}, {y}) failed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn get_real_cursor() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    if ok != 0 { Some((pt.x, pt.y)) } else { None }
+}
+
+#[cfg(target_os = "windows")]
+pub fn mouse_move(x: i32, y: i32) -> Result<()> {
+    ensure_dpi_aware();
+    if crate::config::cursor_mode() == crate::config::CursorMode::Separate {
+        ai_cursor::show_at(x, y);
+        return Ok(());
+    }
+    ai_cursor::hide();
+    set_real_cursor(x, y)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn mouse_move(_x: i32, _y: i32) -> Result<()> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+fn send_mouse_input(flags: u32, mouse_data: u32) -> Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, SendInput,
+    };
+
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        bail!("SendInput(mouse) failed");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn mouse_click(
+    x: Option<i32>,
+    y: Option<i32>,
+    button: &str,
+    double_click: bool,
+) -> Result<()> {
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+
+    ensure_dpi_aware();
+
+    let (down_flag, up_flag) = match button.trim().to_ascii_lowercase().as_str() {
+        "" | "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        other => bail!("unsupported mouse button: {other} (expected left, right, or middle)"),
+    };
+
+    let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
+    let saved = if separate { get_real_cursor() } else { None };
+    let target = match (x, y) {
+        (Some(px), Some(py)) => Some((px, py)),
+        _ if separate => ai_cursor::get_pos(),
+        _ => None,
+    };
+
+    if let Some((px, py)) = target {
+        if separate {
+            ai_cursor::show_at(px, py);
+        }
+        set_real_cursor(px, py)?;
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let clicks = if double_click { 2 } else { 1 };
+    let mut click_res = Ok(());
+    for i in 0..clicks {
+        if let Err(err) = send_mouse_input(down_flag, 0) {
+            click_res = Err(err);
+            break;
+        }
+        thread::sleep(Duration::from_millis(8));
+        if let Err(err) = send_mouse_input(up_flag, 0) {
+            click_res = Err(err);
+            break;
+        }
+        if i + 1 < clicks {
+            thread::sleep(Duration::from_millis(35));
+        }
+    }
+
+    if let Some((sx, sy)) = saved {
+        thread::sleep(Duration::from_millis(10));
+        let _ = set_real_cursor(sx, sy);
+    }
+
+    click_res
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn mouse_click(
+    _x: Option<i32>,
+    _y: Option<i32>,
+    _button: &str,
+    _double_click: bool,
+) -> Result<()> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    };
+
+    ensure_dpi_aware();
+    let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
+    let saved = if separate { get_real_cursor() } else { None };
+
+    if separate {
+        ai_cursor::show_at(x1, y1);
+    }
+    set_real_cursor(x1, y1)?;
+    thread::sleep(Duration::from_millis(10));
+    send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0)?;
+    thread::sleep(Duration::from_millis(12));
+
+    let steps = 10;
+    for step in 1..=steps {
+        let t = step as f64 / steps as f64;
+        let ix = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+        let iy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+        if separate {
+            ai_cursor::show_at(ix, iy);
+        }
+        set_real_cursor(ix, iy)?;
+        thread::sleep(Duration::from_millis(4));
+    }
+
+    thread::sleep(Duration::from_millis(10));
+    let up_res = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
+
+    if let Some((sx, sy)) = saved {
+        thread::sleep(Duration::from_millis(10));
+        let _ = set_real_cursor(sx, sy);
+    }
+
+    up_res
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn mouse_drag(_x1: i32, _y1: i32, _x2: i32, _y2: i32) -> Result<()> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+
+    ensure_dpi_aware();
+    let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
+    let saved = if separate { get_real_cursor() } else { None };
+    let target = match (x, y) {
+        (Some(px), Some(py)) => Some((px, py)),
+        _ if separate => ai_cursor::get_pos(),
+        _ => None,
+    };
+
+    if let Some((px, py)) = target {
+        if separate {
+            ai_cursor::show_at(px, py);
+        }
+        set_real_cursor(px, py)?;
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // Standard Win32 WHEEL_DELTA is 120 per notch; positive scrolls up, negative scrolls down.
+    let wheel_units = delta.saturating_mul(120);
+    let scroll_res = send_mouse_input(MOUSEEVENTF_WHEEL, wheel_units as u32);
+
+    if let Some((sx, sy)) = saved {
+        thread::sleep(Duration::from_millis(10));
+        let _ = set_real_cursor(sx, sy);
+    }
+
+    scroll_res
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn mouse_scroll(_delta: i32, _x: Option<i32>, _y: Option<i32>) -> Result<()> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn keyboard_type(text: &str) -> Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput,
+        VK_RETURN,
+    };
+
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    let mut prev_cr = false;
+
+    for code_unit in text.encode_utf16() {
+        if code_unit == b'\r' as u16 {
+            prev_cr = true;
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            continue;
+        }
+        if code_unit == b'\n' as u16 {
+            if prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_RETURN,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+            continue;
+        }
+        prev_cr = false;
+
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: code_unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    if inputs.is_empty() {
+        return Ok(());
+    }
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        bail!(
+            "SendInput(keyboard_type) sent {sent} of {} events",
+            inputs.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn keyboard_type(_text: &str) -> Result<()> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Parse a key combination string like `"Ctrl+C"`, `"Alt+Tab"`, `"Win"`, `"Ctrl+Shift+Esc"`,
+/// `"Enter"`, `"F5"`, `"Up"`, etc. into a sequence of Win32 virtual key codes (`VK_*`).
+pub fn parse_key_combo(combo: &str) -> Result<Vec<u16>> {
+    let trimmed = combo.trim();
+    if trimmed.is_empty() {
+        bail!("key combo cannot be empty");
+    }
+
+    let mut keys = Vec::new();
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            bail!("invalid key combo '{combo}': empty key segment");
+        }
+        let vk = parse_single_vk(part)?;
+        keys.push(vk);
+    }
+    Ok(keys)
+}
+
+fn parse_single_vk(token: &str) -> Result<u16> {
+    let lower = token.to_ascii_lowercase();
+    let vk: u16 = match lower.as_str() {
+        // Modifiers
+        "ctrl" | "control" | "lctrl" => 0x11,   // VK_CONTROL
+        "rctrl" => 0xA3,                         // VK_RCONTROL
+        "alt" | "menu" | "lalt" => 0x12,         // VK_MENU
+        "ralt" => 0xA5,                          // VK_RMENU
+        "shift" | "lshift" => 0x10,              // VK_SHIFT
+        "rshift" => 0xA1,                        // VK_RSHIFT
+        "win" | "super" | "meta" | "cmd" | "lwin" => 0x5B, // VK_LWIN
+        "rwin" => 0x5C,                          // VK_RWIN
+
+        // Common control / navigation keys
+        "enter" | "return" => 0x0D,              // VK_RETURN
+        "esc" | "escape" => 0x1B,                // VK_ESCAPE
+        "tab" => 0x09,                           // VK_TAB
+        "space" | "spacebar" => 0x20,            // VK_SPACE
+        "back" | "backspace" => 0x08,            // VK_BACK
+        "del" | "delete" => 0x2E,                // VK_DELETE
+        "ins" | "insert" => 0x2D,                // VK_INSERT
+        "home" => 0x24,                          // VK_HOME
+        "end" => 0x23,                           // VK_END
+        "pageup" | "pgup" => 0x21,               // VK_PRIOR
+        "pagedown" | "pgdn" => 0x22,             // VK_NEXT
+        "up" | "arrowup" => 0x26,                // VK_UP
+        "down" | "arrowdown" => 0x28,            // VK_DOWN
+        "left" | "arrowleft" => 0x25,            // VK_LEFT
+        "right" | "arrowright" => 0x27,          // VK_RIGHT
+        "capslock" | "caps" => 0x14,             // VK_CAPITAL
+        "printscreen" | "prtsc" | "snapshot" => 0x2C, // VK_SNAPSHOT
+
+        // Media keys
+        "volumemute" | "mute" => 0xAD,
+        "volumedown" => 0xAE,
+        "volumeup" => 0xAF,
+        "nexttrack" => 0xB0,
+        "prevtrack" => 0xB1,
+        "playpause" => 0xB3,
+
+        // Punctuation
+        "-" | "minus" => 0xBD,                   // VK_OEM_MINUS
+        "=" | "equal" | "equals" | "plus" => 0xBB, // VK_OEM_PLUS
+        "[" => 0xDB,                             // VK_OEM_4
+        "]" => 0xDD,                             // VK_OEM_6
+        ";" => 0xBA,                             // VK_OEM_1
+        "'" => 0xDE,                             // VK_OEM_7
+        "," | "comma" => 0xBC,                   // VK_OEM_COMMA
+        "." | "period" => 0xBE,                  // VK_OEM_PERIOD
+        "/" | "slash" => 0xBF,                   // VK_OEM_2
+        "\\" | "backslash" => 0xDC,              // VK_OEM_5
+        "`" | "backtick" => 0xC0,                // VK_OEM_3
+
+        _ => {
+            // Function keys F1..F24
+            if let Some(num_str) = lower.strip_prefix('f')
+                && let Ok(n) = num_str.parse::<u16>()
+                && (1..=24).contains(&n)
+            {
+                return Ok(0x70 + (n - 1)); // VK_F1 = 0x70
+            }
+
+            // Single ASCII alphanumeric character
+            let bytes = lower.as_bytes();
+            if bytes.len() == 1 {
+                let b = bytes[0];
+                if b.is_ascii_lowercase() {
+                    return Ok(b.to_ascii_uppercase() as u16);
+                }
+                if b.is_ascii_digit() {
+                    return Ok(b as u16);
+                }
+            }
+
+            bail!("unknown key '{token}'");
+        }
+    };
+    Ok(vk)
+}
+
+#[cfg(target_os = "windows")]
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+            | 0x2D  // Insert
+            | 0x2E  // Delete
+            | 0x5B  // LWin
+            | 0x5C  // RWin
+            | 0xA3  // RControl
+            | 0xA5  // RMenu
+            | 0xAD..=0xB3 // Volume mute/down/up, media track/play keys
+    )
+}
+
+#[cfg(target_os = "windows")]
+pub fn keyboard_press(combo: &str) -> Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+        SendInput,
+    };
+
+    let keys = parse_key_combo(combo)?;
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(keys.len() * 2);
+
+    // Key down in order
+    for &vk in &keys {
+        let flags = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    // Key up in reverse order
+    for &vk in keys.iter().rev() {
+        let mut flags = KEYEVENTF_KEYUP;
+        if is_extended_vk(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        bail!(
+            "SendInput(keyboard_press) sent {sent} of {} events",
+            inputs.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn keyboard_press(combo: &str) -> Result<()> {
+    let _ = parse_key_combo(combo)?;
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn list_windows() -> Vec<WindowInfo> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+
+    ensure_dpi_aware();
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return 1;
+            }
+
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return 1;
+            }
+
+            let list = &mut *(lparam as *mut Vec<WindowInfo>);
+            list.push(WindowInfo {
+                hwnd,
+                title,
+                x: rect.left,
+                y: rect.top,
+                width,
+                height,
+            });
+            1
+        }
+    }
+
+    let mut windows: Vec<WindowInfo> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), (&mut windows as *mut Vec<WindowInfo>) as LPARAM);
+    }
+    windows
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_windows() -> Vec<WindowInfo> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
+pub fn focus_window(title_query: &str) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+
+    let query = title_query.trim();
+    if query.is_empty() {
+        bail!("title_query cannot be empty");
+    }
+
+    let windows = list_windows();
+    let matched = rank_window(&windows, query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{query}'"))?;
+
+    unsafe {
+        if IsIconic(matched.hwnd) != 0 {
+            ShowWindow(matched.hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(matched.hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(matched.hwnd);
+        let _ = SetForegroundWindow(matched.hwnd);
+    }
+
+    Ok(matched.title)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn focus_window(_title_query: &str) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+fn monitor_work_area(hmonitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Result<ScreenRect> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: unsafe { std::mem::zeroed() },
+        rcWork: unsafe { std::mem::zeroed() },
+        dwFlags: 0,
+    };
+    let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info) };
+    if ok == 0 {
+        bail!("GetMonitorInfoW failed for monitor handle {hmonitor}");
+    }
+    if info.rcWork.right <= info.rcWork.left || info.rcWork.bottom <= info.rcWork.top {
+        bail!("monitor work area has invalid dimensions");
+    }
+    Ok(ScreenRect {
+        x: info.rcWork.left,
+        y: info.rcWork.top,
+        width: info.rcWork.right - info.rcWork.left,
+        height: info.rcWork.bottom - info.rcWork.top,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_monitors() -> Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+
+    unsafe extern "system" fn enum_monitor_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let list = &mut *(lparam as *mut Vec<HMONITOR>);
+            list.push(hmonitor);
+        }
+        1
+    }
+
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            0,
+            std::ptr::null(),
+            Some(enum_monitor_proc),
+            (&mut monitors as *mut Vec<HMONITOR>) as LPARAM,
+        );
+    }
+    monitors
+}
+
+#[cfg(target_os = "windows")]
+pub fn snap_window(query: &str, edge: SnapEdge) -> Result<String> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    };
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let monitor = unsafe { MonitorFromWindow(matched.hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor == 0 {
+        bail!("MonitorFromWindow failed for '{}'", matched.title);
+    }
+    let target = snap_rect(monitor_work_area(monitor)?, edge);
+    let ok = unsafe {
+        ShowWindow(matched.hwnd, SW_RESTORE);
+        SetWindowPos(
+            matched.hwnd,
+            0,
+            target.x,
+            target.y,
+            target.width,
+            target.height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        bail!("SetWindowPos failed while snapping '{}'", matched.title);
+    }
+    let side = match edge {
+        SnapEdge::Left => "left",
+        SnapEdge::Right => "right",
+    };
+    Ok(format!("Snapped '{}' to the {side} half of its monitor.", matched.title))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn snap_window(_query: &str, _edge: SnapEdge) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn maximize_window(query: &str) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, SW_MAXIMIZE, SetForegroundWindow, ShowWindow,
+    };
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    unsafe {
+        ShowWindow(matched.hwnd, SW_MAXIMIZE);
+        let _ = BringWindowToTop(matched.hwnd);
+        let _ = SetForegroundWindow(matched.hwnd);
+    }
+    Ok(format!("Maximized '{}'.", matched.title))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn maximize_window(_query: &str) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn minimize_window(query: &str) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    unsafe {
+        ShowWindow(matched.hwnd, SW_MINIMIZE);
+    }
+    Ok(format!("Minimized '{}'.", matched.title))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn minimize_window(_query: &str) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Computes a validated resize rectangle keeping the window's current top-left position.
+pub fn resized_window_rect(current: &WindowInfo, width: i32, height: i32) -> Result<ScreenRect> {
+    if !(160..=10_000).contains(&width) || !(90..=10_000).contains(&height) {
+        bail!("invalid window size {width}x{height}; expected width 160..10000 and height 90..10000");
+    }
+    Ok(ScreenRect {
+        x: current.x,
+        y: current.y,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn resize_window(query: &str, width: i32, height: i32) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    };
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let target = resized_window_rect(&matched, width, height)?;
+    let ok = unsafe {
+        ShowWindow(matched.hwnd, SW_RESTORE);
+        SetWindowPos(
+            matched.hwnd,
+            0,
+            target.x,
+            target.y,
+            target.width,
+            target.height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        bail!("SetWindowPos failed while resizing '{}'", matched.title);
+    }
+    Ok(format!(
+        "Resized '{}' to {}x{}.",
+        matched.title, target.width, target.height
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn resize_window(_query: &str, _width: i32, _height: i32) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn close_window(query: &str) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let ok = unsafe { PostMessageW(matched.hwnd, WM_CLOSE, 0, 0) };
+    if ok == 0 {
+        bail!("PostMessageW(WM_CLOSE) failed for '{}'", matched.title);
+    }
+    Ok(format!("Closed '{}'.", matched.title))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn close_window(_query: &str) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn move_window_to_monitor(query: &str, direction: MonitorDirection) -> Result<String> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+    };
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        bail!("no monitors found for moving '{}'", matched.title);
+    }
+    let current_monitor = unsafe { MonitorFromWindow(matched.hwnd, MONITOR_DEFAULTTONEAREST) };
+    let current_index = monitors
+        .iter()
+        .position(|&m| m == current_monitor)
+        .ok_or_else(|| anyhow!("current monitor not found in display enumeration"))?;
+    let target_index = step_monitor_index(current_index, monitors.len(), direction)
+        .ok_or_else(|| anyhow!("no target monitor available"))?;
+    let work = monitor_work_area(monitors[target_index])?;
+    let width = matched.width.min(work.width).max(1);
+    let height = matched.height.min(work.height).max(1);
+    let x = work.x + (work.width - width) / 2;
+    let y = work.y + (work.height - height) / 2;
+    let ok = unsafe {
+        ShowWindow(matched.hwnd, SW_RESTORE);
+        SetWindowPos(
+            matched.hwnd,
+            0,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        bail!("SetWindowPos failed while moving '{}'", matched.title);
+    }
+    let label = match direction {
+        MonitorDirection::Next => "next",
+        MonitorDirection::Previous => "previous",
+    };
+    Ok(format!(
+        "Moved '{}' to the {label} monitor ({}/{}) centered at ({x}, {y}).",
+        matched.title,
+        target_index + 1,
+        monitors.len()
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn move_window_to_monitor(_query: &str, _direction: MonitorDirection) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
+pub fn hide_other_windows(query: &str) -> Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, SW_MINIMIZE, ShowWindow,
+    };
+
+    ensure_dpi_aware();
+    let windows = list_windows();
+    let query = query.trim();
+    let (keep_hwnd, keep_title) = if query.is_empty() {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground == 0 {
+            (0, None)
+        } else {
+            let title = windows
+                .iter()
+                .find(|w| w.hwnd == foreground)
+                .map(|w| w.title.clone());
+            (foreground, title)
+        }
+    } else {
+        let matched = rank_window(&windows, query)
+            .ok_or_else(|| anyhow!("no visible window found matching '{query}'"))?;
+        (matched.hwnd, Some(matched.title))
+    };
+
+    let mut hidden = 0usize;
+    for window in &windows {
+        if window.hwnd == keep_hwnd {
+            continue;
+        }
+        unsafe {
+            ShowWindow(window.hwnd, SW_MINIMIZE);
+        }
+        hidden += 1;
+    }
+    match keep_title {
+        Some(title) => Ok(format!(
+            "Hid {hidden} other window(s), keeping '{title}'."
+        )),
+        None => Ok(format!("Hid {hidden} window(s).")),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_other_windows(_query: &str) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Removes conversational filler from a spoken app target, e.g.
+/// `"discord application on my pc"` -> `"discord"` and `"the calculator app for me"` ->
+/// `"calculator"`. Preserves multi-word app names like `"visual studio code"`.
+pub fn clean_app_target(target: &str) -> String {
+    let original = target.trim();
+    let mut tokens: Vec<&str> = original.split_whitespace().collect();
+    while tokens.len() > 1
+        && matches!(
+            tokens.first().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("the" | "a" | "an" | "my")
+        )
+    {
+        tokens.remove(0);
+    }
+    loop {
+        let before = tokens.len();
+        if tokens.len() > 1
+            && matches!(
+                tokens.last().map(|s| s.to_ascii_lowercase()).as_deref(),
+                Some("please" | "app" | "application" | "program" | "software" | "game")
+            )
+        {
+            tokens.pop();
+            continue;
+        }
+        const TRAILING_PHRASES: &[&[&str]] = &[
+            &["on", "my", "screen"],
+            &["on", "the", "screen"],
+            &["on", "my", "display"],
+            &["on", "the", "display"],
+            &["on", "screen"],
+            &["on", "display"],
+            &["on", "my", "pc"],
+            &["on", "my", "computer"],
+            &["on", "the", "pc"],
+            &["on", "the", "computer"],
+            &["on", "this", "pc"],
+            &["on", "this", "computer"],
+            &["on", "pc"],
+            &["for", "me"],
+            &["for", "us"],
+            &["right", "now"],
+        ];
+        for phrase in TRAILING_PHRASES {
+            if tokens.len() > phrase.len()
+                && tokens[tokens.len() - phrase.len()..]
+                    .iter()
+                    .zip(phrase.iter())
+                    .all(|(got, want)| got.eq_ignore_ascii_case(want))
+            {
+                tokens.truncate(tokens.len() - phrase.len());
+                break;
+            }
+        }
+        if tokens.len() == before {
+            break;
+        }
+    }
+    let mut cleaned = if tokens.is_empty() {
+        original.to_string()
+    } else {
+        tokens.join(" ")
+    };
+    if cleaned.len() > 4 && cleaned[cleaned.len() - 4..].eq_ignore_ascii_case(".exe") {
+        cleaned.truncate(cleaned.len() - 4);
+    }
+    cleaned
+}
+
+fn normalized_app_key(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compact_app_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// Canonical app-name aliases understood by the desktop launcher. Shared with
+/// transcript cleanup so spoken numerals / phonetic forms resolve to the real app/game.
+fn app_alias_target(base: &str) -> Option<&'static str> {
+    match base {
+        "vscode" | "vs code" => Some("visual studio code"),
+        "chrome" | "google chrome" => Some("google chrome"),
+        "edge" | "microsoft edge" => Some("microsoft edge"),
+        "word" => Some("microsoft word"),
+        "excel" => Some("microsoft excel"),
+        "cmd" => Some("command prompt"),
+        "terminal" => Some("windows terminal"),
+        "explorer" => Some("file explorer"),
+        "scheme" | "seem" => Some("steam"),
+        "steam game" | "steam app" => Some("steam"),
+        "schedule 1" | "schedule one" => Some("schedule i"),
+        "dbd" | "dead by day light" | "that by daylight" => Some("dead by daylight"),
+        "hearts of iron 4" | "hearts of iron four" => Some("hearts of iron iv"),
+        "mortal kombat eleven" => Some("mortal kombat 11"),
+        "buckshot" => Some("buckshot roulette"),
+        "r6" | "r6s" | "rainbow six" | "rainbow 6" | "rainbow six siege"
+        | "rainbow 6 siege" => Some("tom clancy s rainbow six siege"),
+        _ => None,
+    }
+}
+
+fn roman_numeral_small(n: u32) -> Option<&'static str> {
+    Some(match n {
+        1 => "i",
+        2 => "ii",
+        3 => "iii",
+        4 => "iv",
+        5 => "v",
+        6 => "vi",
+        7 => "vii",
+        8 => "viii",
+        9 => "ix",
+        10 => "x",
+        11 => "xi",
+        12 => "xii",
+        _ => return None,
+    })
+}
+
+fn roman_to_small(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "i" => "1",
+        "ii" => "2",
+        "iii" => "3",
+        "iv" => "4",
+        "v" => "5",
+        "vi" => "6",
+        "vii" => "7",
+        "viii" => "8",
+        "ix" => "9",
+        "x" => "10",
+        "xi" => "11",
+        "xii" => "12",
+        _ => return None,
+    })
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1)
+                .min(cur[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn fuzzy_app_score(candidate_compact: &str, query_compact: &str) -> u32 {
+    let max_len = candidate_compact.len().max(query_compact.len());
+    let min_len = candidate_compact.len().min(query_compact.len());
+    if max_len < 8 || max_len.saturating_sub(min_len) * 4 > max_len {
+        return 0;
+    }
+    let dist = edit_distance(candidate_compact, query_compact);
+    if dist * 4 <= max_len { 45 } else { 0 }
+}
+
+fn app_query_variants(query: &str) -> Vec<String> {
+    let cleaned = clean_app_target(query);
+    let base = normalized_app_key(&cleaned);
+    let mut variants = vec![base.clone()];
+    let mut push = |value: String| {
+        if !value.is_empty() && !variants.iter().any(|v| v == &value) {
+            variants.push(value);
+        }
+    };
+    if let Some(alias) = app_alias_target(&base) {
+        push(alias.to_string());
+    }
+    // Handle trailing numbers / roman numerals generically ("Schedule 1" <-> "Schedule I").
+    if let Some((prefix, last)) = base.rsplit_once(' ') {
+        if let Ok(number) = last.parse::<u32>()
+            && let Some(roman) = roman_numeral_small(number)
+        {
+            push(format!("{prefix} {roman}"));
+        }
+        if let Some(number) = roman_to_small(last) {
+            push(format!("{prefix} {number}"));
+        }
+    }
+    variants
+}
+
+#[derive(Debug, Clone)]
+struct QueryVariant {
+    key: String,
+    compact: String,
+    key_prefix_space: String,
+    space_key: String,
+    space_key_space: String,
+}
+
+/// Precomputed cleaned/normalized query variants shared across every candidate compared during
+/// app and window ranking, avoiding repeated normalization and formatted-string allocations.
+#[derive(Debug, Clone)]
+struct AppQueryMatcher {
+    variants: Vec<QueryVariant>,
+}
+
+impl AppQueryMatcher {
+    fn new(query: &str) -> Self {
+        let mut variants = Vec::new();
+        for variant in app_query_variants(query) {
+            let key = normalized_app_key(&variant);
+            if key.is_empty() {
+                continue;
+            }
+            let compact = compact_app_key(&key);
+            variants.push(QueryVariant {
+                key_prefix_space: format!("{key} "),
+                space_key: format!(" {key}"),
+                space_key_space: format!(" {key} "),
+                key,
+                compact,
+            });
+        }
+        Self { variants }
+    }
+
+    fn score_name(&self, candidate_name: &str) -> Option<u32> {
+        let candidate = normalized_app_key(candidate_name);
+        self.score_normalized(&candidate)
+    }
+
+    fn score_normalized(&self, candidate: &str) -> Option<u32> {
+        if candidate.is_empty()
+            || candidate.contains("uninstall")
+            || candidate.contains("readme")
+            || candidate.contains("website")
+        {
+            return None;
+        }
+        let candidate_compact = compact_app_key(candidate);
+        let mut best: Option<u32> = None;
+        for variant in &self.variants {
+            let score = if candidate == variant.key {
+                100
+            } else if candidate_compact == variant.compact {
+                95
+            } else if candidate.starts_with(&variant.key_prefix_space) {
+                85
+            } else if candidate.ends_with(&variant.space_key)
+                || candidate.contains(&variant.space_key_space)
+            {
+                70
+            } else if candidate_compact.starts_with(&variant.compact) {
+                60
+            } else {
+                fuzzy_app_score(&candidate_compact, &variant.compact)
+            };
+            if score > 0 {
+                best = Some(best.map_or(score, |b| b.max(score)));
+            }
+        }
+        best
+    }
+}
+
+/// Picks the best matching installed-app shortcut/executable for a query using pure ranking
+/// logic (tested without touching the Start Menu).
+pub fn rank_app_candidates(candidates: &[(PathBuf, String)], query: &str) -> Option<PathBuf> {
+    let matcher = AppQueryMatcher::new(query);
+    rank_app_candidates_with_matcher(candidates, &matcher)
+}
+
+fn rank_app_candidates_with_matcher(
+    candidates: &[(PathBuf, String)],
+    matcher: &AppQueryMatcher,
+) -> Option<PathBuf> {
+    let mut best: Option<(u32, usize, &PathBuf)> = None;
+    for (path, name) in candidates {
+        let candidate = normalized_app_key(name);
+        let Some(score) = matcher.score_normalized(&candidate) else {
+            continue;
+        };
+        let name_len = candidate.len();
+        let better = match best {
+            None => true,
+            Some((best_score, best_len, best_path)) => {
+                (score > best_score)
+                    || (score == best_score
+                        && (name_len < best_len
+                            || (name_len == best_len && path < best_path)))
+            }
+        };
+        if better {
+            best = Some((score, name_len, path));
+        }
+    }
+    best.map(|(_, _, path)| path.clone())
+}
+
+/// Ranks a pre-normalized candidate index (used for the cached Start Menu index).
+fn rank_prepared_candidates(
+    candidates: &[(PathBuf, String)],
+    matcher: &AppQueryMatcher,
+) -> Option<PathBuf> {
+    let mut best: Option<(u32, usize, &PathBuf)> = None;
+    for (path, normalized) in candidates {
+        let Some(score) = matcher.score_normalized(normalized) else {
+            continue;
+        };
+        let name_len = normalized.len();
+        let better = match best {
+            None => true,
+            Some((best_score, best_len, best_path)) => {
+                (score > best_score)
+                    || (score == best_score
+                        && (name_len < best_len
+                            || (name_len == best_len && path < best_path)))
+            }
+        };
+        if better {
+            best = Some((score, name_len, path));
+        }
+    }
+    best.map(|(_, _, path)| path.clone())
+}
+
+#[cfg(target_os = "windows")]
+fn collect_shortcuts_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, String)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcuts_recursive(&path, depth - 1, out);
+            continue;
+        }
+        let is_shortcut = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
+        if !is_shortcut {
+            continue;
+        }
+        if let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((path.clone(), stem.to_string()));
+        }
+    }
+}
+
+fn collect_shortcut_stems_recursive(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcut_stems_recursive(&path, depth - 1, out);
+            continue;
+        }
+        let is_shortcut = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
+        if !is_shortcut {
+            continue;
+        }
+        if let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(stem.to_string());
+        }
+    }
+}
+
+fn useful_app_vocabulary_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.len() < 2 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const SKIP_PARTS: &[&str] = &[
+        "uninstall",
+        "readme",
+        "help",
+        "documentation",
+        "manual",
+        "website",
+        "release notes",
+        "license",
+        "support",
+        "configuration",
+        "reset utility",
+        "cert kit",
+        "steps recorder",
+        "telemetry",
+        "tools for",
+        "redistributable",
+        "proton",
+        "runtime",
+        "private browsing",
+        "system configuration",
+        "resource monitor",
+        "performance monitor",
+        "event viewer",
+        "component services",
+        "computer management",
+        "disk cleanup",
+        "dfrgui",
+        "magnify",
+        "narrator",
+        "voiceaccess",
+        "livecaptions",
+        "on-screen keyboard",
+        "character map",
+        "odbc",
+        "spreadsheet compare",
+        "documentation for",
+        "appmodel",
+        "windows app cert",
+        "windows software development",
+        "administrative tools",
+        "command prompt",
+        "control panel",
+        "file explorer",
+        "windows powershell",
+        "python",
+        "idle (",
+        "luatools",
+        "git ",
+        "git faqs",
+        "registry editor",
+        "task manager",
+        "task scheduler",
+        "system information",
+        "print management",
+        "recoverydrive",
+        "remote desktop",
+        "skype for business",
+        "office language",
+        "visual studio installer",
+        "windows defender",
+        "wsl",
+        "node.js",
+        "application verifier",
+        "developer command prompt",
+        "developer powershell",
+        "x64 native tools",
+        "x64_x86",
+        "x86 native tools",
+        "intel® graphics",
+        "intel® driver",
+        "iscsi initiator",
+        "memory diagnostics",
+        "safe exam",
+        "seb ",
+    ];
+    if SKIP_PARTS.iter().any(|part| lower.contains(part)) {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "run"
+            | "access"
+            | "sample desktop apps"
+            | "sample uwp apps"
+            | "msi"
+            | "debug"
+            | "settings"
+            | "services"
+            | "documents"
+            | "pictures"
+            | "music"
+            | "videos"
+    )
+}
+
+/// Higher-priority (smaller rank) names are placed first in Whisper's compact decoder prompt.
+fn app_vocab_priority(name: &str) -> usize {
+    let lower = name.trim().to_ascii_lowercase();
+    const PRIORITY: &[&str] = &[
+        "steam",
+        "discord",
+        "firefox",
+        "brave",
+        "microsoft edge",
+        "opencode",
+        "antigravity",
+        "antigravity ide",
+        "visual studio code",
+        "ollama",
+        "hermes",
+        "blitz",
+        "obsidian",
+        "league of legends",
+        "riot client",
+        "teamfight tactics",
+        "ubisoft connect",
+        "nuvio",
+        "spotify",
+        "tom clancy's rainbow six siege",
+        "excel",
+        "word",
+        "outlook (classic)",
+        "onenote",
+        "powerpoint",
+        "sticky notes (new)",
+        "steelseries gg",
+    ];
+    PRIORITY
+        .iter()
+        .position(|candidate| *candidate == lower)
+        .unwrap_or(1000)
+}
+
+fn shortcut_vocabulary_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
+        roots.push(
+            PathBuf::from(programdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(&profile).join("Desktop"));
+    }
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        roots.push(PathBuf::from(public).join("Desktop"));
+    }
+    roots
+}
+
+fn collect_shortcut_vocabulary() -> Vec<String> {
+    let mut all = Vec::new();
+    for root in shortcut_vocabulary_roots() {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut names = Vec::new();
+        collect_shortcut_stems_recursive(&root, 4, &mut names);
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        all.extend(names);
+    }
+    all
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSteamGame {
+    pub appid: String,
+    pub name: String,
+}
+
+fn unescape_valve_value(value: &str) -> String {
+    value.replace("\\\\", "\\").replace("\\\"", "\"")
+}
+
+fn valve_value_after_key(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let needle = format!("\"{key}\"");
+    let rest = trimmed.strip_prefix(&needle)?;
+    let rest = rest.trim_start();
+    let chars = rest.strip_prefix('\"')?.chars();
+    let mut value = String::new();
+    for ch in chars {
+        if ch == '"' {
+            return Some(unescape_valve_value(&value));
+        }
+        value.push(ch);
+    }
+    None
+}
+
+fn parse_steam_appmanifest_text(text: &str) -> Option<InstalledSteamGame> {
+    let mut appid = None;
+    let mut name = None;
+    for line in text.lines() {
+        if appid.is_none() {
+            appid = valve_value_after_key(line, "appid");
+        }
+        if name.is_none() {
+            name = valve_value_after_key(line, "name");
+        }
+        if appid.is_some() && name.is_some() {
+            break;
+        }
+    }
+    let appid = appid?.trim().to_string();
+    let name = name?.trim().to_string();
+    if appid.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(InstalledSteamGame { appid, name })
+}
+
+fn parse_steam_library_folders(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        if let Some(path) = valve_value_after_key(line, "path")
+            && !path.trim().is_empty()
+        {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+#[cfg(target_os = "windows")]
+fn steam_install_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey("Software\\Valve\\Steam")
+    {
+        if let Ok(path) = key.get_value::<String, _>("SteamPath") {
+            roots.push(PathBuf::from(path));
+        }
+        if let Ok(path) = key.get_value::<String, _>("InstallPath") {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            roots.push(PathBuf::from(base).join("Steam"));
+        }
+    }
+    let mut seen = HashSet::new();
+    roots
+        .into_iter()
+        .filter(|path| seen.insert(path.to_string_lossy().to_ascii_lowercase()))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn discover_steam_games() -> Vec<InstalledSteamGame> {
+    let mut libraries = Vec::new();
+    let mut seen_libs = HashSet::new();
+    for root in steam_install_roots() {
+        if !root.is_dir() {
+            continue;
+        }
+        if seen_libs.insert(root.to_string_lossy().to_ascii_lowercase()) {
+            libraries.push(root.clone());
+        }
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for path in parse_steam_library_folders(&text) {
+                let path = PathBuf::from(path);
+                if seen_libs.insert(path.to_string_lossy().to_ascii_lowercase()) {
+                    libraries.push(path);
+                }
+            }
+        }
+    }
+    let mut games = Vec::new();
+    let mut seen = HashSet::new();
+    for library in libraries {
+        let steamapps = if library
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))
+        {
+            library.clone()
+        } else {
+            library.join("steamapps")
+        };
+        let Ok(entries) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !file_name.starts_with("appmanifest_") || !file_name.ends_with(".acf") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(game) = parse_steam_appmanifest_text(&text) else {
+                continue;
+            };
+            if useful_app_vocabulary_name(&game.name)
+                && seen.insert(game.appid.clone())
+            {
+                games.push(game);
+            }
+        }
+    }
+    games.sort_by_key(|a| a.name.to_ascii_lowercase());
+    games
+}
+
+#[cfg(not(target_os = "windows"))]
+fn discover_steam_games() -> Vec<InstalledSteamGame> {
+    Vec::new()
+}
+
+/// Names of installed apps/games (Start Menu shortcuts, desktop shortcuts, and Steam
+/// library manifests) used to bias Whisper's decoder prompt and clean up transcripts.
+pub fn installed_app_names() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |name: &str| {
+        let trimmed = name.trim();
+        if !useful_app_vocabulary_name(trimmed) {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    };
+    for game in discover_steam_games() {
+        push(&game.name);
+    }
+    let mut shortcuts = collect_shortcut_vocabulary();
+    shortcuts.sort_by(|a, b| {
+        app_vocab_priority(a)
+            .cmp(&app_vocab_priority(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    for name in shortcuts {
+        push(&name);
+    }
+    out
+}
+
+pub fn cached_installed_app_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(installed_app_names)
+}
+
+fn app_name_aliases(canonical: &str) -> &'static [&'static str] {
+    let base = normalized_app_key(canonical);
+    match base.as_str() {
+        "steam" => &["scheme", "seem", "steam game"],
+        "dead by daylight" => &["dbd", "dead by day light", "that by daylight"],
+        "schedule i" => &["schedule 1", "schedule one"],
+        "hearts of iron iv" => &["hearts of iron 4", "hearts of iron four"],
+        "mortal kombat 11" => &["mortal kombat eleven"],
+        "tom clancy s rainbow six siege" => &[
+            "rainbow six siege",
+            "rainbow 6 siege",
+            "r6",
+            "r6s",
+        ],
+        "visual studio code" => &["vs code", "vscode"],
+        "buckshot roulette" => &["buckshot"],
+        _ => &[],
+    }
+}
+
+#[derive(Debug)]
+struct AppPhrasePattern {
+    words: Vec<String>,
+    compact: String,
+    canonical: String,
+    alias: bool,
+}
+
+fn app_phrase_patterns(app_names: &[String]) -> Vec<AppPhrasePattern> {
+    let mut patterns = Vec::new();
+    let mut seen = HashSet::new();
+    for app in app_names {
+        let app = app.trim();
+        if app.is_empty() {
+            continue;
+        }
+        let variants = std::iter::once((app, false)).chain(
+            app_name_aliases(app)
+                .iter()
+                .map(|alias| (*alias, true)),
+        );
+        for (variant, alias) in variants {
+            let key = normalized_app_key(variant);
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            let words: Vec<String> = key.split_whitespace().map(ToOwned::to_owned).collect();
+            let compact = words.concat();
+            patterns.push(AppPhrasePattern {
+                words,
+                compact,
+                canonical: app.to_string(),
+                alias,
+            });
+        }
+    }
+    patterns.sort_by(|a, b| {
+        b.words
+            .len()
+            .cmp(&a.words.len())
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+    patterns
+}
+
+/// Corrects known installed app/game names in a transcript: fixes spacing/capitalization,
+/// common phonetic variants, and a one-word prefix mishearing after open/launch/play
+/// commands (e.g. "open that by daylight" -> "open Dead by Daylight").
+pub fn normalize_installed_app_phrases(text: &str, app_names: &[String]) -> String {
+    if text.is_empty() || app_names.is_empty() {
+        return text.to_string();
+    }
+    let patterns = app_phrase_patterns(app_names);
+    if patterns.is_empty() {
+        return text.to_string();
+    }
+    let mut words: Vec<(usize, usize, String)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            words.push((s, idx, text[s..idx].to_ascii_lowercase()));
+        }
+    }
+    if let Some(s) = start {
+        words.push((s, text.len(), text[s..].to_ascii_lowercase()));
+    }
+    if words.is_empty() {
+        return text.to_string();
+    }
+    let context_verb = |index: usize| -> bool {
+        let from = index.saturating_sub(3);
+        words[from..index].iter().any(|(_, _, w)| {
+            matches!(
+                w.as_str(),
+                "open" | "launch" | "start" | "play" | "run" | "focus" | "switch" | "load" | "bring"
+            )
+        })
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < words.len() {
+        let context = context_verb(i);
+        let mut best: Option<(u8, usize, String)> = None;
+        for pat in &patterns {
+            let n = pat.words.len();
+            if !pat.alias && context && i + n <= words.len() {
+                let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
+                if exact {
+                    let quality = 5u8;
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(q, m, _)| quality > *q || (quality == *q && n > *m));
+                    if replace {
+                        best = Some((quality, n, pat.canonical.clone()));
+                    }
+                    continue;
+                }
+            }
+            if pat.alias && context && i + n <= words.len() {
+                let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
+                if exact {
+                    let quality = 4u8;
+                    let replace = best
+                        .as_ref()
+                        .is_none_or(|(q, m, _)| quality > *q || (quality == *q && n > *m));
+                    if replace {
+                        best = Some((quality, n, pat.canonical.clone()));
+                    }
+                    continue;
+                }
+            }
+            // Compact match tolerates spacing differences ("dead by day light").
+            if n >= 2 {
+                let max_window = (n + 2).min(words.len().saturating_sub(i));
+                let mut matched_compact = false;
+                for window in (n - 1).max(1)..=max_window {
+                    if window == n {
+                        let exact_compact = (0..n)
+                            .map(|k| words[i + k].2.as_str())
+                            .collect::<String>()
+                            == pat.compact;
+                        if exact_compact && context {
+                            let quality = 4u8;
+                            let replace = best
+                                .as_ref()
+                                .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
+                            if replace {
+                                best = Some((quality, window, pat.canonical.clone()));
+                            }
+                            matched_compact = true;
+                            break;
+                        }
+                    } else if window != n {
+                        let joined = (0..window)
+                            .map(|k| words[i + k].2.as_str())
+                            .collect::<String>();
+                        if joined == pat.compact && context {
+                            let quality = 4u8;
+                            let replace = best
+                                .as_ref()
+                                .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
+                            if replace {
+                                best = Some((quality, window, pat.canonical.clone()));
+                            }
+                            matched_compact = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched_compact && context && i + n <= words.len() {
+                    let matches = (0..n)
+                        .filter(|k| words[i + *k].2 == pat.words[*k])
+                        .count();
+                    let joined = (0..n)
+                        .map(|k| words[i + k].2.as_str())
+                        .collect::<String>();
+                    let fuzzy = fuzzy_app_score(&joined, &pat.compact) > 0;
+                    if matches + 1 >= n || fuzzy {
+                        let quality = 2u8;
+                        let replace = best.as_ref().is_none_or(|(q, m, _)| {
+                            quality > *q || (quality == *q && n > *m)
+                        });
+                        if replace {
+                            best = Some((quality, n, pat.canonical.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, count, replacement)) = best {
+            let span_start = words[i].0;
+            let span_end = words[i + count - 1].1;
+            out.push_str(&text[cursor..span_start]);
+            out.push_str(&replacement);
+            cursor = span_end;
+            i += count;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+pub fn normalize_installed_app_phrases_cached(text: &str) -> String {
+    normalize_installed_app_phrases(text, cached_installed_app_names())
+}
+
+fn rank_steam_games(games: &[InstalledSteamGame], query: &str) -> Option<InstalledSteamGame> {
+    let matcher = AppQueryMatcher::new(query);
+    let mut best: Option<(u32, usize, &InstalledSteamGame)> = None;
+    for game in games {
+        let Some(score) = matcher.score_name(&game.name) else {
+            continue;
+        };
+        let name_len = game.name.len();
+        let better = match best {
+            None => true,
+            Some((best_score, best_len, _)) => {
+                score > best_score || (score == best_score && name_len < best_len)
+            }
+        };
+        if better {
+            best = Some((score, name_len, game));
+        }
+    }
+    best.map(|(_, _, game)| game.clone())
+}
+
+#[cfg(target_os = "windows")]
+fn find_steam_game(query: &str) -> Option<InstalledSteamGame> {
+    rank_steam_games(&discover_steam_games(), query)
+}
+
+#[cfg(target_os = "windows")]
+struct StartMenuCache {
+    scanned_at: Instant,
+    shortcuts: Vec<(PathBuf, String)>,
+}
+
+#[cfg(target_os = "windows")]
+fn scan_start_menu_shortcuts() -> Vec<(PathBuf, String)> {
+    let mut shortcuts = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        collect_shortcuts_recursive(
+            &PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+            4,
+            &mut shortcuts,
+        );
+    }
+    if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
+        collect_shortcuts_recursive(
+            &PathBuf::from(programdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+            4,
+            &mut shortcuts,
+        );
+    }
+    shortcuts
+        .into_iter()
+        .map(|(path, name)| (path, normalized_app_key(&name)))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    const MISS_RESCAN_AGE: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<Mutex<Option<StartMenuCache>>> = OnceLock::new();
+
+    let matcher = AppQueryMatcher::new(query);
+    if matcher.variants.is_empty() {
+        return None;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.scanned_at.elapsed() < CACHE_TTL
+    {
+        if let Some(path) = rank_prepared_candidates(&entry.shortcuts, &matcher) {
+            return Some(path);
+        }
+        // A fresh miss avoids rescanning on every failed launch, while a short grace window
+        // still picks up apps installed moments after the last scan.
+        if entry.scanned_at.elapsed() < MISS_RESCAN_AGE {
+            return None;
+        }
+    }
+
+    let shortcuts = scan_start_menu_shortcuts();
+    let found = rank_prepared_candidates(&shortcuts, &matcher);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(StartMenuCache {
+            scanned_at: Instant::now(),
+            shortcuts,
+        });
+    }
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn find_installed_executable(query: &str) -> Option<PathBuf> {
+    let matcher = AppQueryMatcher::new(query);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for var in ["LOCALAPPDATA", "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+        if let Some(value) = std::env::var_os(var) {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Programs"));
+    }
+
+    // Look in folders whose name matches the requested app (e.g. %LOCALAPPDATA%\Discord).
+    for root in &roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let dir_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if matcher.score_name(dir_name).is_none() {
+                    continue;
+                }
+                let mut exes = Vec::new();
+                if let Ok(files) = std::fs::read_dir(&path) {
+                    for file in files.flatten() {
+                        let file_path = file.path();
+                        if !file_path.is_file() {
+                            continue;
+                        }
+                        let is_exe = file_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                        if !is_exe {
+                            continue;
+                        }
+                        if let Some(stem) = file_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            exes.push((file_path.clone(), stem.to_string()));
+                        }
+                    }
+                }
+                if let Some(exe) = rank_app_candidates(&exes, query) {
+                    return Some(exe);
+                }
+            } else if path.is_file() {
+                let is_exe = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                if is_exe
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && matcher.score_name(stem).is_some_and(|score| score >= 80)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    // Executables available on PATH (e.g. notepad.exe).
+    let raw_name = query.trim();
+    let file_names = if raw_name.to_ascii_lowercase().ends_with(".exe") {
+        vec![raw_name.to_string()]
+    } else {
+        vec![
+            format!("{raw_name}.exe"),
+            format!("{}.exe", raw_name.replace(' ', "")),
+        ]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for file_name in &file_names {
+                let candidate = dir.join(file_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_path(path: &Path) -> Result<()> {
+    open::that_detached(path)
+        .with_context(|| format!("failed to launch {}", path.display()))
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_app(query: &str) -> Option<PathBuf> {
+    find_start_menu_shortcut(query).or_else(|| find_installed_executable(query))
+}
+
+pub fn launch_app(target: &str) -> Result<()> {
+    let trimmed = target.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        bail!("launch target cannot be empty");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("shell:")
+        || lower.contains("://")
+    {
+        open::that_detached(trimmed)
+            .with_context(|| format!("failed to open URL '{trimmed}'"))?;
+        return Ok(());
+    }
+
+    let cleaned = clean_app_target(trimmed);
+    if cleaned.is_empty() {
+        bail!("launch target cannot be empty");
+    }
+
+    // Existing absolute/relative paths (executables, files, folders, shortcuts).
+    let direct = Path::new(trimmed);
+    if direct.exists() {
+        #[cfg(target_os = "windows")]
+        {
+            return launch_windows_path(direct);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return open::that_detached(direct)
+                .with_context(|| format!("failed to open {}", direct.display()));
+        }
+    }
+    let direct_cleaned = Path::new(&cleaned);
+    if direct_cleaned.exists() {
+        #[cfg(target_os = "windows")]
+        {
+            return launch_windows_path(direct_cleaned);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return open::that_detached(direct_cleaned)
+                .with_context(|| format!("failed to open {}", direct_cleaned.display()));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(resolved) = resolve_windows_app(&cleaned) {
+            tracing::info!(
+                requested = %trimmed,
+                cleaned = %cleaned,
+                resolved = %resolved.display(),
+                "launching desktop application"
+            );
+            return launch_windows_path(&resolved);
+        }
+        if let Some(game) = find_steam_game(&cleaned) {
+            let url = format!("steam://rungameid/{}", game.appid);
+            tracing::info!(
+                requested = %trimmed,
+                cleaned = %cleaned,
+                game = %game.name,
+                appid = %game.appid,
+                "launching installed Steam game"
+            );
+            open::that_detached(&url)
+                .with_context(|| format!("failed to launch Steam game '{}'", game.name))?;
+            return Ok(());
+        }
+        bail!(
+            "no installed application found matching '{}'. Check the Start Menu name or pass the full path to the .exe",
+            cleaned
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        bail!("desktop_control is only supported on Windows")
+    }
+}
+
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    parameters: Value,
+}
+
+fn tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "capture_screen",
+            description: "Capture a JPEG screenshot of the primary desktop monitor so you can see what is currently on screen. Returns the screenshot image plus exact full-screen dimensions. Always use the returned screen_w x screen_h coordinate space for mouse actions.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "max_width": {
+                        "type": "integer",
+                        "description": "Optional maximum image width in pixels (default 1024). Coordinates for mouse tools still use full screen pixels."
+                    }
+                },
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "mouse_move",
+            description: "Move the mouse cursor to absolute screen pixel coordinates (x, y).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer", "description": "Horizontal screen coordinate in pixels." },
+                    "y": { "type": "integer", "description": "Vertical screen coordinate in pixels." }
+                },
+                "required": ["x", "y"]
+            }),
+        },
+        ToolSpec {
+            name: "mouse_click",
+            description: "Click a mouse button, optionally moving to screen coordinates (x, y) first.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer", "description": "Optional horizontal screen coordinate in pixels." },
+                    "y": { "type": "integer", "description": "Optional vertical screen coordinate in pixels." },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button to click (default 'left')."
+                    },
+                    "double_click": {
+                        "type": "boolean",
+                        "description": "Whether to double-click (default false)."
+                    }
+                },
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "mouse_drag",
+            description: "Press and hold the left mouse button at (x1, y1), drag smoothly to (x2, y2), and release.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x1": { "type": "integer", "description": "Start X coordinate in screen pixels." },
+                    "y1": { "type": "integer", "description": "Start Y coordinate in screen pixels." },
+                    "x2": { "type": "integer", "description": "End X coordinate in screen pixels." },
+                    "y2": { "type": "integer", "description": "End Y coordinate in screen pixels." }
+                },
+                "required": ["x1", "y1", "x2", "y2"]
+            }),
+        },
+        ToolSpec {
+            name: "mouse_scroll",
+            description: "Scroll the mouse wheel vertically. Positive delta scrolls up; negative delta scrolls down (e.g. -3 scrolls down 3 notches).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "delta": { "type": "integer", "description": "Scroll notches: positive = up, negative = down." },
+                    "x": { "type": "integer", "description": "Optional X coordinate to move cursor to before scrolling." },
+                    "y": { "type": "integer", "description": "Optional Y coordinate to move cursor to before scrolling." }
+                },
+                "required": ["delta"]
+            }),
+        },
+        ToolSpec {
+            name: "keyboard_type",
+            description: "Type arbitrary Unicode text into the currently focused window as if typed on the keyboard.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to type." }
+                },
+                "required": ["text"]
+            }),
+        },
+        ToolSpec {
+            name: "keyboard_press",
+            description: "Press a key or keyboard shortcut combination such as 'Enter', 'Escape', 'Ctrl+C', 'Ctrl+L', 'Alt+Tab', 'Win', 'Back', 'Tab', 'F5', or arrow keys.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "combo": { "type": "string", "description": "Key or '+'-separated combo, e.g. 'Ctrl+C', 'Alt+Tab', 'Enter'." }
+                },
+                "required": ["combo"]
+            }),
+        },
+        ToolSpec {
+            name: "list_windows",
+            description: "List visible desktop windows with their titles and screen bounding boxes.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "focus_window",
+            description: "Bring a visible window whose title matches title_query (case-insensitive substring) to the foreground.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title_query": { "type": "string", "description": "Case-insensitive substring of the window title to focus." }
+                },
+                "required": ["title_query"]
+            }),
+        },
+        ToolSpec {
+            name: "launch_app",
+            description: "Launch an installed Windows application or Steam game by name (e.g. 'Discord', 'notepad', 'chrome', 'Dead by Daylight', 'Schedule I'), open a file/folder, or open a URL (e.g. 'https://example.com'). Conversational words like 'app', 'game', or 'on my screen' are stripped automatically.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Application name, executable path, file path, or URL to open." }
+                },
+                "required": ["target"]
+            }),
+        },
+        ToolSpec {
+            name: "desktop_actions",
+            description: "Execute multiple desktop actions sequentially in a single tool call (much faster than separate calls). Each step object must have 'action' (mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_press, focus_window, launch_app, click_element, set_text, select_menu_item, resize_window, snap_window, maximize_window, minimize_window, move_window_to_monitor, wait) plus that action's fields ('wait' takes 'ms' clamped to 0..=3000).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of action objects to execute.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": [
+                                        "mouse_move",
+                                        "mouse_click",
+                                        "mouse_drag",
+                                        "mouse_scroll",
+                                        "keyboard_type",
+                                        "keyboard_press",
+                                        "focus_window",
+                                        "launch_app",
+                                        "click_element",
+                                        "set_text",
+                                        "select_menu_item",
+                                        "resize_window",
+                                        "snap_window",
+                                        "maximize_window",
+                                        "minimize_window",
+                                        "move_window_to_monitor",
+                                        "wait"
+                                    ]
+                                },
+                                "ms": { "type": "integer", "description": "Delay in milliseconds for 'wait' (0..=3000)." }
+                            },
+                            "required": ["action"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }),
+        },
+        ToolSpec {
+            name: "list_elements",
+            description: "List accessible UI Automation elements (buttons, edit fields, menus, tabs, etc.) of a target window (or foreground window) with names and bounding boxes. More reliable than pixel coordinates for named controls.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "window": { "type": "string", "description": "Optional window title query; defaults to the foreground window." },
+                    "query": { "type": "string", "description": "Optional name/automation-id/control-type filter; omit or '*' for all controls." },
+                    "control_type": { "type": "string", "description": "Optional control type filter: button, edit, menu_item, menu, checkbox, tab_item, list_item, tree_item, hyperlink, etc." },
+                    "limit": { "type": "integer", "description": "Maximum elements to show (1..80, default 30)." }
+                },
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "find_element",
+            description: "Find best-matching accessible UI Automation controls by visible name, automation id, or mixed query such as 'Save button'. Returns ranked controls with bounding boxes; use click_element/set_text/select_menu_item to act on them.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Element name, automation id, or descriptive words." },
+                    "window": { "type": "string", "description": "Optional window title query; defaults to the foreground window." },
+                    "control_type": { "type": "string", "description": "Optional control type filter (button, edit, menu_item, etc.)." },
+                    "limit": { "type": "integer", "description": "Maximum matches (1..80, default 12)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "click_element",
+            description: "Click/invoke a named accessible control (button, menu item, tab, checkbox, link, list item) through UI Automation instead of fragile pixel coordinates. Falls back to clicking its center if no invoke pattern exists.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Visible control name, automation id, or descriptive query." },
+                    "window": { "type": "string", "description": "Optional window title query; defaults to the foreground window." },
+                    "control_type": { "type": "string", "description": "Optional control type filter." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "set_text",
+            description: "Set text in a named editable field via UI Automation ValuePattern (or focus + type fallback). Refuses to write into password/sensitive fields.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Visible field name, automation id, or descriptive query." },
+                    "text": { "type": "string", "description": "Text to place in the field." },
+                    "window": { "type": "string", "description": "Optional window title query; defaults to the foreground window." },
+                    "control_type": { "type": "string", "description": "Optional control type filter (defaults to edit)." }
+                },
+                "required": ["query", "text"]
+            }),
+        },
+        ToolSpec {
+            name: "select_menu_item",
+            description: "Open a menu (if needed) and select/click a named menu item through UI Automation.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Menu item or menu name to select." },
+                    "window": { "type": "string", "description": "Optional window title query; defaults to the foreground window/desktop popups." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "snap_window",
+            description: "Snap a named window to the left or right half of its current monitor.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title_query": { "type": "string", "description": "Window title query." },
+                    "edge": { "type": "string", "enum": ["left", "right"], "description": "Screen half to snap to." }
+                },
+                "required": ["title_query", "edge"]
+            }),
+        },
+        ToolSpec {
+            name: "maximize_window",
+            description: "Maximize a named window.",
+            parameters: json!({
+                "type": "object",
+                "properties": { "title_query": { "type": "string" } },
+                "required": ["title_query"]
+            }),
+        },
+        ToolSpec {
+            name: "minimize_window",
+            description: "Minimize a named window.",
+            parameters: json!({
+                "type": "object",
+                "properties": { "title_query": { "type": "string" } },
+                "required": ["title_query"]
+            }),
+        },
+        ToolSpec {
+            name: "close_window",
+            description: "Request graceful close of a named window (WM_CLOSE). Requires 'Allow risky desktop actions' in Settings.",
+            parameters: json!({
+                "type": "object",
+                "properties": { "title_query": { "type": "string" } },
+                "required": ["title_query"]
+            }),
+        },
+        ToolSpec {
+            name: "hide_other_windows",
+            description: "Minimize all visible windows except the matching window (or the foreground window when omitted).",
+            parameters: json!({
+                "type": "object",
+                "properties": { "title_query": { "type": "string", "description": "Optional window to keep visible." } },
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "move_window_to_monitor",
+            description: "Move a named window to the next or previous monitor, centered on that monitor's work area.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title_query": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["next", "previous"] }
+                },
+                "required": ["title_query", "direction"]
+            }),
+        },
+        ToolSpec {
+            name: "resize_window",
+            description: "Resize a named window to the given width and height in screen pixels (keeping its top-left position).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title_query": { "type": "string" },
+                    "width": { "type": "integer", "description": "Target width 160..10000." },
+                    "height": { "type": "integer", "description": "Target height 90..10000." }
+                },
+                "required": ["title_query", "width", "height"]
+            }),
+        },
+        ToolSpec {
+            name: "undo_last_action",
+            description: "Send Ctrl+Z to undo the most recent typing/set_text action when it is still the latest desktop action and less than 60 seconds old. Window/mouse actions cannot be undone automatically.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+    ]
+}
+
+/// OpenAI function-calling tool definitions for all desktop control tools.
+pub fn tool_definitions_openai() -> Vec<Value> {
+    tool_specs()
+        .into_iter()
+        .map(|spec| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                }
+            })
+        })
+        .collect()
+}
+
+/// MCP `tools/list` tool definitions for all desktop control tools.
+pub fn tool_definitions_mcp() -> Vec<Value> {
+    tool_specs()
+        .into_iter()
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "description": spec.description,
+                "inputSchema": spec.parameters,
+            })
+        })
+        .collect()
+}
+
+fn req_i32(args: &Value, key: &str) -> Result<i32> {
+    let val = args
+        .get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .ok_or_else(|| anyhow!("missing or invalid integer argument '{key}'"))?;
+    i32::try_from(val).map_err(|_| anyhow!("argument '{key}' out of i32 range"))
+}
+
+fn opt_i32(args: &Value, key: &str) -> Option<i32> {
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .and_then(|v| i32::try_from(v).ok())
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing or invalid string argument '{key}'"))
+}
+
+fn req_window_query(args: &Value) -> Result<&str> {
+    args.get("title_query")
+        .or_else(|| args.get("query"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing window title_query"))
+}
+
+fn opt_window_query(args: &Value) -> Option<&str> {
+    args.get("window")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn opt_control_type(args: &Value) -> Option<&str> {
+    args.get("control_type")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn looks_like_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("shell:")
+        || lower.contains("://")
+}
+
+/// Execute a desktop control tool by name with JSON arguments using the default safety policy.
+#[allow(dead_code)]
+pub fn execute_tool(name: &str, args: &Value) -> Result<ToolExecutionOutput> {
+    execute_tool_with_config(name, args, &crate::config::DesktopControlConfig::default())
+}
+
+/// Executes a desktop control tool with emergency-stop gating, allow/deny policy, risky-action
+/// confirmation setting, password protection, and JSONL/in-memory audit logging.
+pub fn execute_tool_with_config(
+    name: &str,
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<ToolExecutionOutput> {
+    if emergency_stop_requested() {
+        bail!("Emergency stop is active; desktop actions are paused until re-armed.");
+    }
+    if !cfg.enabled {
+        bail!("Desktop control is disabled in Settings.");
+    }
+    match name {
+        "launch_app" => {
+            let target = req_str(args, "target")?;
+            if looks_like_url(target) {
+                check_url_policy(target, cfg)?;
+            } else {
+                check_app_policy(target, cfg)?;
+            }
+        }
+        "focus_window" | "snap_window" | "maximize_window" | "minimize_window" | "close_window"
+        | "resize_window" | "move_window_to_monitor" | "hide_other_windows" => {
+            if let Ok(query) = req_window_query(args) {
+                check_window_policy(query, cfg)?;
+            }
+            if name == "close_window" {
+                risky_action_allowed("close_window", cfg)?;
+            }
+        }
+        "keyboard_press" => {
+            let combo = req_str(args, "combo")?;
+            if is_destructive_key_combo(combo) {
+                risky_action_allowed(&format!("keyboard_press '{combo}'"), cfg)?;
+            }
+        }
+        "keyboard_type" | "set_text"
+            if crate::ui_automation::focused_element_is_password() =>
+        {
+            bail!("Refusing to write into a password/sensitive field.");
+        }
+        _ => {}
+    }
+    let res = execute_tool_inner(name, args, cfg);
+    let undoable = matches!(name, "keyboard_type" | "set_text");
+    match &res {
+        Ok(out) => record_desktop_audit(name, args, &out.text, undoable),
+        Err(err) => record_desktop_audit(name, args, &format!("error: {err:#}"), false),
+    }
+    res
+}
+
+fn execute_tool_inner(
+    name: &str,
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<ToolExecutionOutput> {
+    match name {
+        "capture_screen" => {
+            let max_width = opt_i32(args, "max_width").unwrap_or(1024).max(0) as u32;
+            let (jpeg, img_w, img_h, screen_w, screen_h) = capture_screen_jpeg(max_width)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            Ok(ToolExecutionOutput {
+                text: format!(
+                    "Captured primary screen ({screen_w}x{screen_h} pixels; image resized to {img_w}x{img_h}). Use full-screen coordinates (x: 0..{screen_w}, y: 0..{screen_h}) for mouse actions."
+                ),
+                image_base64: Some(b64),
+                image_mime: Some("image/jpeg"),
+            })
+        }
+        "mouse_move" => {
+            let x = req_i32(args, "x")?;
+            let y = req_i32(args, "y")?;
+            mouse_move(x, y)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Moved mouse to ({x}, {y})."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "mouse_click" => {
+            let x = opt_i32(args, "x");
+            let y = opt_i32(args, "y");
+            let button = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
+            let double_click = args
+                .get("double_click")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            mouse_click(x, y, button, double_click)?;
+            let action = if double_click {
+                "Double-clicked"
+            } else {
+                "Clicked"
+            };
+            let loc = match (x, y) {
+                (Some(px), Some(py)) => format!(" at ({px}, {py})"),
+                _ => String::new(),
+            };
+            Ok(ToolExecutionOutput {
+                text: format!("{action} {button} mouse button{loc}."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "mouse_drag" => {
+            let x1 = req_i32(args, "x1")?;
+            let y1 = req_i32(args, "y1")?;
+            let x2 = req_i32(args, "x2")?;
+            let y2 = req_i32(args, "y2")?;
+            mouse_drag(x1, y1, x2, y2)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Dragged mouse from ({x1}, {y1}) to ({x2}, {y2})."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "mouse_scroll" => {
+            let delta = req_i32(args, "delta")?;
+            let x = opt_i32(args, "x");
+            let y = opt_i32(args, "y");
+            mouse_scroll(delta, x, y)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Scrolled mouse wheel by {delta} notches."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "keyboard_type" => {
+            let text = req_str(args, "text")?;
+            keyboard_type(text)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Typed {} characters.", text.chars().count()),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "keyboard_press" => {
+            let combo = req_str(args, "combo")?;
+            keyboard_press(combo)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Pressed key combo '{combo}'."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "list_windows" => {
+            let windows = list_windows();
+            let text = serde_json::to_string_pretty(&windows)
+                .unwrap_or_else(|_| format!("{} visible windows", windows.len()));
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "focus_window" => {
+            let query = req_str(args, "title_query")?;
+            let matched = focus_window(query)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Focused window: {matched}"),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "launch_app" => {
+            let target = req_str(args, "target")?;
+            launch_app(target)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Launched '{target}'."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "desktop_actions" => {
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("missing or invalid array argument 'steps'"))?;
+            if steps.is_empty() {
+                bail!("'steps' array cannot be empty");
+            }
+            let mut results = Vec::with_capacity(steps.len());
+            for (idx, step) in steps.iter().enumerate() {
+                let action = req_str(step, "action")?;
+                match action {
+                    "wait" => {
+                        let ms = opt_i32(step, "ms").unwrap_or(100).clamp(0, 3000) as u64;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        results.push(format!("{}. Waited {ms}ms.", idx + 1));
+                    }
+                    "mouse_move" | "mouse_click" | "mouse_drag" | "mouse_scroll"
+                    | "keyboard_type" | "keyboard_press" | "focus_window" | "launch_app"
+                    | "click_element" | "set_text" | "select_menu_item" | "resize_window"
+                    | "snap_window" | "maximize_window" | "minimize_window"
+                    | "move_window_to_monitor" => {
+                        let out = execute_tool_with_config(action, step, cfg)
+                            .with_context(|| format!("step {} ('{action}') failed", idx + 1))?;
+                        results.push(format!("{}. {}", idx + 1, out.text));
+                    }
+                    other => bail!("step {} has unknown desktop action '{other}'", idx + 1),
+                }
+            }
+            Ok(ToolExecutionOutput {
+                text: format!(
+                    "Executed {} desktop actions:\n{}",
+                    results.len(),
+                    results.join("\n")
+                ),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "list_elements" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            let limit = opt_i32(args, "limit").unwrap_or(30).clamp(1, 80) as usize;
+            let elements = crate::ui_automation::find_elements(
+                opt_window_query(args),
+                query,
+                opt_control_type(args),
+                limit,
+            )?;
+            Ok(ToolExecutionOutput {
+                text: crate::ui_automation::format_elements(&elements, limit),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "find_element" => {
+            let query = req_str(args, "query")?;
+            let limit = opt_i32(args, "limit").unwrap_or(12).clamp(1, 80) as usize;
+            let elements = crate::ui_automation::find_elements(
+                opt_window_query(args),
+                query,
+                opt_control_type(args),
+                limit,
+            )?;
+            Ok(ToolExecutionOutput {
+                text: crate::ui_automation::format_elements(&elements, limit),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "click_element" => {
+            let query = req_str(args, "query")?;
+            let result = crate::ui_automation::click_element(
+                opt_window_query(args),
+                query,
+                opt_control_type(args),
+            )?;
+            Ok(ToolExecutionOutput {
+                text: result,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "set_text" => {
+            let query = req_str(args, "query")?;
+            let text = req_str(args, "text")?;
+            let result = crate::ui_automation::set_element_text(
+                opt_window_query(args),
+                query,
+                opt_control_type(args),
+                text,
+            )?;
+            Ok(ToolExecutionOutput {
+                text: result,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "select_menu_item" => {
+            let query = req_str(args, "query")?;
+            let result = crate::ui_automation::select_menu_item(opt_window_query(args), query)?;
+            Ok(ToolExecutionOutput {
+                text: result,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "snap_window" => {
+            let query = req_window_query(args)?;
+            let edge = match req_str(args, "edge")?.trim().to_ascii_lowercase().as_str() {
+                "left" => SnapEdge::Left,
+                "right" => SnapEdge::Right,
+                other => bail!("invalid snap edge '{other}'; use 'left' or 'right'"),
+            };
+            let text = snap_window(query, edge)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "maximize_window" => {
+            let text = maximize_window(req_window_query(args)?)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "minimize_window" => {
+            let text = minimize_window(req_window_query(args)?)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "close_window" => {
+            let text = close_window(req_window_query(args)?)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "hide_other_windows" => {
+            let query = args
+                .get("title_query")
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let text = hide_other_windows(query)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "move_window_to_monitor" => {
+            let query = req_window_query(args)?;
+            let direction = match req_str(args, "direction")?.trim().to_ascii_lowercase().as_str() {
+                "next" => MonitorDirection::Next,
+                "previous" | "prev" => MonitorDirection::Previous,
+                other => bail!("invalid monitor direction '{other}'; use 'next' or 'previous'"),
+            };
+            let text = move_window_to_monitor(query, direction)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "resize_window" => {
+            let query = req_window_query(args)?;
+            let width = req_i32(args, "width")?;
+            let height = req_i32(args, "height")?;
+            let text = resize_window(query, width, height)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "undo_last_action" => {
+            let recent = recent_desktop_audit(1);
+            let Some(last) = recent.first() else {
+                bail!("No recent desktop action to undo.");
+            };
+            if !last.undoable || !matches!(last.tool.as_str(), "keyboard_type" | "set_text") {
+                bail!(
+                    "The last desktop action ('{}') cannot be undone automatically.",
+                    last.tool
+                );
+            }
+            if audit_now_unix().saturating_sub(last.unix) > 60 {
+                bail!("The last text action is older than 60 seconds and cannot be undone safely.");
+            }
+            keyboard_press("Ctrl+Z")?;
+            Ok(ToolExecutionOutput {
+                text: format!("Sent Ctrl+Z to undo the last text action ({}).", last.tool),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        other => bail!("unknown desktop tool '{other}'"),
+    }
+}

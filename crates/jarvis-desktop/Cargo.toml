@@ -1,0 +1,47 @@
+[package]
+name = "jarvis-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Windows PC-control tools (windows, UI Automation, input, screen capture)."
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = []
+harness = []
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+bevy_ecs = { workspace = true }
+image = { workspace = true, features = ["png", "jpeg"] }
+jarvis-policy = { workspace = true }
+open = { workspace = true }
+rig-core = { workspace = true }
+rig-ecs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = { workspace = true }

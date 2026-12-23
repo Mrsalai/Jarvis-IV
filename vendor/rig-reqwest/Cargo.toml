@@ -1,0 +1,45 @@
+[package]
+name = "rig-reqwest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Vendored Rig reqwest HTTP transport for standalone J.A.R.V.I.S."
+
+[lints]
+workspace = true
+
+[features]
+default = ["rustls"]
+socks = ["reqwest/socks"]
+rustls = [
+    "dep:tracing",
+    "dep:webpki-root-certs",
+    "reqwest/rustls",
+    "reqwest/charset",
+    "reqwest/http2",
+    "reqwest/system-proxy",
+]
+native-tls = [
+    "reqwest/native-tls",
+    "reqwest/charset",
+    "reqwest/http2",
+    "reqwest/system-proxy",
+]
+reqwest-middleware = []
+reqwest-middleware-rustls = []
+reqwest-middleware-native-tls = []
+
+[dependencies]
+rig-http = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream", "multipart"] }
+bytes = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rig-http = { workspace = true, features = ["tokio"] }
+tracing = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }

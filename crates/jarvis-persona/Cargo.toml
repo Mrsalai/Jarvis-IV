@@ -1,0 +1,20 @@
+[package]
+name = "jarvis-persona"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Voice-first J.A.R.V.I.S. system prompt helpers."
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = []
+harness = []
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }

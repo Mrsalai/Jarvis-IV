@@ -1,0 +1,9 @@
+/target/
+/dist/
+/logs/
+/models/whisper/
+/models/openvino_cache/
+settings.toml
+hud_state.toml
+*.part
+*.log

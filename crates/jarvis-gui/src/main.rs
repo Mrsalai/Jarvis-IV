@@ -1,0 +1,19 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use jarvis_gui::LaunchMode;
+
+fn main() -> iced::Result {
+    let home = jarvis_gui::default_home();
+    let mut mode = LaunchMode::Auto;
+
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--gui" => mode = LaunchMode::ControlCenter,
+            "--setup" => mode = LaunchMode::SetupWizard,
+            "--hud" => mode = LaunchMode::HudOnly,
+            _ => {}
+        }
+    }
+
+    jarvis_gui::run_tray_app(home, mode)
+}

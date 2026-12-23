@@ -1,0 +1,23 @@
+[package]
+name = "rig-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Vendored Rig conversation memory store for standalone J.A.R.V.I.S."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fs = []
+test-utils = []
+
+[dependencies]
+base64 = { workspace = true }
+memchr = { workspace = true }
+rig-core = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

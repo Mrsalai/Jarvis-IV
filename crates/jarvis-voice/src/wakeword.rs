@@ -1,0 +1,627 @@
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+
+use anyhow::{Context, Result};
+use ort::session::Session;
+use ort::value::TensorRef;
+use std::collections::VecDeque;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub const CHUNK_SAMPLES: usize = 1280; // 80 ms @ 16 kHz
+pub const MEL_CONTEXT_EXTRA: usize = 160 * 3; // 480 samples
+pub const MEL_INPUT_LEN: usize = CHUNK_SAMPLES + MEL_CONTEXT_EXTRA; // 1760 samples
+pub const MEL_BINS: usize = 32;
+pub const EMBED_WINDOW_FRAMES: usize = 76;
+pub const EMBED_DIM: usize = 96;
+pub const CLASSIFIER_WINDOW: usize = 16;
+const MAX_RAW_SAMPLES: usize = 16_000 * 4;
+const MAX_MEL_FRAMES: usize = 970;
+const MAX_FEATURE_FRAMES: usize = 120;
+/// Barge-in during playback demands a stricter score than idle activation.
+pub const BARGE_IN_THRESHOLD_MARGIN: f32 = 0.06;
+/// Barge-in also requires one additional consecutive above-threshold frame to reject residual
+/// echo transients while still cutting speech in roughly 80 ms.
+pub const BARGE_IN_EXTRA_FRAMES: usize = 1;
+
+#[derive(Debug, Clone)]
+pub struct WakeEvent {
+    pub score: f32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakePhraseMatch {
+    WakeOnly,
+    WakeWithCommand(String),
+}
+
+/// Fixed built-in wake phrases recognized by the VAD + Whisper fallback.
+pub const BUILTIN_WAKE_PHRASES: &[&str] = &["Jarvis", "Hey Jarvis"];
+
+struct TranscriptWord {
+    norm: String,
+    byte_end: usize,
+}
+
+fn tokenize_with_spans(text: &str) -> Vec<TranscriptWord> {
+    let mut words = Vec::new();
+    let mut cur_norm = String::new();
+    let mut last_char_end = 0usize;
+
+    for (idx, ch) in text.char_indices() {
+        let ch_end = idx + ch.len_utf8();
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur_norm.push(lc);
+            }
+            last_char_end = ch_end;
+        } else if (ch == '\'' || ch == '\u{2019}') && !cur_norm.is_empty() {
+            // Keep apostrophe inside a contraction without splitting the word.
+            last_char_end = ch_end;
+        } else if !cur_norm.is_empty() {
+            words.push(TranscriptWord {
+                norm: std::mem::take(&mut cur_norm),
+                byte_end: last_char_end,
+            });
+        }
+    }
+    if !cur_norm.is_empty() {
+        words.push(TranscriptWord {
+            norm: cur_norm,
+            byte_end: last_char_end,
+        });
+    }
+    words
+}
+
+fn normalize_words(text: &str) -> Vec<String> {
+    tokenize_with_spans(text)
+        .into_iter()
+        .map(|w| w.norm)
+        .collect()
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let n = b_chars.len();
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+fn wake_word_matches(heard: &str, target: &str) -> bool {
+    if heard == target {
+        return true;
+    }
+    let target_len = target.chars().count();
+    let max_edits = if target_len >= 7 {
+        2
+    } else if target_len >= 4 {
+        1
+    } else {
+        0
+    };
+    if max_edits == 0 {
+        return false;
+    }
+    let heard_len = heard.chars().count();
+    if heard_len.abs_diff(target_len) > max_edits {
+        return false;
+    }
+    levenshtein_distance(heard, target) <= max_edits
+}
+
+/// Matches a Whisper transcript against the fixed built-in wake phrases ("Jarvis" / "Hey Jarvis").
+///
+/// Normalizes punctuation and casing, supports exact, prefix + trailing command, substring, and
+/// gentle per-word Levenshtein fuzzy tolerance (1 edit for words >= 4 chars, 2 edits for >= 7 chars).
+pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
+    let heard = tokenize_with_spans(transcript);
+    if heard.is_empty() {
+        return None;
+    }
+
+    // Check longer phrases first so multi-word wakes like "Hey Jarvis" take precedence over "Jarvis".
+    let mut normalized_phrases: Vec<Vec<String>> = BUILTIN_WAKE_PHRASES
+        .iter()
+        .map(|p| normalize_words(p))
+        .filter(|w| !w.is_empty())
+        .collect();
+    normalized_phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
+
+    for target_words in normalized_phrases {
+        let m = target_words.len();
+        if heard.len() < m {
+            continue;
+        }
+        for start in 0..=(heard.len() - m) {
+            let matched = (0..m).all(|k| wake_word_matches(&heard[start + k].norm, &target_words[k]));
+            if matched {
+                let end_byte = heard[start + m - 1].byte_end;
+                let trailing = transcript[end_byte..]
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '\u{2014}' | '\u{2013}')
+                    })
+                    .trim();
+                if trailing.chars().any(|c| c.is_alphanumeric()) {
+                    return Some(WakePhraseMatch::WakeWithCommand(trailing.to_string()));
+                }
+                return Some(WakePhraseMatch::WakeOnly);
+            }
+        }
+    }
+
+    None
+}
+
+/// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.
+#[inline]
+pub fn transform_mel(v: f32) -> f32 {
+    v / 10.0 + 2.0
+}
+
+struct WakeClassifier {
+    session: Session,
+    input_name: String,
+    label: String,
+    threshold: f32,
+    consecutive_hits: usize,
+}
+
+pub struct WakeWordDetector {
+    mel_session: Session,
+    mel_input_name: String,
+    emb_session: Session,
+    emb_input_name: String,
+    classifiers: Vec<WakeClassifier>,
+
+    raw_buffer: VecDeque<f32>,
+    pending_samples: usize,
+    mel_buffer: VecDeque<[f32; MEL_BINS]>,
+    feature_buffer: VecDeque<[f32; EMBED_DIM]>,
+
+    /// Reusable inference scratch buffers to keep the 80 ms wake-word step allocation-free.
+    raw_window: Vec<f32>,
+    mel_output_buf: Vec<f32>,
+    mel_window: Vec<[f32; MEL_BINS]>,
+    embedding_window: Vec<f32>,
+    classifier_window: Vec<f32>,
+    last_scores: Vec<(String, f32)>,
+    #[cfg(test)]
+    last_score: Option<f32>,
+
+    cooldown: Duration,
+    consecutive_required: usize,
+    last_trigger: Option<Instant>,
+}
+
+impl WakeWordDetector {
+    #[cfg(test)]
+    pub fn load(
+        mel_path: &Path,
+        emb_path: &Path,
+        cls_path: &Path,
+        threshold: f32,
+        cooldown_ms: u64,
+        consecutive_required: usize,
+    ) -> Result<Self> {
+        Self::load_with_alias(
+            mel_path,
+            emb_path,
+            cls_path,
+            "Hey Jarvis",
+            threshold,
+            None,
+            cooldown_ms,
+            consecutive_required,
+        )
+    }
+
+    /// Loads the shared openWakeWord feature front-end (mel + speech embedding) once and one
+    /// or more wake-word classifiers (e.g. "Hey Jarvis" plus a dedicated bare-"Jarvis" model).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_alias(
+        mel_path: &Path,
+        emb_path: &Path,
+        primary_path: &Path,
+        primary_label: &str,
+        primary_threshold: f32,
+        alias: Option<(&Path, &str, f32)>,
+        cooldown_ms: u64,
+        consecutive_required: usize,
+    ) -> Result<Self> {
+        let mel_session = crate::ort_env::build_cpu_session(mel_path, Some(1))
+            .with_context(|| format!("failed to load melspectrogram {}", mel_path.display()))?;
+        let emb_session = crate::ort_env::build_cpu_session(emb_path, Some(1))
+            .with_context(|| format!("failed to load embedding model {}", emb_path.display()))?;
+
+        let mel_input_name = mel_session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .unwrap_or_else(|| "input".to_string());
+        let emb_input_name = emb_session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .unwrap_or_else(|| "input_1".to_string());
+
+        let load_classifier = |path: &Path, label: &str, threshold: f32| -> Result<WakeClassifier> {
+            let session = crate::ort_env::build_cpu_session(path, Some(1))
+                .with_context(|| format!("failed to load wake-word classifier {}", path.display()))?;
+            let input_name = session
+                .inputs()
+                .first()
+                .map(|i| i.name().to_string())
+                .unwrap_or_else(|| "onnx::Flatten_0".to_string());
+            tracing::info!(
+                model = %path.display(),
+                label,
+                input = %input_name,
+                threshold,
+                "loaded wake-word classifier"
+            );
+            Ok(WakeClassifier {
+                session,
+                input_name,
+                label: label.to_string(),
+                threshold,
+                consecutive_hits: 0,
+            })
+        };
+
+        let mut classifiers = Vec::with_capacity(1 + usize::from(alias.is_some()));
+        classifiers.push(load_classifier(primary_path, primary_label, primary_threshold)?);
+        if let Some((alias_path, alias_label, alias_threshold)) = alias {
+            match load_classifier(alias_path, alias_label, alias_threshold) {
+                Ok(classifier) => classifiers.push(classifier),
+                Err(err) => {
+                    // Keep the primary wake word alive; the orchestrator detects
+                    // `has_alias() == false` and enables the VAD+Whisper bare-Jarvis fallback.
+                    tracing::warn!(
+                        error = %err,
+                        path = %alias_path.display(),
+                        "failed to load Jarvis alias wake model; continuing with primary wake word"
+                    );
+                }
+            }
+        }
+        let last_scores: Vec<(String, f32)> = classifiers
+            .iter()
+            .map(|c| (c.label.clone(), 0.0))
+            .collect();
+
+        tracing::info!(
+            mel_in = %mel_input_name,
+            emb_in = %emb_input_name,
+            classifiers = ?classifiers.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            "loaded openWakeWord pipeline"
+        );
+
+        Ok(Self {
+            mel_session,
+            mel_input_name,
+            emb_session,
+            emb_input_name,
+            classifiers,
+            raw_buffer: VecDeque::with_capacity(MAX_RAW_SAMPLES),
+            pending_samples: 0,
+            mel_buffer: VecDeque::with_capacity(MAX_MEL_FRAMES),
+            feature_buffer: VecDeque::with_capacity(MAX_FEATURE_FRAMES),
+            raw_window: vec![0.0; MEL_INPUT_LEN],
+            mel_output_buf: Vec::new(),
+            mel_window: Vec::new(),
+            embedding_window: vec![0.0; EMBED_WINDOW_FRAMES * MEL_BINS],
+            classifier_window: vec![0.0; CLASSIFIER_WINDOW * EMBED_DIM],
+            last_scores,
+            #[cfg(test)]
+            last_score: None,
+            cooldown: Duration::from_millis(cooldown_ms),
+            consecutive_required: consecutive_required.max(1),
+            last_trigger: None,
+        })
+    }
+
+    pub fn update_params(
+        &mut self,
+        primary_threshold: f32,
+        alias_threshold: Option<f32>,
+        cooldown_ms: u64,
+        consecutive_required: usize,
+    ) {
+        if let Some(classifier) = self.classifiers.first_mut() {
+            classifier.threshold = primary_threshold;
+        }
+        if let Some(threshold) = alias_threshold
+            && let Some(classifier) = self.classifiers.get_mut(1)
+        {
+            classifier.threshold = threshold;
+        }
+        self.cooldown = Duration::from_millis(cooldown_ms);
+        self.consecutive_required = consecutive_required.max(1);
+    }
+
+    /// True when a dedicated bare-word alias classifier is loaded alongside the primary model.
+    #[allow(dead_code)]
+    pub fn has_alias(&self) -> bool {
+        self.classifiers.len() > 1
+    }
+
+    /// Latest raw classifier scores in the same order as the loaded classifiers.
+    pub fn last_scores(&self) -> &[(String, f32)] {
+        &self.last_scores
+    }
+
+    pub fn reset(&mut self) {
+        self.raw_buffer.clear();
+        self.pending_samples = 0;
+        self.mel_buffer.clear();
+        self.feature_buffer.clear();
+        self.raw_window.fill(0.0);
+        self.mel_output_buf.clear();
+        self.mel_window.clear();
+        self.embedding_window.fill(0.0);
+        self.classifier_window.fill(0.0);
+        for classifier in &mut self.classifiers {
+            classifier.consecutive_hits = 0;
+        }
+        for slot in &mut self.last_scores {
+            slot.1 = 0.0;
+        }
+        #[cfg(test)]
+        {
+            self.last_score = None;
+        }
+    }
+
+    pub fn process_samples(&mut self, samples_16k: &[f32]) -> Result<Option<WakeEvent>> {
+        self.process_samples_inner(samples_16k, true, 0.0, 0)
+    }
+
+    /// Barge-in variant used while J.A.R.V.I.S. is speaking: raises the trigger threshold and
+    /// requires one extra consecutive frame so transient echo residuals cannot cut speech.
+    pub fn process_samples_barge_in(
+        &mut self,
+        samples_16k: &[f32],
+    ) -> Result<Option<WakeEvent>> {
+        self.process_samples_inner(
+            samples_16k,
+            true,
+            BARGE_IN_THRESHOLD_MARGIN,
+            BARGE_IN_EXTRA_FRAMES,
+        )
+    }
+
+    /// Feeds audio for calibration without firing wake events, returning the latest raw scores.
+    pub fn evaluate_samples(&mut self, samples_16k: &[f32]) -> Result<Vec<(String, f32)>> {
+        let _ = self.process_samples_inner(samples_16k, false, 0.0, 0)?;
+        Ok(self.last_scores.clone())
+    }
+
+    fn process_samples_inner(
+        &mut self,
+        samples_16k: &[f32],
+        allow_trigger: bool,
+        threshold_margin: f32,
+        extra_frames: usize,
+    ) -> Result<Option<WakeEvent>> {
+        for &s in samples_16k {
+            // openWakeWord expects int16-scaled float32 PCM in [-32768, 32767].
+            let scaled = (s * 32767.0).clamp(-32768.0, 32767.0);
+            if self.raw_buffer.len() >= MAX_RAW_SAMPLES {
+                self.raw_buffer.pop_front();
+            }
+            self.raw_buffer.push_back(scaled);
+            self.pending_samples += 1;
+
+            if self.pending_samples >= CHUNK_SAMPLES && self.raw_buffer.len() >= MEL_INPUT_LEN {
+                self.pending_samples = 0;
+                if let Some(ev) =
+                    self.step_inference(allow_trigger, threshold_margin, extra_frames)?
+                {
+                    return Ok(Some(ev));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn step_inference(
+        &mut self,
+        allow_trigger: bool,
+        threshold_margin: f32,
+        extra_frames: usize,
+    ) -> Result<Option<WakeEvent>> {
+        // 1. Mel-spectrogram: [1, 1760] -> [1, 1, frames, 32]
+        let skip = self.raw_buffer.len().saturating_sub(MEL_INPUT_LEN);
+        for (dst, src) in self.raw_window.iter_mut().zip(self.raw_buffer.iter().skip(skip)) {
+            *dst = *src;
+        }
+        {
+            let mel_tensor =
+                TensorRef::from_array_view(([1usize, MEL_INPUT_LEN], self.raw_window.as_slice()))
+                    .context("failed to build mel input tensor")?;
+            let mel_outputs = self
+                .mel_session
+                .run(ort::inputs![self.mel_input_name.as_str() => mel_tensor])
+                .context("melspectrogram inference failed")?;
+            let (_shape, mel_data) = mel_outputs[0]
+                .try_extract_tensor::<f32>()
+                .context("failed to extract melspectrogram output")?;
+            self.mel_output_buf.clear();
+            if self.mel_output_buf.capacity() < mel_data.len() {
+                self.mel_output_buf
+                    .reserve(mel_data.len() - self.mel_output_buf.capacity());
+            }
+            for &v in mel_data {
+                self.mel_output_buf.push(transform_mel(v));
+            }
+        }
+        self.mel_window.clear();
+        let frame_count = self.mel_output_buf.len() / MEL_BINS;
+        if self.mel_window.capacity() < frame_count {
+            self.mel_window.reserve(frame_count - self.mel_window.capacity());
+        }
+        for frame in self.mel_output_buf.as_chunks::<MEL_BINS>().0 {
+            let mut row = [0.0f32; MEL_BINS];
+            row.copy_from_slice(frame);
+            self.mel_window.push(row);
+        }
+        for &row in &self.mel_window {
+            if self.mel_buffer.len() >= MAX_MEL_FRAMES {
+                self.mel_buffer.pop_front();
+            }
+            self.mel_buffer.push_back(row);
+        }
+
+        // 2. Speech embedding: [1, 76, 32, 1] -> [1, 1, 1, 96]
+        if self.mel_buffer.len() < EMBED_WINDOW_FRAMES {
+            return Ok(None);
+        }
+        let skip = self.mel_buffer.len() - EMBED_WINDOW_FRAMES;
+        for (dst, row) in self
+            .embedding_window
+            .chunks_exact_mut(MEL_BINS)
+            .zip(self.mel_buffer.iter().skip(skip))
+        {
+            dst.copy_from_slice(row);
+        }
+        let emb_feat: Option<[f32; EMBED_DIM]> = {
+            let emb_tensor = TensorRef::from_array_view((
+                [1usize, EMBED_WINDOW_FRAMES, MEL_BINS, 1],
+                self.embedding_window.as_slice(),
+            ))
+            .context("failed to build embedding input tensor")?;
+            let emb_outputs = self
+                .emb_session
+                .run(ort::inputs![self.emb_input_name.as_str() => emb_tensor])
+                .context("embedding inference failed")?;
+            let (_shape, emb_data) = emb_outputs[0]
+                .try_extract_tensor::<f32>()
+                .context("failed to extract embedding output")?;
+            if emb_data.len() >= EMBED_DIM {
+                let mut feat = [0.0f32; EMBED_DIM];
+                feat.copy_from_slice(&emb_data[..EMBED_DIM]);
+                Some(feat)
+            } else {
+                None
+            }
+        };
+        if let Some(feat) = emb_feat {
+            if self.feature_buffer.len() >= MAX_FEATURE_FRAMES {
+                self.feature_buffer.pop_front();
+            }
+            self.feature_buffer.push_back(feat);
+        }
+
+        // 3. Classifier: [1, 16, 96] -> [1, 1]
+        if self.feature_buffer.len() < CLASSIFIER_WINDOW {
+            return Ok(None);
+        }
+        let skip_f = self.feature_buffer.len() - CLASSIFIER_WINDOW;
+        for (dst, vec) in self
+            .classifier_window
+            .chunks_exact_mut(EMBED_DIM)
+            .zip(self.feature_buffer.iter().skip(skip_f))
+        {
+            dst.copy_from_slice(vec);
+        }
+        let consecutive_required = self.consecutive_required.saturating_add(extra_frames);
+        let mut triggered: Option<(usize, f32)> = None;
+        {
+            let WakeWordDetector {
+                classifiers,
+                classifier_window,
+                last_scores,
+                ..
+            } = self;
+            let window = classifier_window.as_slice();
+            for (idx, classifier) in classifiers.iter_mut().enumerate() {
+                let score: f32 = {
+                    let cls_tensor = TensorRef::from_array_view((
+                        [1usize, CLASSIFIER_WINDOW, EMBED_DIM],
+                        window,
+                    ))
+                    .context("failed to build classifier input tensor")?;
+                    let cls_outputs = classifier
+                        .session
+                        .run(ort::inputs![classifier.input_name.as_str() => cls_tensor])
+                        .context("wake-word classifier inference failed")?;
+                    let (_shape, score_data) = cls_outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .context("failed to extract wake-word score")?;
+                    score_data.first().copied().unwrap_or(0.0)
+                };
+                if let Some(slot) = last_scores.get_mut(idx) {
+                    slot.1 = score;
+                }
+                if allow_trigger {
+                    let effective_threshold =
+                        (classifier.threshold + threshold_margin).clamp(0.0, 0.995);
+                    if score >= effective_threshold {
+                        classifier.consecutive_hits =
+                            classifier.consecutive_hits.saturating_add(1);
+                    } else {
+                        classifier.consecutive_hits = 0;
+                    }
+                    if classifier.consecutive_hits >= consecutive_required
+                        && triggered.is_none_or(|(_, best)| score > best)
+                    {
+                        triggered = Some((idx, score));
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_score = self.last_scores.first().map(|(_, score)| *score);
+        }
+
+        let cooldown_ok = self
+            .last_trigger
+            .map(|t| t.elapsed() >= self.cooldown)
+            .unwrap_or(true);
+
+        if let Some((idx, score)) = triggered
+            && cooldown_ok
+        {
+            let label = self
+                .classifiers
+                .get(idx)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| "Wake word".to_string());
+            tracing::info!(score, wake_word = %label, "wake word detected");
+            self.reset();
+            self.last_trigger = Some(Instant::now());
+            return Ok(Some(WakeEvent { score, label }));
+        }
+
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+pub fn last_slice_vec(buf: &VecDeque<f32>, count: usize) -> Vec<f32> {
+    let skip = buf.len().saturating_sub(count);
+    buf.iter().skip(skip).copied().collect()
+}

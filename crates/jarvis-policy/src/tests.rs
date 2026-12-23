@@ -1,0 +1,167 @@
+use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+use rig_harness::prelude::*;
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn stages_are_ordered() {
+    rig_defaults_test_support::assert_stages_ordered(JarvisPolicyPlugin);
+}
+
+#[test]
+fn classifies_safe_reversible_and_risky_calls() {
+    let settings = JarvisPolicySettings::default();
+    let empty = Map::new();
+
+    assert_eq!(
+        classify_tool_call("list_windows", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("capture_screen", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("focus_window", &empty, &settings).0,
+        ActionTier::Reversible
+    );
+    assert_eq!(
+        classify_tool_call("close_window", &empty, &settings).0,
+        ActionTier::Risky
+    );
+    assert_eq!(
+        classify_tool_call("shell", &empty, &settings).0,
+        ActionTier::Risky
+    );
+
+    let mut alt_f4 = Map::new();
+    alt_f4.insert("keys".to_owned(), json!("Alt+F4"));
+    assert_eq!(
+        classify_tool_call("keyboard_press", &alt_f4, &settings).0,
+        ActionTier::Risky
+    );
+
+    let mut safe_key = Map::new();
+    safe_key.insert("keys".to_owned(), json!("Ctrl+C"));
+    assert_eq!(
+        classify_tool_call("keyboard_press", &safe_key, &settings).0,
+        ActionTier::Reversible
+    );
+
+    let custom = JarvisPolicySettings {
+        auto_allow_tools: vec!["shell".to_owned()],
+        extra_tier2_tools: vec!["launch_app".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+    assert_eq!(
+        classify_tool_call("shell", &empty, &custom).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("launch_app", &empty, &custom).0,
+        ActionTier::Risky
+    );
+}
+
+#[test]
+fn app_allowlist_and_denylist_filter_targets() {
+    let settings = JarvisPolicySettings {
+        app_allowlist: vec!["notepad".to_owned(), "code".to_owned()],
+        app_denylist: vec!["powershell".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    let mut allowed = Map::new();
+    allowed.insert("app".to_owned(), json!("Notepad"));
+    assert!(app_list_refusal("launch_app", &allowed, &settings).is_none());
+
+    let mut denied = Map::new();
+    denied.insert("app".to_owned(), json!("PowerShell"));
+    assert!(app_list_refusal("launch_app", &denied, &settings).is_some());
+
+    let mut unlisted = Map::new();
+    unlisted.insert("app".to_owned(), json!("Calculator"));
+    assert!(app_list_refusal("launch_app", &unlisted, &settings).is_some());
+}
+
+fn make_tool_request(name: &str, args: Map<String, Value>) -> Option<ToolRequest> {
+    let tool_name = ToolName::new(name).ok()?;
+    Some(ToolRequest {
+        call: ToolCall::new(
+            CallId::from_wire("call-1"),
+            ToolFunction::new(tool_name, Value::Object(args)),
+        ),
+    })
+}
+
+fn make_policy_app(settings_toml: &str) -> App {
+    let mut app = App::new();
+    app.insert_resource(Settings::from_toml(settings_toml))
+        .add_plugins(AgentPlugin)
+        .add_plugins(rig_harness::ask::AskPlugin)
+        .add_plugins(JarvisPolicyPlugin);
+    app
+}
+
+#[test]
+fn safe_call_skips_approval_and_risky_call_requests_approval() {
+    let mut app = make_policy_app("");
+    let Some(safe_req) = make_tool_request("list_windows", Map::new()) else {
+        return;
+    };
+    let Some(risky_req) = make_tool_request("close_window", Map::new()) else {
+        return;
+    };
+    let safe_call = app
+        .world_mut()
+        .spawn((safe_req, Admitted, Decision::default()))
+        .id();
+    let risky_call = app
+        .world_mut()
+        .spawn((risky_req, Admitted, Decision::default()))
+        .id();
+
+    let mut gate = Schedule::default();
+    gate.add_systems(gate_desktop_and_risky_calls);
+    gate.run(app.world_mut());
+
+    assert!(app.world().get::<NeedsApproval>(safe_call).is_none());
+    assert!(app.world().get::<NeedsApproval>(risky_call).is_some());
+}
+
+#[test]
+fn emergency_stop_refuses_non_safe_calls() {
+    let mut app = make_policy_app("");
+    app.world().resource::<EmergencyStop>().trigger();
+
+    let Some(safe_req) = make_tool_request("list_windows", Map::new()) else {
+        return;
+    };
+    let Some(rev_req) = make_tool_request("focus_window", Map::new()) else {
+        return;
+    };
+    let safe_call = app
+        .world_mut()
+        .spawn((safe_req, Admitted, Decision::default()))
+        .id();
+    let reversible_call = app
+        .world_mut()
+        .spawn((rev_req, Admitted, Decision::default()))
+        .id();
+
+    let mut gate = Schedule::default();
+    gate.add_systems(gate_desktop_and_risky_calls);
+    gate.run(app.world_mut());
+
+    assert!(
+        app.world()
+            .get::<Decision>(safe_call)
+            .is_some_and(|d| !d.is_decided())
+    );
+    assert!(
+        app.world()
+            .get::<Decision>(reversible_call)
+            .is_some_and(Decision::is_decided)
+    );
+}

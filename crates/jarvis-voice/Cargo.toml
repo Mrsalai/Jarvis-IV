@@ -1,0 +1,47 @@
+[package]
+name = "jarvis-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local Windows voice, openWakeWord, Silero VAD, Whisper ONNX/NPU STT, and Piper/Kokoro TTS."
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = []
+harness = []
+candle = []
+
+[dependencies]
+anyhow = { workspace = true }
+cpal = { workspace = true }
+crossbeam-channel = { workspace = true }
+futures = { workspace = true }
+ort = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "stream", "system-proxy"] }
+rodio = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokenizers = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "fs", "io-util"] }
+tracing = { workspace = true }
+uccharan = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = { workspace = true }

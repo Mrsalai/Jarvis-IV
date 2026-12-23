@@ -1,0 +1,2475 @@
+//! Main Iced 0.14 application state, tabs, update loop, and views.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use iced::widget::{
+    Space, button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable,
+    slider, text, text_input,
+};
+use iced::window::{self, Level, Position};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme, time};
+use jarvis_desktop::CursorMode;
+use jarvis_desktop::desktop_control::{self, DesktopAuditEntry, WindowInfo};
+use jarvis_voice::audio::capture::list_input_devices;
+use jarvis_voice::audio::playback::list_output_devices;
+use jarvis_voice::worker::spawn_voice_worker;
+use jarvis_voice::{
+    DownloadEvent, ModelDownloadHandle, SentenceChunker, SttComputeDevice, VoiceCommand,
+    VoiceEvent, VoiceHandle, ensure_portable_onnxruntime, missing_download_specs,
+    parse_voice_approval, spawn_bundle_models, spawn_model_download,
+};
+
+use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
+use crate::arc_reactor::{ReactorPhase, reactor_canvas};
+use crate::floating_hud::{
+    FloatingOrbCanvas, HudPlacement, ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH, load_hud_placement,
+    save_hud_placement,
+};
+use crate::settings_io::{
+    JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, detected_provider_env_keys,
+    format_csv_list, is_jarvis_configured, load_gui_config, parse_csv_list, provider_preset,
+    save_gui_config,
+};
+use crate::theme::{
+    AMBER, BG_DEEP, CYAN_CORE, GREEN_OK, RED_DANGER, TEXT_MUTED, TEXT_PRIMARY, alert_banner_style,
+    badge_style, card_style, danger_button, elevated_style, ghost_button, header_style, nav_button,
+    primary_button, sidebar_style,
+};
+use crate::tray::{TrayEvent, TrayHandle};
+use crate::wizard::{
+    COMPUTE_DEVICES, CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES, WizardStep,
+    compute_device_label, cursor_mode_label, parse_compute_device, parse_cursor_mode, view_wizard,
+};
+
+/// Startup launch mode for the unified system tray application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Opens Floating HUD if configured, otherwise opens the Setup Wizard.
+    Auto,
+    /// Opens the Control Center dashboard (or Setup Wizard if not configured).
+    ControlCenter,
+    /// Opens directly to the Setup Wizard.
+    SetupWizard,
+    /// Opens directly to the floating orb HUD.
+    HudOnly,
+}
+
+/// Top-level navigation tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Dashboard,
+    Voice,
+    Desktop,
+    Settings,
+    Wizard,
+}
+
+impl Tab {
+    const ALL: &[Self] = &[
+        Self::Dashboard,
+        Self::Voice,
+        Self::Desktop,
+        Self::Settings,
+        Self::Wizard,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Voice => "Voice & Audio",
+            Self::Desktop => "PC Control",
+            Self::Settings => "Settings",
+            Self::Wizard => "Setup Wizard",
+        }
+    }
+}
+
+/// Sub-sections inside the reorganized Settings tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    LlmProvider,
+    PersonaSkills,
+    TrayPortable,
+    Logs,
+}
+
+impl SettingsSection {
+    const ALL: &[Self] = &[
+        Self::LlmProvider,
+        Self::PersonaSkills,
+        Self::TrayPortable,
+        Self::Logs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::LlmProvider => "LLM Provider",
+            Self::PersonaSkills => "Persona & Skills",
+            Self::TrayPortable => "Tray & Portable",
+            Self::Logs => "Activity Logs",
+        }
+    }
+}
+
+/// Messages driving the Iced Elm architecture loop.
+#[derive(Debug, Clone)]
+pub enum Message {
+    Tick,
+    SelectTab(Tab),
+    SelectSettingsSection(SettingsSection),
+    OpenControlCenter,
+    OpenSetupWizard,
+    ToggleHud,
+    CloseHud,
+    HudStartDrag,
+    HudToggleControls,
+    HudHoverChanged(bool),
+    WindowOpened(window::Id),
+    WindowCloseRequested(window::Id),
+    WindowMoved(window::Id, Point),
+    WindowClosed(window::Id),
+    QuitApp,
+    LlmProviderSelected(String),
+    LlmModelChanged(String),
+    LlmApiKeyChanged(String),
+    LlmBaseUrlChanged(String),
+    ToggleShowApiKey,
+    ConnectLlmProvider,
+    OpenFolder(PathBuf),
+    ClearLogs,
+    WizardNext,
+    WizardPrev,
+    WizardGoTo(WizardStep),
+    FinishWizard,
+    ModelsDirChanged(String),
+    BrowseModelsDir,
+    ModelsDirPicked(Option<PathBuf>),
+    RescanModels,
+    DownloadMissingModels,
+    CancelModelDownload,
+    BundleModelsFromFolder,
+    BundleModelsFolderPicked(Option<PathBuf>),
+    IncludeKokoroToggled(bool),
+    WhisperModelSelected(String),
+    InputDeviceSelected(String),
+    OutputDeviceSelected(String),
+    WakeWordEnabledToggled(bool),
+    WakeThresholdChanged(f32),
+    AliasThresholdChanged(f32),
+    ComputeDeviceSelected(SttComputeDevice),
+    LowLatencyToggled(bool),
+    TtsVoiceSelected(String),
+    TtsSpeedChanged(f32),
+    TtsVolumeChanged(f32),
+    DesktopEnabledToggled(bool),
+    CursorModeSelected(CursorMode),
+    VoiceConciseToggled(bool),
+    AllowRiskyToggled(bool),
+    ScreenshotWidthChanged(f32),
+    AppAllowlistChanged(String),
+    AppDenylistChanged(String),
+    UrlDenylistChanged(String),
+    CustomPromptChanged(String),
+    DefaultModelChanged(String),
+    SaveSettings,
+    StartVoice,
+    StopVoice,
+    TestVoice,
+    ListenNow,
+    ToggleMute,
+    StopSpeaking,
+    ToggleEmergencyStop,
+    RefreshWindows,
+    FocusWindow(String),
+    PromptInputChanged(String),
+    SendPrompt,
+    AnswerAsk(bool),
+    DismissBanner,
+}
+
+struct ModelTransferState {
+    handle: Option<ModelDownloadHandle>,
+    mode_label: &'static str,
+    completed_files: usize,
+    total_files: usize,
+    current_file: String,
+    file_downloaded: u64,
+    file_total: Option<u64>,
+    include_kokoro: bool,
+    missing_count: usize,
+}
+
+impl ModelTransferState {
+    fn new(missing_count: usize) -> Self {
+        Self {
+            handle: None,
+            mode_label: "Download",
+            completed_files: 0,
+            total_files: 0,
+            current_file: String::new(),
+            file_downloaded: 0,
+            file_total: None,
+            include_kokoro: true,
+            missing_count,
+        }
+    }
+
+    fn as_view(&self) -> ModelTransferView<'_> {
+        ModelTransferView {
+            active: self.handle.is_some(),
+            mode_label: self.mode_label,
+            completed_files: self.completed_files,
+            total_files: self.total_files,
+            current_file: &self.current_file,
+            file_downloaded: self.file_downloaded,
+            file_total: self.file_total,
+            include_kokoro: self.include_kokoro,
+            missing_count: self.missing_count,
+        }
+    }
+}
+
+/// Full J.A.R.V.I.S. Iced GUI application state.
+pub struct JarvisGuiApp {
+    home: PortableHome,
+    config: JarvisGuiConfig,
+    model_health: ModelHealth,
+    model_transfer: ModelTransferState,
+    active_tab: Tab,
+    settings_section: SettingsSection,
+    wizard_step: WizardStep,
+    hud_window: Option<window::Id>,
+    control_window: Option<window::Id>,
+    tray: Option<TrayHandle>,
+    hud_presence: f32,
+    hud_voice_level: f32,
+    hud_hovered: bool,
+    hud_controls_pinned: bool,
+    hud_status_text: String,
+    reactor_phase: ReactorPhase,
+    reactor_angle: f32,
+    reactor_pulse: f32,
+    voice_worker: Option<VoiceHandle>,
+    agent_bridge: Option<AgentHandle>,
+    connected_model: Option<String>,
+    llm_provider: String,
+    llm_model_text: String,
+    llm_api_key_text: String,
+    llm_base_url_text: String,
+    show_api_key: bool,
+    llm_error: Option<String>,
+    pending_ask: Option<(String, String)>,
+    speech_chunker: SentenceChunker,
+    streaming_reply_idx: Option<usize>,
+    input_devices: Vec<String>,
+    output_devices: Vec<String>,
+    open_windows: Vec<WindowInfo>,
+    audit_entries: Vec<DesktopAuditEntry>,
+    transcript: Vec<(String, String)>,
+    prompt_input: String,
+    logs: Vec<String>,
+    emergency_stop: bool,
+    status_banner: Option<(bool, String)>,
+    models_dir_text: String,
+    app_allowlist_text: String,
+    app_denylist_text: String,
+    url_denylist_text: String,
+    custom_prompt_text: String,
+    default_model_text: String,
+}
+
+impl JarvisGuiApp {
+    /// Initializes application state for `home` with a single-window Control Center launch.
+    pub fn new(home: PortableHome) -> (Self, Task<Message>) {
+        Self::boot(home, LaunchMode::ControlCenter)
+    }
+
+    /// Initializes the unified system tray application for `home` and `mode`.
+    pub fn boot(home: PortableHome, mode: LaunchMode) -> (Self, Task<Message>) {
+        home.ensure_dirs();
+        jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
+        let config = load_gui_config(&home);
+        jarvis_desktop::set_cursor_mode(config.desktop.cursor_mode);
+        let configured = is_jarvis_configured(&home);
+        let resolved_models = config.voice.resolve_models_dir(Some(home.root()));
+        jarvis_voice::config::set_openvino_cache_dir(resolved_models.join("openvino_cache"));
+        let model_health = ModelHealth::inspect(&resolved_models, &config.voice);
+        let initial_missing = missing_download_specs(&resolved_models, &config.voice, true).len();
+        let model_transfer = ModelTransferState::new(initial_missing);
+        let models_dir_text = config
+            .voice
+            .models_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| resolved_models.display().to_string());
+
+        let input_devices = list_input_devices();
+        let output_devices = list_output_devices();
+        let open_windows = desktop_control::list_windows();
+        let audit_entries = desktop_control::recent_desktop_audit(20);
+
+        let app_allowlist_text = format_csv_list(&config.policy.app_allowlist);
+        let app_denylist_text = format_csv_list(&config.policy.app_denylist);
+        let url_denylist_text = format_csv_list(&config.desktop.url_denylist);
+        let custom_prompt_text = config.persona.system_prompt.clone().unwrap_or_default();
+        let default_model_text = config.default_model.clone().unwrap_or_default();
+        let llm_provider = config.llm.normalized_provider();
+        let llm_model_text = config.llm.model.clone();
+        let llm_api_key_text = config.llm.api_key.clone();
+        let llm_base_url_text = config.llm.base_url.clone();
+
+        let (open_hud, open_control, active_tab) = match mode {
+            LaunchMode::Auto => {
+                if configured {
+                    (false, false, Tab::Dashboard)
+                } else {
+                    (false, true, Tab::Wizard)
+                }
+            }
+            LaunchMode::ControlCenter => {
+                if configured {
+                    (false, true, Tab::Dashboard)
+                } else {
+                    (false, true, Tab::Wizard)
+                }
+            }
+            LaunchMode::SetupWizard => (false, true, Tab::Wizard),
+            LaunchMode::HudOnly => (true, false, Tab::Dashboard),
+        };
+
+        let mut logs = vec![format!(
+            "Initialized J.A.R.V.I.S. (Portable root: {})",
+            home.root().display()
+        )];
+        if !configured {
+            logs.push("First-run detected: opened Setup Wizard.".to_owned());
+        }
+        let agent_bridge = match spawn_agent_bridge(home.clone()) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                logs.push(format!("Embedded agent failed to start: {err}"));
+                None
+            }
+        };
+
+        let tray = Some(TrayHandle::spawn());
+
+        let (control_window, control_task) = if open_control {
+            let (id, task) = open_control_window();
+            (Some(id), task.map(Message::WindowOpened))
+        } else {
+            (None, Task::none())
+        };
+
+        let (hud_window, hud_task) = if open_hud {
+            let (id, task) = open_hud_window(&home);
+            (Some(id), task.map(Message::WindowOpened))
+        } else {
+            (None, Task::none())
+        };
+
+        let mut app = Self {
+            home,
+            config,
+            model_health,
+            model_transfer,
+            active_tab,
+            settings_section: SettingsSection::LlmProvider,
+            wizard_step: WizardStep::Welcome,
+            hud_window,
+            control_window,
+            tray,
+            hud_presence: 0.0,
+            hud_voice_level: 0.2,
+            hud_hovered: false,
+            hud_controls_pinned: false,
+            hud_status_text: "Say \"Hey Jarvis\"".to_owned(),
+            reactor_phase: ReactorPhase::Standby,
+            reactor_angle: 0.0,
+            reactor_pulse: 0.0,
+            voice_worker: None,
+            agent_bridge,
+            connected_model: None,
+            llm_provider,
+            llm_model_text,
+            llm_api_key_text,
+            llm_base_url_text,
+            show_api_key: false,
+            llm_error: None,
+            pending_ask: None,
+            speech_chunker: SentenceChunker::new(48),
+            streaming_reply_idx: None,
+            input_devices,
+            output_devices,
+            open_windows,
+            audit_entries,
+            transcript: vec![(
+                "J.A.R.V.I.S.".to_owned(),
+                "Good evening, sir. All local interface systems are standing by.".to_owned(),
+            )],
+            prompt_input: String::new(),
+            logs,
+            emergency_stop: desktop_control::emergency_stop_requested(),
+            status_banner: None,
+            models_dir_text,
+            app_allowlist_text,
+            app_denylist_text,
+            url_denylist_text,
+            custom_prompt_text,
+            default_model_text,
+        };
+
+        if (configured && app.model_health.all_required_present())
+            || matches!(mode, LaunchMode::HudOnly)
+        {
+            app.ensure_voice_worker_started();
+        }
+
+        (app, Task::batch([control_task, hud_task]))
+    }
+
+    /// Window title for single-window contexts.
+    pub fn title(&self) -> String {
+        "J.A.R.V.I.S. — Control Center".to_owned()
+    }
+
+    /// Per-window title for the multi-window system tray daemon.
+    pub fn window_title(&self, id: window::Id) -> String {
+        if self.hud_window == Some(id) {
+            "J.A.R.V.I.S. HUD".to_owned()
+        } else {
+            "J.A.R.V.I.S. — Control Center".to_owned()
+        }
+    }
+
+    /// Periodic tick driving animations, polling background events, and handling window events.
+    pub fn subscription(&self) -> Subscription<Message> {
+        let tick = time::every(Duration::from_millis(16)).map(|_| Message::Tick);
+        let closes = window::close_requests().map(Message::WindowCloseRequested);
+        let win_events = window::events().filter_map(|(id, event)| match event {
+            window::Event::Moved(pos) => Some(Message::WindowMoved(id, pos)),
+            window::Event::Closed => Some(Message::WindowClosed(id)),
+            _ => None,
+        });
+        Subscription::batch([tick, closes, win_events])
+    }
+
+    /// Elm update handler.
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick => {
+                let dt = 0.016f32;
+                self.reactor_angle =
+                    (self.reactor_angle + dt * self.reactor_phase.rotation_speed()) % std::f32::consts::TAU;
+                self.reactor_pulse = (self.reactor_pulse + dt * 2.6) % std::f32::consts::TAU;
+                if self.hud_window.is_some() {
+                    self.hud_presence = (self.hud_presence + dt * 2.4).min(1.0);
+                    let target_level = match self.reactor_phase {
+                        ReactorPhase::Speaking => 0.48 + 0.32 * (self.reactor_pulse * 2.3).sin().abs(),
+                        ReactorPhase::Listening => 0.35 + 0.22 * (self.reactor_pulse * 1.7).sin().abs(),
+                        _ => 0.0,
+                    };
+                    self.hud_voice_level += (target_level - self.hud_voice_level) * 0.16;
+                }
+                self.poll_voice_events();
+                self.poll_agent_events();
+                self.poll_model_transfer_events();
+                return self.poll_tray_events();
+            }
+            Message::SelectTab(tab) => {
+                self.active_tab = tab;
+                if tab == Tab::Desktop {
+                    self.open_windows = desktop_control::list_windows();
+                    self.audit_entries = desktop_control::recent_desktop_audit(20);
+                }
+            }
+            Message::SelectSettingsSection(section) => {
+                self.settings_section = section;
+            }
+            Message::OpenControlCenter => {
+                return self.open_or_focus_control_center(None);
+            }
+            Message::OpenSetupWizard => {
+                return self.open_or_focus_control_center(Some(Tab::Wizard));
+            }
+            Message::ToggleHud => {
+                return self.toggle_hud_window();
+            }
+            Message::CloseHud => {
+                if let Some(id) = self.hud_window.take() {
+                    return window::close(id);
+                }
+            }
+            Message::HudStartDrag => {
+                if let Some(id) = self.hud_window {
+                    return window::drag(id);
+                }
+            }
+            Message::HudToggleControls => {
+                self.hud_controls_pinned = !self.hud_controls_pinned;
+            }
+            Message::HudHoverChanged(hovered) => {
+                self.hud_hovered = hovered;
+            }
+            Message::WindowOpened(_) => {}
+            Message::WindowCloseRequested(id) => {
+                if self.hud_window == Some(id) {
+                    self.hud_window = None;
+                } else if self.control_window == Some(id) {
+                    self.control_window = None;
+                }
+                return window::close(id);
+            }
+            Message::WindowMoved(id, pos) => {
+                if self.hud_window == Some(id) {
+                    let _ = save_hud_placement(
+                        &self.home,
+                        HudPlacement {
+                            x: Some(pos.x),
+                            y: Some(pos.y),
+                        },
+                    );
+                }
+            }
+            Message::WindowClosed(id) => {
+                if self.hud_window == Some(id) {
+                    self.hud_window = None;
+                } else if self.control_window == Some(id) {
+                    self.control_window = None;
+                }
+            }
+            Message::QuitApp => {
+                if let Some(mut agent) = self.agent_bridge.take() {
+                    agent.shutdown();
+                }
+                if let Some(mut worker) = self.voice_worker.take() {
+                    worker.shutdown();
+                }
+                if let Some(mut tray) = self.tray.take() {
+                    tray.shutdown();
+                }
+                return iced::exit();
+            }
+            Message::LlmProviderSelected(provider_id) => {
+                let preset = provider_preset(&provider_id);
+                self.llm_provider = preset.id.to_owned();
+                if !preset.default_model.is_empty() {
+                    self.llm_model_text = preset.default_model.to_owned();
+                } else if preset.id == "auto" {
+                    self.llm_model_text.clear();
+                }
+                if preset.id == "ollama" && self.llm_base_url_text.trim().is_empty() {
+                    self.llm_base_url_text = preset.default_base_url.to_owned();
+                }
+                self.llm_error = None;
+            }
+            Message::LlmModelChanged(val) => {
+                self.llm_model_text = val;
+                self.llm_error = None;
+            }
+            Message::LlmApiKeyChanged(val) => {
+                self.llm_api_key_text = val;
+                self.llm_error = None;
+            }
+            Message::LlmBaseUrlChanged(val) => {
+                self.llm_base_url_text = val;
+                self.llm_error = None;
+            }
+            Message::ToggleShowApiKey => {
+                self.show_api_key = !self.show_api_key;
+            }
+            Message::ConnectLlmProvider => {
+                self.sync_text_fields_into_config();
+                self.llm_error = None;
+                if let Err(err) = save_gui_config(&self.home, &self.config) {
+                    self.push_log(&err);
+                    self.status_banner = Some((false, err));
+                } else if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                    let msg = "Applying LLM provider settings...".to_owned();
+                    self.push_log(&msg);
+                    self.status_banner = Some((true, msg));
+                }
+            }
+            Message::OpenFolder(path) => {
+                let _ = std::fs::create_dir_all(&path);
+                if let Err(err) = open::that(&path) {
+                    let msg = format!("Could not open {}: {err}", path.display());
+                    self.push_log(&msg);
+                    self.status_banner = Some((false, msg));
+                }
+            }
+            Message::ClearLogs => {
+                self.logs.clear();
+            }
+            Message::WizardNext => self.wizard_step = self.wizard_step.next(),
+            Message::WizardPrev => self.wizard_step = self.wizard_step.prev(),
+            Message::WizardGoTo(step) => self.wizard_step = step,
+            Message::FinishWizard => {
+                self.sync_text_fields_into_config();
+                match save_gui_config(&self.home, &self.config) {
+                    Ok(path) => {
+                        let msg = format!("Saved configuration to {}", path.display());
+                        self.push_log(&msg);
+                        self.status_banner = Some((true, msg));
+                        self.active_tab = Tab::Dashboard;
+                        if let Some(agent) = &self.agent_bridge
+                            && (self.config.llm.effective_model_ref().is_some()
+                                || !self.config.llm.api_key.trim().is_empty())
+                        {
+                            agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                        }
+                        if self.model_health.all_required_present() {
+                            self.ensure_voice_worker_started();
+                        }
+                    }
+                    Err(err) => {
+                        self.push_log(&err);
+                        self.status_banner = Some((false, err));
+                    }
+                }
+            }
+            Message::ModelsDirChanged(val) => {
+                self.models_dir_text = val.clone();
+                let trimmed = val.trim();
+                self.config.voice.models_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                };
+            }
+            Message::BrowseModelsDir => {
+                return Task::perform(
+                    async { rfd::FileDialog::new().pick_folder() },
+                    Message::ModelsDirPicked,
+                );
+            }
+            Message::ModelsDirPicked(picked) => {
+                if let Some(dir) = picked {
+                    self.models_dir_text = dir.display().to_string();
+                    self.config.voice.models_dir = Some(dir);
+                    self.rescan_models();
+                }
+            }
+            Message::RescanModels => {
+                self.rescan_models();
+            }
+            Message::DownloadMissingModels => {
+                if self.model_transfer.handle.is_some() {
+                    return Task::none();
+                }
+                let target_dir = self
+                    .config
+                    .voice
+                    .resolve_models_dir(Some(self.home.root()));
+                if let Some(note) = ensure_portable_onnxruntime(self.home.root()) {
+                    self.push_log(note);
+                }
+                let missing = missing_download_specs(
+                    &target_dir,
+                    &self.config.voice,
+                    self.model_transfer.include_kokoro,
+                )
+                .len();
+                self.model_transfer.missing_count = missing;
+                if missing == 0 {
+                    self.rescan_models();
+                    self.status_banner =
+                        Some((true, "All selected voice models are already present.".to_owned()));
+                } else {
+                    let handle = spawn_model_download(
+                        target_dir.clone(),
+                        self.config.voice.clone(),
+                        self.model_transfer.include_kokoro,
+                    );
+                    self.model_transfer.handle = Some(handle);
+                    self.model_transfer.mode_label = "Download";
+                    self.model_transfer.completed_files = 0;
+                    self.model_transfer.total_files = missing;
+                    self.model_transfer.current_file = "Preparing download...".to_owned();
+                    self.model_transfer.file_downloaded = 0;
+                    self.model_transfer.file_total = None;
+                    self.push_log(format!(
+                        "Starting download of {missing} model files into {}",
+                        target_dir.display()
+                    ));
+                }
+            }
+            Message::CancelModelDownload => {
+                if let Some(handle) = &self.model_transfer.handle {
+                    handle.cancel();
+                    self.push_log("Cancelling model transfer...");
+                }
+            }
+            Message::BundleModelsFromFolder => {
+                if self.model_transfer.handle.is_some() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async { rfd::FileDialog::new().pick_folder() },
+                    Message::BundleModelsFolderPicked,
+                );
+            }
+            Message::BundleModelsFolderPicked(picked) => {
+                if let Some(src_dir) = picked {
+                    let target_dir = self.home.models_dir();
+                    if let Some(note) = ensure_portable_onnxruntime(self.home.root()) {
+                        self.push_log(note);
+                    }
+                    let handle = spawn_bundle_models(
+                        src_dir.clone(),
+                        target_dir.clone(),
+                        self.config.voice.clone(),
+                        self.model_transfer.include_kokoro,
+                    );
+                    self.models_dir_text = target_dir.display().to_string();
+                    self.config.voice.models_dir = None;
+                    self.model_transfer.handle = Some(handle);
+                    self.model_transfer.mode_label = "Bundling";
+                    self.model_transfer.completed_files = 0;
+                    self.model_transfer.total_files = 0;
+                    self.model_transfer.current_file = "Scanning source folder...".to_owned();
+                    self.model_transfer.file_downloaded = 0;
+                    self.model_transfer.file_total = None;
+                    self.push_log(format!(
+                        "Bundling models from {} into {}",
+                        src_dir.display(),
+                        target_dir.display()
+                    ));
+                }
+            }
+            Message::IncludeKokoroToggled(include) => {
+                self.model_transfer.include_kokoro = include;
+                self.rescan_models();
+            }
+            Message::WhisperModelSelected(repo) => {
+                self.config.voice.stt.repo_id = repo;
+                self.rescan_models();
+            }
+            Message::InputDeviceSelected(choice) => {
+                self.config.voice.audio.input_device = if choice == "System Default" {
+                    None
+                } else {
+                    Some(choice)
+                };
+            }
+            Message::OutputDeviceSelected(choice) => {
+                self.config.voice.audio.output_device = if choice == "System Default" {
+                    None
+                } else {
+                    Some(choice)
+                };
+            }
+            Message::WakeWordEnabledToggled(enabled) => {
+                self.config.voice.wake_word.enabled = enabled;
+            }
+            Message::WakeThresholdChanged(val) => {
+                self.config.voice.wake_word.threshold = val;
+            }
+            Message::AliasThresholdChanged(val) => {
+                self.config.voice.wake_word.jarvis_alias_threshold = val;
+            }
+            Message::ComputeDeviceSelected(dev) => {
+                self.config.voice.stt.compute_device = dev;
+            }
+            Message::LowLatencyToggled(enabled) => {
+                self.config.voice.stt.low_latency = enabled;
+            }
+            Message::TtsVoiceSelected(voice) => {
+                self.config.voice.tts.voice = voice.clone();
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::SetVoice(voice));
+                }
+                self.rescan_models();
+            }
+            Message::TtsSpeedChanged(speed) => {
+                self.config.voice.tts.speed = speed;
+            }
+            Message::TtsVolumeChanged(vol) => {
+                self.config.voice.tts.volume = vol;
+            }
+            Message::DesktopEnabledToggled(enabled) => {
+                self.config.desktop.enabled = enabled;
+            }
+            Message::CursorModeSelected(mode) => {
+                self.config.desktop.cursor_mode = mode;
+                jarvis_desktop::set_cursor_mode(mode);
+                self.push_log(format!(
+                    "AI cursor mode set to: {}",
+                    cursor_mode_label(mode)
+                ));
+            }
+            Message::VoiceConciseToggled(enabled) => {
+                self.config.persona.voice_concise = enabled;
+            }
+            Message::AllowRiskyToggled(allow) => {
+                self.config.policy.allow_risky_actions = allow;
+                self.config.desktop.allow_risky_actions = allow;
+            }
+            Message::ScreenshotWidthChanged(w) => {
+                self.config.desktop.screenshot_max_width = w.round().clamp(640.0, 1920.0) as u32;
+            }
+            Message::AppAllowlistChanged(val) => {
+                self.app_allowlist_text = val;
+                let parsed = parse_csv_list(&self.app_allowlist_text);
+                self.config.policy.app_allowlist = parsed.clone();
+                self.config.desktop.app_allowlist = parsed;
+            }
+            Message::AppDenylistChanged(val) => {
+                self.app_denylist_text = val;
+                let parsed = parse_csv_list(&self.app_denylist_text);
+                self.config.policy.app_denylist = parsed.clone();
+                self.config.desktop.app_denylist = parsed;
+            }
+            Message::UrlDenylistChanged(val) => {
+                self.url_denylist_text = val;
+                self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
+            }
+            Message::CustomPromptChanged(val) => {
+                self.custom_prompt_text = val.clone();
+                let trimmed = val.trim();
+                self.config.persona.system_prompt = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            Message::DefaultModelChanged(val) => {
+                self.default_model_text = val.clone();
+                let trimmed = val.trim();
+                self.config.default_model = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+            }
+            Message::SaveSettings => {
+                self.sync_text_fields_into_config();
+                match save_gui_config(&self.home, &self.config) {
+                    Ok(path) => {
+                        let msg = format!("Saved {}", path.display());
+                        self.push_log(&msg);
+                        self.status_banner = Some((true, msg));
+                    }
+                    Err(err) => {
+                        self.push_log(&err);
+                        self.status_banner = Some((false, err));
+                    }
+                }
+            }
+            Message::StartVoice => {
+                self.ensure_voice_worker_started();
+            }
+            Message::StopVoice => {
+                if let Some(mut worker) = self.voice_worker.take() {
+                    worker.shutdown();
+                    self.reactor_phase = ReactorPhase::Standby;
+                    self.push_log("Stopped local voice engine.");
+                    self.status_banner = Some((true, "Voice engine stopped.".to_owned()));
+                }
+            }
+            Message::TestVoice => {
+                if self.voice_worker.is_none() {
+                    self.ensure_voice_worker_started();
+                }
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::Speak(
+                        "All systems operational, sir. Local voice synthesis is online.".to_owned(),
+                    ));
+                    self.push_log("Queued test voice line.");
+                }
+            }
+            Message::ListenNow => {
+                if self.voice_worker.is_none() {
+                    self.ensure_voice_worker_started();
+                }
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                    self.reactor_phase = ReactorPhase::Listening;
+                    self.push_log("Listening for command...");
+                }
+            }
+            Message::ToggleMute => {
+                if let Some(worker) = &self.voice_worker {
+                    let next = !worker.is_muted();
+                    worker.send(VoiceCommand::SetMuted(next));
+                    self.reactor_phase = if next {
+                        ReactorPhase::Muted
+                    } else {
+                        ReactorPhase::Standby
+                    };
+                    self.push_log(if next {
+                        "Microphone muted."
+                    } else {
+                        "Microphone unmuted."
+                    });
+                }
+            }
+            Message::StopSpeaking => {
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::StopSpeaking);
+                    self.reactor_phase = ReactorPhase::Standby;
+                    self.push_log("Speech playback stopped.");
+                }
+            }
+            Message::ToggleEmergencyStop => {
+                self.emergency_stop = !self.emergency_stop;
+                if self.emergency_stop {
+                    desktop_control::request_emergency_stop();
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::SetEmergencyStop(true));
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::StopSpeaking);
+                    }
+                    self.reactor_phase = ReactorPhase::EmergencyStop;
+                    self.push_log("EMERGENCY STOP ENGAGED.");
+                    self.status_banner = Some((
+                        false,
+                        "Emergency stop engaged: desktop actions are blocked.".to_owned(),
+                    ));
+                } else {
+                    desktop_control::clear_emergency_stop();
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::SetEmergencyStop(false));
+                    }
+                    self.reactor_phase = ReactorPhase::Standby;
+                    self.push_log("Emergency stop cleared.");
+                    self.status_banner = Some((true, "Emergency stop cleared.".to_owned()));
+                }
+            }
+            Message::RefreshWindows => {
+                self.open_windows = desktop_control::list_windows();
+                self.audit_entries = desktop_control::recent_desktop_audit(20);
+                self.push_log(format!(
+                    "Refreshed open windows ({}).",
+                    self.open_windows.len()
+                ));
+            }
+            Message::FocusWindow(title) => match desktop_control::focus_window(&title) {
+                Ok(msg) => {
+                    self.push_log(&msg);
+                    self.status_banner = Some((true, msg));
+                }
+                Err(err) => {
+                    let msg = format!("Focus failed: {err:#}");
+                    self.push_log(&msg);
+                    self.status_banner = Some((false, msg));
+                }
+            },
+            Message::PromptInputChanged(val) => {
+                self.prompt_input = val;
+            }
+            Message::SendPrompt => {
+                let text = self.prompt_input.trim().to_owned();
+                if !text.is_empty() {
+                    self.prompt_input.clear();
+                    self.submit_user_message(text);
+                }
+            }
+            Message::AnswerAsk(allow) => {
+                self.pending_ask = None;
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::AnswerAsk(allow));
+                }
+                self.push_log(if allow {
+                    "Approved Tier-2 action."
+                } else {
+                    "Denied Tier-2 action."
+                });
+            }
+            Message::DismissBanner => {
+                self.status_banner = None;
+            }
+        }
+        Task::none()
+    }
+
+    /// Multi-window view dispatcher for the unified system tray daemon.
+    pub fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.hud_window == Some(id) {
+            self.view_hud()
+        } else {
+            self.view()
+        }
+    }
+
+    fn view_hud(&self) -> Element<'_, Message> {
+        let orb = canvas::Canvas::new(FloatingOrbCanvas {
+            phase: self.reactor_phase,
+            angle: self.reactor_angle,
+            pulse: self.reactor_pulse,
+            presence: self.hud_presence,
+            voice_level: self.hud_voice_level,
+        })
+        .width(ORB_VIEWPORT_WIDTH)
+        .height(176.0);
+
+        let interactive_orb = mouse_area(orb)
+            .on_press(Message::HudStartDrag)
+            .on_double_click(Message::OpenControlCenter)
+            .on_right_press(Message::HudToggleControls);
+
+        let accent = self.reactor_phase.accent_color();
+        let show_controls = self.hud_hovered || self.hud_controls_pinned || self.emergency_stop;
+
+        let pill: Element<'_, Message> = container(
+            text(&self.hud_status_text)
+                .size(11)
+                .color(if self.emergency_stop {
+                    RED_DANGER
+                } else {
+                    accent
+                }),
+        )
+        .padding([3, 10])
+        .style(badge_style(if self.emergency_stop {
+            RED_DANGER
+        } else {
+            accent
+        }))
+        .into();
+
+        let footer: Element<'_, Message> = if let Some((ask_title, _)) = &self.pending_ask {
+            column![
+                container(text(truncate_label(ask_title, 26)).size(10).color(TEXT_PRIMARY))
+                    .padding([3, 8])
+                    .style(badge_style(AMBER)),
+                row![
+                    button(text("Allow").size(10))
+                        .on_press(Message::AnswerAsk(true))
+                        .padding([3, 10])
+                        .style(primary_button),
+                    button(text("Deny").size(10))
+                        .on_press(Message::AnswerAsk(false))
+                        .padding([3, 10])
+                        .style(danger_button),
+                ]
+                .spacing(6),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .into()
+        } else if show_controls {
+            let muted = self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted);
+            column![
+                pill,
+                container(
+                    row![
+                        button(text("Mic").size(10))
+                            .on_press(Message::ListenNow)
+                            .padding([3, 6])
+                            .style(primary_button),
+                        button(text(if muted { "Unm" } else { "Mute" }).size(10))
+                            .on_press(Message::ToggleMute)
+                            .padding([3, 6])
+                            .style(ghost_button),
+                        button(text("GUI").size(10))
+                            .on_press(Message::OpenControlCenter)
+                            .padding([3, 6])
+                            .style(ghost_button),
+                        button(text("!").size(10))
+                            .on_press(Message::ToggleEmergencyStop)
+                            .padding([3, 6])
+                            .style(danger_button),
+                        button(text("x").size(10))
+                            .on_press(Message::CloseHud)
+                            .padding([3, 6])
+                            .style(ghost_button),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.03, 0.05, 0.09, 0.80))),
+                    border: Border {
+                        color: Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.35),
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    text_color: Some(TEXT_PRIMARY),
+                    ..container::Style::default()
+                }),
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            column![Space::new().height(4), pill]
+                .align_x(Alignment::Center)
+                .into()
+        };
+
+        let root = column![interactive_orb, footer]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center);
+
+        mouse_area(root)
+            .on_enter(Message::HudHoverChanged(true))
+            .on_exit(Message::HudHoverChanged(false))
+            .into()
+    }
+
+    /// Main Iced Control Center view.
+    pub fn view(&self) -> Element<'_, Message> {
+        let phase_color = self.reactor_phase.accent_color();
+        let voice_running = self.voice_worker.is_some();
+        let hud_open = self.hud_window.is_some();
+
+        let header = container(
+            row![
+                text("J.A.R.V.I.S.").size(20).color(CYAN_CORE),
+                text("CONTROL CENTER").size(12).color(TEXT_MUTED),
+                Space::new().width(Length::Fill),
+                container(
+                    text(if voice_running {
+                        "VOICE ONLINE"
+                    } else {
+                        "VOICE OFFLINE"
+                    })
+                    .size(11)
+                    .color(if voice_running { GREEN_OK } else { TEXT_MUTED })
+                )
+                .padding([4, 10])
+                .style(badge_style(if voice_running {
+                    GREEN_OK
+                } else {
+                    TEXT_MUTED
+                })),
+                container(text(self.reactor_phase.label()).size(11).color(phase_color))
+                    .padding([4, 10])
+                    .style(badge_style(phase_color)),
+                button(text(if hud_open { "Hide HUD" } else { "Show HUD" }).size(12))
+                    .on_press(Message::ToggleHud)
+                    .padding([6, 12])
+                    .style(ghost_button),
+                button(
+                    text(if self.emergency_stop {
+                        "CLEAR STOP"
+                    } else {
+                        "EMERGENCY STOP"
+                    })
+                    .size(12),
+                )
+                .on_press(Message::ToggleEmergencyStop)
+                .padding([6, 12])
+                .style(if self.emergency_stop {
+                    primary_button
+                } else {
+                    danger_button
+                }),
+                button(text("Quit").size(12))
+                    .on_press(Message::QuitApp)
+                    .padding([6, 10])
+                    .style(ghost_button),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 18])
+        .width(Length::Fill)
+        .style(header_style);
+
+        let mut nav = column![].spacing(6);
+        for &tab in Tab::ALL {
+            nav = nav.push(
+                button(text(tab.label()).size(14))
+                    .width(Length::Fill)
+                    .padding([10, 14])
+                    .on_press(Message::SelectTab(tab))
+                    .style(nav_button(self.active_tab == tab)),
+            );
+        }
+
+        let sidebar = container(
+            column![
+                nav,
+                Space::new().height(Length::Fill),
+                container(
+                    column![
+                        text("MODELS").size(10).color(TEXT_MUTED),
+                        text(if self.model_health.all_required_present() {
+                            "All required ready"
+                        } else {
+                            "Check Setup Wizard"
+                        })
+                        .size(12)
+                        .color(if self.model_health.all_required_present() {
+                            GREEN_OK
+                        } else {
+                            AMBER
+                        }),
+                        Space::new().height(6),
+                        text("PORTABLE HOME").size(10).color(TEXT_MUTED),
+                        text(self.home.root().display().to_string())
+                            .size(10)
+                            .color(TEXT_PRIMARY),
+                    ]
+                    .spacing(3)
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(elevated_style),
+            ]
+            .spacing(12),
+        )
+        .padding(12)
+        .width(210)
+        .height(Length::Fill)
+        .style(sidebar_style);
+
+        let mut content_col = column![].spacing(14);
+        if let Some((title, body)) = &self.pending_ask {
+            content_col = content_col.push(
+                container(
+                    row![
+                        column![
+                            text(format!("APPROVAL REQUIRED: {title}"))
+                                .size(13)
+                                .color(AMBER),
+                            text(body).size(11).color(TEXT_MUTED),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Allow").size(12))
+                            .on_press(Message::AnswerAsk(true))
+                            .padding([6, 14])
+                            .style(primary_button),
+                        button(text("Deny").size(12))
+                            .on_press(Message::AnswerAsk(false))
+                            .padding([6, 14])
+                            .style(danger_button),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(alert_banner_style(false)),
+            );
+        }
+        if let Some((ok, msg)) = &self.status_banner {
+            content_col = content_col.push(
+                container(
+                    row![
+                        text(msg).size(13).width(Length::Fill),
+                        button(text("Dismiss").size(11))
+                            .on_press(Message::DismissBanner)
+                            .padding([4, 10])
+                            .style(ghost_button),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(alert_banner_style(*ok)),
+            );
+        }
+
+        let page: Element<'_, Message> = match self.active_tab {
+            Tab::Dashboard => self.view_dashboard(),
+            Tab::Wizard => view_wizard(
+                self.wizard_step,
+                &self.config,
+                &self.model_health,
+                &self.models_dir_text,
+                self.model_transfer.as_view(),
+                LlmWizardView {
+                    provider: &self.llm_provider,
+                    model: &self.llm_model_text,
+                    api_key: &self.llm_api_key_text,
+                    base_url: &self.llm_base_url_text,
+                    show_api_key: self.show_api_key,
+                    connected_model: self.connected_model.as_deref(),
+                    error: self.llm_error.as_deref(),
+                },
+                &self.input_devices,
+                &self.output_devices,
+                &self.app_allowlist_text,
+                &self.app_denylist_text,
+            ),
+            Tab::Voice => self.view_voice_tab(),
+            Tab::Desktop => self.view_desktop_tab(),
+            Tab::Settings => self.view_settings_tab(),
+        };
+
+        content_col = content_col.push(page);
+
+        let body = row![
+            sidebar,
+            container(content_col)
+                .padding(18)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .height(Length::Fill);
+
+        container(column![header, body].height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(BG_DEEP)),
+                text_color: Some(TEXT_PRIMARY),
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    fn view_dashboard(&self) -> Element<'_, Message> {
+        let reactor = container(
+            column![
+                reactor_canvas(self.reactor_phase, self.reactor_angle, self.reactor_pulse)
+                    .width(Length::Fill)
+                    .height(270),
+                text(self.reactor_phase.label())
+                    .size(16)
+                    .color(self.reactor_phase.accent_color()),
+                row![
+                    if self.voice_worker.is_none() {
+                        button(text("Start Voice Engine").size(13))
+                            .on_press(Message::StartVoice)
+                            .padding([8, 16])
+                            .style(primary_button)
+                    } else {
+                        button(text("Stop Voice Engine").size(13))
+                            .on_press(Message::StopVoice)
+                            .padding([8, 16])
+                            .style(danger_button)
+                    },
+                    button(text("Listen Now").size(13))
+                        .on_press(Message::ListenNow)
+                        .padding([8, 14])
+                        .style(ghost_button),
+                    button(
+                        text(if self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted) {
+                            "Unmute"
+                        } else {
+                            "Mute"
+                        })
+                        .size(13),
+                    )
+                    .on_press(Message::ToggleMute)
+                    .padding([8, 14])
+                    .style(ghost_button),
+                    button(text("Test Voice").size(13))
+                        .on_press(Message::TestVoice)
+                        .padding([8, 14])
+                        .style(ghost_button),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .padding(18)
+        .width(Length::FillPortion(5))
+        .style(card_style);
+
+        let mut transcript_col = column![].spacing(8);
+        for (role, line) in &self.transcript {
+            let color = if role == "You" { CYAN_CORE } else { GREEN_OK };
+            transcript_col = transcript_col.push(
+                container(
+                    column![
+                        text(role).size(11).color(color),
+                        text(line).size(13).color(TEXT_PRIMARY),
+                    ]
+                    .spacing(2),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(elevated_style),
+            );
+        }
+
+        let transcript_panel = container(
+            column![
+                text("Live Transcript").size(15).color(CYAN_CORE),
+                scrollable(transcript_col).height(Length::Fill),
+                row![
+                    text_input("Type a line to test speech output...", &self.prompt_input)
+                        .on_input(Message::PromptInputChanged)
+                        .on_submit(Message::SendPrompt)
+                        .padding(9)
+                        .width(Length::Fill),
+                    button(text("Speak").size(13))
+                        .on_press(Message::SendPrompt)
+                        .padding([9, 16])
+                        .style(primary_button),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::FillPortion(6))
+        .height(Length::Fill)
+        .style(card_style);
+
+        let providers = detected_provider_env_keys()
+            .into_iter()
+            .filter(|(_, ok)| *ok)
+            .map(|(k, _)| k)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let providers_label = if providers.is_empty() {
+            "None in env (use `rig` -> `/login`)".to_owned()
+        } else {
+            providers
+        };
+
+        let model_label = self
+            .connected_model
+            .clone()
+            .unwrap_or_else(|| "No model (run /login)".to_owned());
+
+        let quick_stats = container(
+            row![
+                stat_chip("ACTIVE MODEL", model_label, CYAN_CORE),
+                stat_chip("TTS VOICE", self.config.voice.tts.voice.clone(), CYAN_CORE),
+                stat_chip(
+                    "WHISPER",
+                    compute_device_label(self.config.voice.stt.compute_device).to_owned(),
+                    GREEN_OK,
+                ),
+                stat_chip(
+                    "OPEN WINDOWS",
+                    self.open_windows.len().to_string(),
+                    AMBER,
+                ),
+                stat_chip("PROVIDERS", providers_label, TEXT_PRIMARY),
+            ]
+            .spacing(14),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(card_style);
+
+        column![
+            row![reactor, transcript_panel]
+                .spacing(14)
+                .height(Length::Fill),
+            quick_stats,
+        ]
+        .spacing(14)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_voice_tab(&self) -> Element<'_, Message> {
+        let mut in_opts = vec!["System Default".to_owned()];
+        in_opts.extend(self.input_devices.iter().cloned());
+        let selected_in = self
+            .config
+            .voice
+            .audio
+            .input_device
+            .clone()
+            .unwrap_or_else(|| "System Default".to_owned());
+
+        let mut out_opts = vec!["System Default".to_owned()];
+        out_opts.extend(self.output_devices.iter().cloned());
+        let selected_out = self
+            .config
+            .voice
+            .audio
+            .output_device
+            .clone()
+            .unwrap_or_else(|| "System Default".to_owned());
+
+        let selected_dev = compute_device_label(self.config.voice.stt.compute_device);
+
+        scrollable(
+            container(
+                column![
+                    text("Voice, Wake Word & Audio Engine")
+                        .size(20)
+                        .color(CYAN_CORE),
+                    row![
+                        column![
+                            text("Microphone").size(12).color(TEXT_MUTED),
+                            pick_list(in_opts, Some(selected_in), Message::InputDeviceSelected)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .width(Length::Fill),
+                        column![
+                            text("Speaker").size(12).color(TEXT_MUTED),
+                            pick_list(out_opts, Some(selected_out), Message::OutputDeviceSelected)
+                                .width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(16),
+                    row![
+                        column![
+                            text("Whisper Backend").size(12).color(TEXT_MUTED),
+                            pick_list(COMPUTE_DEVICES, Some(selected_dev), |l| {
+                                Message::ComputeDeviceSelected(parse_compute_device(l))
+                            })
+                            .width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .width(Length::Fill),
+                        column![
+                            text("TTS Voice").size(12).color(TEXT_MUTED),
+                            pick_list(
+                                TTS_VOICES,
+                                Some(self.config.voice.tts.voice.as_str()),
+                                |v| Message::TtsVoiceSelected(v.to_owned()),
+                            )
+                            .width(Length::Fill),
+                        ]
+                        .spacing(6)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(16),
+                    checkbox(self.config.voice.wake_word.enabled)
+                        .label("Enable openWakeWord ('Hey Jarvis' / 'Jarvis')")
+                        .on_toggle(Message::WakeWordEnabledToggled),
+                    checkbox(self.config.voice.stt.low_latency)
+                        .label("Low-latency VAD end-of-speech tail")
+                        .on_toggle(Message::LowLatencyToggled),
+                    row![
+                        text(format!(
+                            "Hey Jarvis threshold: {:.2}",
+                            self.config.voice.wake_word.threshold
+                        ))
+                        .size(13)
+                        .width(220),
+                        slider(
+                            0.10..=0.95,
+                            self.config.voice.wake_word.threshold,
+                            Message::WakeThresholdChanged,
+                        )
+                        .step(0.01_f32),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!(
+                            "Jarvis alias threshold: {:.2}",
+                            self.config.voice.wake_word.jarvis_alias_threshold
+                        ))
+                        .size(13)
+                        .width(220),
+                        slider(
+                            0.10..=0.95,
+                            self.config.voice.wake_word.jarvis_alias_threshold,
+                            Message::AliasThresholdChanged,
+                        )
+                        .step(0.01_f32),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!("TTS Speed: {:.2}x", self.config.voice.tts.speed))
+                            .size(13)
+                            .width(220),
+                        slider(
+                            0.70..=1.50,
+                            self.config.voice.tts.speed,
+                            Message::TtsSpeedChanged,
+                        )
+                        .step(0.05_f32),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!(
+                            "TTS Volume: {:.0}%",
+                            self.config.voice.tts.volume * 100.0
+                        ))
+                        .size(13)
+                        .width(220),
+                        slider(
+                            0.10..=1.40,
+                            self.config.voice.tts.volume,
+                            Message::TtsVolumeChanged,
+                        )
+                        .step(0.05_f32),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        button(text("Test Voice").size(13))
+                            .on_press(Message::TestVoice)
+                            .padding([8, 16])
+                            .style(ghost_button),
+                        button(text("Stop Speech").size(13))
+                            .on_press(Message::StopSpeaking)
+                            .padding([8, 16])
+                            .style(ghost_button),
+                        Space::new().width(Length::Fill),
+                        button(text("Save Settings").size(13))
+                            .on_press(Message::SaveSettings)
+                            .padding([8, 18])
+                            .style(primary_button),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(14),
+            )
+            .padding(20)
+            .width(Length::Fill)
+            .style(card_style),
+        )
+        .into()
+    }
+
+    fn view_desktop_tab(&self) -> Element<'_, Message> {
+        let mut windows_col = column![].spacing(6);
+        for win in self.open_windows.iter().take(25) {
+            let title = win.title.clone();
+            windows_col = windows_col.push(
+                container(
+                    row![
+                        text(&win.title)
+                            .size(13)
+                            .color(TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        text(format!("{}x{}", win.width, win.height))
+                            .size(11)
+                            .color(TEXT_MUTED),
+                        button(text("Focus").size(11))
+                            .on_press(Message::FocusWindow(title))
+                            .padding([4, 10])
+                            .style(ghost_button),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(elevated_style),
+            );
+        }
+
+        let mut audit_col = column![].spacing(6);
+        for entry in &self.audit_entries {
+            audit_col = audit_col.push(
+                container(
+                    column![
+                        text(format!("{} — {}", entry.tool, entry.summary))
+                            .size(12)
+                            .color(CYAN_CORE),
+                        text(&entry.outcome).size(11).color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(elevated_style),
+            );
+        }
+
+        column![
+            container(
+                row![
+                    text("Windows PC Control & Safety").size(20).color(CYAN_CORE),
+                    Space::new().width(Length::Fill),
+                    button(text("Refresh Windows").size(12))
+                        .on_press(Message::RefreshWindows)
+                        .padding([6, 14])
+                        .style(ghost_button),
+                    button(text("Save Policy").size(12))
+                        .on_press(Message::SaveSettings)
+                        .padding([6, 14])
+                        .style(primary_button),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(card_style),
+            row![
+                container(
+                    column![
+                        text(format!("Open Windows ({})", self.open_windows.len()))
+                            .size(14)
+                            .color(CYAN_CORE),
+                        scrollable(windows_col).height(Length::Fill),
+                    ]
+                    .spacing(8),
+                )
+                .padding(14)
+                .width(Length::FillPortion(6))
+                .height(Length::Fill)
+                .style(card_style),
+                container(
+                    column![
+                        text("Safety Policy").size(14).color(CYAN_CORE),
+                        checkbox(self.config.desktop.enabled)
+                            .label("Desktop control enabled")
+                            .on_toggle(Message::DesktopEnabledToggled),
+                        text("AI Cursor Mode").size(11).color(TEXT_MUTED),
+                        pick_list(
+                            CURSOR_MODES,
+                            Some(cursor_mode_label(self.config.desktop.cursor_mode)),
+                            |label| Message::CursorModeSelected(parse_cursor_mode(label)),
+                        )
+                        .width(Length::Fill),
+                        checkbox(self.config.policy.allow_risky_actions)
+                            .label("Allow risky actions without confirmation")
+                            .on_toggle(Message::AllowRiskyToggled),
+                        text("App Allowlist").size(11).color(TEXT_MUTED),
+                        text_input("notepad, code, chrome", &self.app_allowlist_text)
+                            .on_input(Message::AppAllowlistChanged)
+                            .padding(8),
+                        text("App Denylist").size(11).color(TEXT_MUTED),
+                        text_input("regedit, powershell", &self.app_denylist_text)
+                            .on_input(Message::AppDenylistChanged)
+                            .padding(8),
+                        text("URL Denylist").size(11).color(TEXT_MUTED),
+                        text_input("example.com", &self.url_denylist_text)
+                            .on_input(Message::UrlDenylistChanged)
+                            .padding(8),
+                        Space::new().height(8),
+                        text("Recent Action Audit").size(14).color(CYAN_CORE),
+                        scrollable(audit_col).height(Length::Fill),
+                    ]
+                    .spacing(8),
+                )
+                .padding(14)
+                .width(Length::FillPortion(5))
+                .height(Length::Fill)
+                .style(card_style),
+            ]
+            .spacing(14)
+            .height(Length::Fill),
+        ]
+        .spacing(14)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_settings_tab(&self) -> Element<'_, Message> {
+        let mut sub_nav = row![].spacing(8).align_y(Alignment::Center);
+        for &section in SettingsSection::ALL {
+            let active = self.settings_section == section;
+            sub_nav = sub_nav.push(
+                button(text(section.label()).size(13))
+                    .on_press(Message::SelectSettingsSection(section))
+                    .padding([8, 16])
+                    .style(nav_button(active)),
+            );
+        }
+
+        let body: Element<'_, Message> = match self.settings_section {
+            SettingsSection::LlmProvider => self.view_settings_llm(),
+            SettingsSection::PersonaSkills => self.view_settings_persona(),
+            SettingsSection::TrayPortable => self.view_settings_tray_portable(),
+            SettingsSection::Logs => self.view_settings_logs(),
+        };
+
+        column![
+            sub_nav,
+            scrollable(body).height(Length::Fill),
+        ]
+        .spacing(14)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_settings_llm(&self) -> Element<'_, Message> {
+        let provider_labels: Vec<&'static str> = LLM_PROVIDERS.iter().map(|p| p.label).collect();
+        let preset = provider_preset(&self.llm_provider);
+
+        let status_color = if self.connected_model.is_some() {
+            GREEN_OK
+        } else {
+            AMBER
+        };
+        let status_text = match &self.connected_model {
+            Some(m) => format!("CONNECTED: {m}"),
+            None => "NOT CONNECTED".to_owned(),
+        };
+
+        let env_set = !preset.env_var.is_empty()
+            && std::env::var_os(preset.env_var).is_some_and(|v| !v.is_empty());
+
+        let mut model_chips = row![].spacing(6).align_y(Alignment::Center);
+        for &sample in preset.sample_models {
+            let active = self.llm_model_text.trim() == sample;
+            model_chips = model_chips.push(
+                button(text(sample).size(11))
+                    .on_press(Message::LlmModelChanged(sample.to_owned()))
+                    .padding([4, 10])
+                    .style(if active { primary_button } else { ghost_button }),
+            );
+        }
+
+        let key_hint = if preset.env_var.is_empty() {
+            "API Key (optional — leave blank to use environment variable)".to_owned()
+        } else if env_set {
+            format!("API Key (optional override — {} is already set in env)", preset.env_var)
+        } else {
+            format!("API Key ({} not found in env — paste key here)", preset.env_var)
+        };
+
+        let model_placeholder = if preset.default_model.is_empty() {
+            "e.g. openai/gpt-4o or gemini/gemini-2.5-flash"
+        } else {
+            preset.default_model
+        };
+        let base_url_placeholder = if preset.default_base_url.is_empty() {
+            "Optional custom endpoint (e.g. https://api.openai.com/v1)"
+        } else {
+            preset.default_base_url
+        };
+
+        let mut card = column![
+            row![
+                text("LLM Provider Connection").size(20).color(CYAN_CORE),
+                Space::new().width(Length::Fill),
+                container(text(status_text).size(11).color(status_color))
+                    .padding([4, 10])
+                    .style(badge_style(status_color)),
+            ]
+            .align_y(Alignment::Center),
+            text("Choose your AI provider, enter a model and API key (or rely on environment variables), then click Save & Connect.")
+                .size(13)
+                .color(TEXT_MUTED),
+            row![
+                column![
+                    text("Provider").size(12).color(TEXT_MUTED),
+                    pick_list(provider_labels, Some(preset.label), |label| {
+                        Message::LlmProviderSelected(provider_preset(label).id.to_owned())
+                    })
+                    .width(Length::Fill),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+                column![
+                    text("Model ID").size(12).color(TEXT_MUTED),
+                    text_input(model_placeholder, &self.llm_model_text)
+                        .on_input(Message::LlmModelChanged)
+                        .padding(9),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
+            ]
+            .spacing(14),
+        ]
+        .spacing(14);
+
+        if !preset.sample_models.is_empty() {
+            card = card.push(
+                row![
+                    text("Quick picks:").size(12).color(TEXT_MUTED),
+                    model_chips,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        card = card
+            .push(
+                column![
+                    text(key_hint).size(12).color(TEXT_MUTED),
+                    row![
+                        text_input("sk-... / AIza... / key", &self.llm_api_key_text)
+                            .on_input(Message::LlmApiKeyChanged)
+                            .secure(!self.show_api_key)
+                            .padding(9)
+                            .width(Length::Fill),
+                        button(text(if self.show_api_key { "Hide" } else { "Show" }).size(12))
+                            .on_press(Message::ToggleShowApiKey)
+                            .padding([9, 14])
+                            .style(ghost_button),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            )
+            .push(
+                column![
+                    text("Base URL (optional)").size(12).color(TEXT_MUTED),
+                    text_input(base_url_placeholder, &self.llm_base_url_text)
+                        .on_input(Message::LlmBaseUrlChanged)
+                        .padding(9),
+                ]
+                .spacing(6),
+            );
+
+        if let Some(err) = &self.llm_error {
+            card = card.push(
+                container(text(err).size(12).color(RED_DANGER))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(elevated_style),
+            );
+        }
+
+        card = card.push(
+            row![
+                text("Stored in settings.toml under [llm]. Leave API key blank to use env vars.")
+                    .size(11)
+                    .color(TEXT_MUTED)
+                    .width(Length::Fill),
+                button(text("Save & Connect").size(13))
+                    .on_press(Message::ConnectLlmProvider)
+                    .padding([9, 20])
+                    .style(primary_button),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        container(card)
+            .padding(20)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+    }
+
+    fn view_settings_persona(&self) -> Element<'_, Message> {
+        container(
+            column![
+                row![
+                    text("Persona & Skills").size(20).color(CYAN_CORE),
+                    Space::new().width(Length::Fill),
+                    button(text("Save Settings").size(13))
+                        .on_press(Message::SaveSettings)
+                        .padding([8, 18])
+                        .style(primary_button),
+                ]
+                .align_y(Alignment::Center),
+                checkbox(self.config.persona.voice_concise)
+                    .label("Use concise spoken-first J.A.R.V.I.S. persona in voice mode")
+                    .on_toggle(Message::VoiceConciseToggled),
+                column![
+                    text("Custom System Prompt Override (optional)")
+                        .size(12)
+                        .color(TEXT_MUTED),
+                    text_input(
+                        "Leave empty to use built-in J.A.R.V.I.S. persona...",
+                        &self.custom_prompt_text,
+                    )
+                    .on_input(Message::CustomPromptChanged)
+                    .padding(9),
+                ]
+                .spacing(6),
+                container(
+                    row![
+                        column![
+                            text("Skills Folder").size(12).color(CYAN_CORE),
+                            text(self.home.skills_dir().display().to_string())
+                                .size(12)
+                                .color(TEXT_PRIMARY),
+                            text("Drop *.md or <name>/SKILL.md files here to extend J.A.R.V.I.S.")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        button(text("Open Skills Folder").size(12))
+                            .on_press(Message::OpenFolder(self.home.skills_dir()))
+                            .padding([8, 14])
+                            .style(ghost_button),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(elevated_style),
+            ]
+            .spacing(14),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+    }
+
+    fn view_settings_tray_portable(&self) -> Element<'_, Message> {
+        let hud_open = self.hud_window.is_some();
+        let path_row = |label: &'static str, path: String| {
+            row![
+                text(label).size(12).color(TEXT_MUTED).width(140),
+                text(path).size(12).color(TEXT_PRIMARY).width(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+        };
+
+        container(
+            column![
+                text("System Tray & Portable Layout").size(20).color(CYAN_CORE),
+                text("J.A.R.V.I.S. runs as a single system tray application. Closing this window or the Floating Orb keeps J.A.R.V.I.S. alive in the Windows tray — right-click the cyan tray icon anytime to toggle the HUD, open Settings, or Quit.")
+                    .size(13)
+                    .color(TEXT_MUTED),
+                row![
+                    button(text(if hud_open { "Hide Floating HUD" } else { "Show Floating HUD" }).size(13))
+                        .on_press(Message::ToggleHud)
+                        .padding([9, 16])
+                        .style(primary_button),
+                    button(text("Re-run Setup Wizard").size(13))
+                        .on_press(Message::OpenSetupWizard)
+                        .padding([9, 16])
+                        .style(ghost_button),
+                    button(text("Open Portable Folder").size(13))
+                        .on_press(Message::OpenFolder(self.home.root().to_path_buf()))
+                        .padding([9, 16])
+                        .style(ghost_button),
+                    Space::new().width(Length::Fill),
+                    button(text("Quit J.A.R.V.I.S.").size(13))
+                        .on_press(Message::QuitApp)
+                        .padding([9, 16])
+                        .style(danger_button),
+                ]
+                .spacing(10),
+                container(
+                    column![
+                        path_row("Config file", self.home.settings().display().to_string()),
+                        path_row("Models folder", self.home.models_dir().display().to_string()),
+                        path_row("Skills folder", self.home.skills_dir().display().to_string()),
+                        path_row("Audit logs", self.home.logs_dir().display().to_string()),
+                    ]
+                    .spacing(8),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(elevated_style),
+            ]
+            .spacing(14),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+    }
+
+    fn view_settings_logs(&self) -> Element<'_, Message> {
+        let mut logs_col = column![].spacing(4);
+        for line in self.logs.iter().rev().take(80) {
+            logs_col = logs_col.push(text(line).size(12).color(TEXT_MUTED));
+        }
+
+        container(
+            column![
+                row![
+                    text("Activity Logs").size(20).color(CYAN_CORE),
+                    Space::new().width(Length::Fill),
+                    button(text("Clear Logs").size(12))
+                        .on_press(Message::ClearLogs)
+                        .padding([6, 14])
+                        .style(ghost_button),
+                ]
+                .align_y(Alignment::Center),
+                scrollable(logs_col).height(340),
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+    }
+
+    fn open_or_focus_control_center(&mut self, tab: Option<Tab>) -> Task<Message> {
+        if let Some(t) = tab {
+            self.active_tab = t;
+        }
+        if let Some(id) = self.control_window {
+            window::gain_focus(id)
+        } else {
+            let (id, task) = open_control_window();
+            self.control_window = Some(id);
+            task.map(Message::WindowOpened)
+        }
+    }
+
+    fn toggle_hud_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.hud_window.take() {
+            window::close(id)
+        } else {
+            let (id, task) = open_hud_window(&self.home);
+            self.hud_window = Some(id);
+            self.hud_presence = 0.0;
+            task.map(Message::WindowOpened)
+        }
+    }
+
+    fn poll_tray_events(&mut self) -> Task<Message> {
+        let events = match &self.tray {
+            Some(tray) => tray.drain_events(),
+            None => return Task::none(),
+        };
+        let mut tasks = Vec::new();
+        for ev in events {
+            match ev {
+                TrayEvent::OpenControlCenter => {
+                    tasks.push(self.open_or_focus_control_center(None));
+                }
+                TrayEvent::OpenSettings => {
+                    tasks.push(self.open_or_focus_control_center(Some(Tab::Settings)));
+                }
+                TrayEvent::OpenSetupWizard => {
+                    tasks.push(self.open_or_focus_control_center(Some(Tab::Wizard)));
+                }
+                TrayEvent::ToggleHud => {
+                    tasks.push(self.toggle_hud_window());
+                }
+                TrayEvent::ListenNow => {
+                    if self.voice_worker.is_none() {
+                        self.ensure_voice_worker_started();
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                        self.reactor_phase = ReactorPhase::Listening;
+                        self.hud_status_text = "Listening...".to_owned();
+                    }
+                }
+                TrayEvent::ToggleMute => {
+                    if let Some(worker) = &self.voice_worker {
+                        let next = !worker.is_muted();
+                        worker.send(VoiceCommand::SetMuted(next));
+                        self.reactor_phase = if next {
+                            ReactorPhase::Muted
+                        } else {
+                            ReactorPhase::Standby
+                        };
+                        self.hud_status_text = if next {
+                            "Muted".to_owned()
+                        } else {
+                            "Say \"Hey Jarvis\"".to_owned()
+                        };
+                    }
+                }
+                TrayEvent::ToggleEmergencyStop => {
+                    tasks.push(self.update(Message::ToggleEmergencyStop));
+                }
+                TrayEvent::Quit => {
+                    tasks.push(self.update(Message::QuitApp));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn rescan_models(&mut self) {
+        let dir = self
+            .config
+            .voice
+            .resolve_models_dir(Some(self.home.root()));
+        self.model_health = ModelHealth::inspect(&dir, &self.config.voice);
+        self.model_transfer.missing_count = missing_download_specs(
+            &dir,
+            &self.config.voice,
+            self.model_transfer.include_kokoro,
+        )
+        .len();
+        self.push_log(format!(
+            "Scanned models in {} (ready: {}, missing: {})",
+            dir.display(),
+            self.model_health.all_required_present(),
+            self.model_transfer.missing_count
+        ));
+    }
+
+    fn poll_model_transfer_events(&mut self) {
+        let events = match &self.model_transfer.handle {
+            Some(handle) => handle.drain_events(),
+            None => return,
+        };
+        let mut done = false;
+        for event in events {
+            match event {
+                DownloadEvent::Started { total_files } => {
+                    self.model_transfer.total_files = total_files;
+                }
+                DownloadEvent::Progress(p) => {
+                    self.model_transfer.completed_files = p.completed_files;
+                    self.model_transfer.total_files = p.total_files;
+                    self.model_transfer.current_file = p.current_label;
+                    self.model_transfer.file_downloaded = p.file_downloaded;
+                    self.model_transfer.file_total = p.file_total;
+                }
+                DownloadEvent::FileCompleted {
+                    label,
+                    completed_files,
+                    total_files,
+                } => {
+                    self.model_transfer.completed_files = completed_files;
+                    self.model_transfer.total_files = total_files;
+                    self.push_log(format!(
+                        "Model ready ({completed_files}/{total_files}): {label}"
+                    ));
+                }
+                DownloadEvent::Finished {
+                    transferred_files,
+                    target_dir,
+                } => {
+                    done = true;
+                    let msg = format!(
+                        "{} complete: {transferred_files} files ready in {}",
+                        self.model_transfer.mode_label,
+                        target_dir.display()
+                    );
+                    self.push_log(&msg);
+                    self.status_banner = Some((true, msg));
+                }
+                DownloadEvent::Cancelled => {
+                    done = true;
+                    let msg = "Model transfer cancelled.".to_owned();
+                    self.push_log(&msg);
+                    self.status_banner = Some((false, msg));
+                }
+                DownloadEvent::Failed(err) => {
+                    done = true;
+                    let msg = format!("Model transfer failed: {err}");
+                    self.push_log(&msg);
+                    self.status_banner = Some((false, msg));
+                }
+            }
+        }
+        if done || self.model_transfer.handle.as_ref().is_some_and(ModelDownloadHandle::is_finished) {
+            self.model_transfer.handle = None;
+            self.rescan_models();
+        }
+    }
+
+    fn sync_text_fields_into_config(&mut self) {
+        let trimmed_models = self.models_dir_text.trim();
+        let portable_models = self.home.models_dir();
+        self.config.voice.models_dir = if trimmed_models.is_empty()
+            || std::path::Path::new(trimmed_models) == portable_models
+        {
+            None
+        } else {
+            Some(PathBuf::from(trimmed_models))
+        };
+        let allow = parse_csv_list(&self.app_allowlist_text);
+        let deny = parse_csv_list(&self.app_denylist_text);
+        self.config.policy.app_allowlist = allow.clone();
+        self.config.desktop.app_allowlist = allow;
+        self.config.policy.app_denylist = deny.clone();
+        self.config.desktop.app_denylist = deny;
+        self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
+
+        let prompt_trimmed = self.custom_prompt_text.trim();
+        self.config.persona.system_prompt = if prompt_trimmed.is_empty() {
+            None
+        } else {
+            Some(prompt_trimmed.to_owned())
+        };
+
+        self.config.llm.provider = self.llm_provider.trim().to_owned();
+        self.config.llm.model = self.llm_model_text.trim().to_owned();
+        self.config.llm.api_key = self.llm_api_key_text.trim().to_owned();
+        self.config.llm.base_url = self.llm_base_url_text.trim().to_owned();
+        self.config.default_model = self.config.llm.effective_model_ref();
+    }
+
+    fn ensure_voice_worker_started(&mut self) {
+        if self.voice_worker.is_some() {
+            return;
+        }
+        let models_root = self
+            .config
+            .voice
+            .resolve_models_dir(Some(self.home.root()));
+        match spawn_voice_worker(self.config.voice.clone(), models_root, None) {
+            Ok(handle) => {
+                self.voice_worker = Some(handle);
+                self.reactor_phase = ReactorPhase::Standby;
+                self.push_log("Started local voice worker.");
+                self.status_banner = Some((true, "Local voice engine online.".to_owned()));
+            }
+            Err(err) => {
+                self.push_log(format!("Failed to start voice engine: {err}"));
+                self.status_banner = Some((false, err));
+            }
+        }
+    }
+
+    fn poll_voice_events(&mut self) {
+        let events = match &self.voice_worker {
+            Some(worker) => worker.drain_events(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                VoiceEvent::Status(msg) => self.push_log(msg),
+                VoiceEvent::Warning(msg) => self.push_log(format!("WARN: {msg}")),
+                VoiceEvent::Wake { label, score_pct } => {
+                    self.reactor_phase = ReactorPhase::Listening;
+                    self.push_log(format!("Wake: {label} ({score_pct}%)"));
+                }
+                VoiceEvent::BargeIn { label } => {
+                    self.reactor_phase = ReactorPhase::Listening;
+                    self.speech_chunker = SentenceChunker::new(48);
+                    self.streaming_reply_idx = None;
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::StopTurn);
+                    }
+                    self.push_log(format!("Barge-in: {label}"));
+                }
+                VoiceEvent::Utterance(text) => {
+                    if self.pending_ask.is_some()
+                        && let Some(allow) = parse_voice_approval(&text)
+                    {
+                        self.pending_ask = None;
+                        if let Some(agent) = &self.agent_bridge {
+                            agent.send(AgentCommand::AnswerAsk(allow));
+                        }
+                        self.transcript.push(("You".to_owned(), text));
+                        continue;
+                    }
+                    self.submit_user_message(text);
+                }
+                VoiceEvent::Speaking(speaking) => {
+                    if !self.emergency_stop {
+                        self.reactor_phase = if speaking {
+                            ReactorPhase::Speaking
+                        } else {
+                            ReactorPhase::Standby
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn submit_user_message(&mut self, text: String) {
+        self.transcript.push(("You".to_owned(), text.clone()));
+        self.streaming_reply_idx = None;
+        self.speech_chunker = SentenceChunker::new(48);
+        if let Some(agent) = &self.agent_bridge {
+            self.reactor_phase = ReactorPhase::Thinking;
+            agent.send(AgentCommand::SendMessage(text));
+        } else {
+            self.transcript.push((
+                "J.A.R.V.I.S.".to_owned(),
+                "Embedded agent is offline. Check Settings & Logs.".to_owned(),
+            ));
+        }
+    }
+
+    fn poll_agent_events(&mut self) {
+        let events = match &self.agent_bridge {
+            Some(agent) => agent.drain_events(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                AgentEvent::Connected(model) => {
+                    self.push_log(format!("Connected LLM: {model}"));
+                    self.connected_model = Some(model.clone());
+                    self.llm_error = None;
+                    self.hud_status_text = truncate_label(&model, 22);
+                }
+                AgentEvent::Status(msg) => self.push_log(msg),
+                AgentEvent::TextDelta(delta) => {
+                    if let Some(idx) = self.streaming_reply_idx
+                        && let Some((_, buf)) = self.transcript.get_mut(idx)
+                    {
+                        buf.push_str(&delta);
+                    } else {
+                        let idx = self.transcript.len();
+                        self.transcript
+                            .push(("J.A.R.V.I.S.".to_owned(), delta.clone()));
+                        self.streaming_reply_idx = Some(idx);
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        for sentence in self.speech_chunker.push(&delta) {
+                            worker.send(VoiceCommand::Speak(sentence));
+                        }
+                    }
+                }
+                AgentEvent::TurnFinished => {
+                    if let Some(tail) = self.speech_chunker.flush()
+                        && let Some(worker) = &self.voice_worker
+                    {
+                        worker.send(VoiceCommand::Speak(tail));
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::TurnFinished);
+                    }
+                    if !self.emergency_stop {
+                        self.reactor_phase = ReactorPhase::Standby;
+                    }
+                }
+                AgentEvent::AskPrompt { title, body } => {
+                    self.pending_ask = Some((title.clone(), body));
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::Speak(format!(
+                            "{title}. Say yes to allow or no to deny."
+                        )));
+                        worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                    }
+                }
+                AgentEvent::AskCleared => {
+                    self.pending_ask = None;
+                }
+                AgentEvent::Error(err) => {
+                    self.push_log(format!("AGENT ERROR: {err}"));
+                    self.llm_error = Some(err.clone());
+                    self.status_banner = Some((false, err));
+                }
+            }
+        }
+    }
+
+    fn push_log(&mut self, msg: impl Into<String>) {
+        self.logs.push(msg.into());
+        if self.logs.len() > 200 {
+            let excess = self.logs.len() - 200;
+            self.logs.drain(..excess);
+        }
+    }
+}
+
+fn stat_chip<'a>(
+    label: &'static str,
+    value: String,
+    accent: iced::Color,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(10).color(TEXT_MUTED),
+        text(value).size(12).color(accent),
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
+fn open_control_window() -> (window::Id, Task<window::Id>) {
+    window::open(window::Settings {
+        size: Size::new(1180.0, 760.0),
+        min_size: Some(Size::new(920.0, 620.0)),
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    })
+}
+
+fn open_hud_window(home: &PortableHome) -> (window::Id, Task<window::Id>) {
+    let saved = load_hud_placement(home);
+    let position = saved.point().map_or(Position::Centered, Position::Specific);
+    window::open(window::Settings {
+        size: Size::new(ORB_VIEWPORT_WIDTH, ORB_VIEWPORT_HEIGHT),
+        position,
+        decorations: false,
+        transparent: true,
+        resizable: false,
+        level: Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    })
+}
+
+fn truncate_label(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}

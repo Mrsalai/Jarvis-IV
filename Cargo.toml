@@ -1,0 +1,110 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "vendor/*",
+]
+default-members = [
+    "crates/jarvis-gui",
+]
+
+[workspace.package]
+version = "0.47.2"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+
+[workspace.lints.clippy]
+dbg_macro = "forbid"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+expect_used = "deny"
+expect_fun_call = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "deny"
+unwrap_used = "deny"
+large_enum_variant = "allow"
+result_large_err = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+should_implement_trait = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.dependencies]
+anyhow = "1"
+async-channel = "2.3"
+async-stream = "0.3"
+base64 = "0.23.1"
+bevy_app = { version = "=0.20.1", default-features = false, features = ["std", "bevy_reflect", "reflect_auto_register"] }
+bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std", "multi_threaded", "bevy_reflect", "reflect_auto_register"] }
+bevy_log = "=0.20.1"
+bevy_reflect = { version = "=0.20.1", default-features = false, features = ["std", "auto_register_inventory", "reflect_documentation"] }
+bevy_tasks = { version = "=0.20.1", default-features = false, features = ["multi_threaded"] }
+bevy_time = { version = "=0.20.1", default-features = false, features = ["std", "bevy_reflect"] }
+bytes = "1"
+cpal = "0.18"
+crossbeam-channel = "0.5.15"
+fastrand = "2"
+futures = "0.3"
+futures-timer = "3"
+glob = "0.3"
+http = "1"
+httpdate = "1"
+iced = { version = "0.14", features = ["canvas", "tokio"] }
+image = { version = "0.25.10", default-features = false }
+indexmap = "2"
+memchr = "2"
+mime = "0.3"
+mime_guess = "2"
+open = "5"
+ordered-float = "5"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-24", "directml"] }
+reqwest = { version = "0.13", default-features = false }
+rfd = "0.15"
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+schemars = "1"
+serde = { version = "1.0.181", features = ["derive"] }
+serde_json = "1.0.54"
+serde_path_to_error = "0.1"
+sha2 = "0.11.1"
+thiserror = "2"
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokio = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uccharan = "1.2"
+url = "2"
+uuid = "1"
+wasapi = "0.28"
+web-time = "1"
+webpki-root-certs = "1"
+windows = "0.62"
+windows-sys = "0.52"
+winreg = "0.56"
+
+# Local crates
+jarvis-desktop = { path = "crates/jarvis-desktop", version = "0.47.2", default-features = false }
+jarvis-persona = { path = "crates/jarvis-persona", version = "0.47.2", default-features = false }
+jarvis-policy = { path = "crates/jarvis-policy", version = "0.47.2", default-features = false }
+jarvis-voice = { path = "crates/jarvis-voice", version = "0.47.2", default-features = false }
+rig-core = { path = "vendor/rig-core", version = "0.47.2", default-features = false }
+rig-ecs = { path = "vendor/rig-ecs", version = "0.47.2" }
+rig-http = { path = "vendor/rig-http", version = "0.47.2" }
+rig-memory = { path = "vendor/rig-memory", version = "0.47.2" }
+rig-reqwest = { path = "vendor/rig-reqwest", version = "0.47.2", default-features = false }

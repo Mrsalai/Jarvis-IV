@@ -1,0 +1,510 @@
+//! Embedded lean `rig-ecs` LLM agent bridge for portable `jarvis.exe`.
+//!
+//! Runs a headless Bevy `rig-ecs` app on a dedicated thread with the 24 native
+//! Windows PC-control tools, JARVIS persona prompt, portable `skills/` loader,
+//! and tiered safety policy gate. Zero coding-harness, TUI, or syntax
+//! highlighting crates are pulled in.
+
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use bevy_app::{App, TaskPoolPlugin, Update};
+use bevy_ecs::message::MessageReader;
+use bevy_ecs::prelude::*;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jarvis_desktop::desktop_control;
+use jarvis_persona::{JarvisPersonaSettings, VoiceMode, select_prompt};
+use jarvis_policy::{ActionTier, EmergencyStop, JarvisPolicySettings, app_list_refusal, classify_tool_call};
+use rig_core::providers::registry::{ConnectOptions, ProviderId};
+use rig_core::streaming::StreamEvent;
+use rig_ecs::model::Models;
+use rig_ecs::prelude::*;
+use rig_ecs::session_log::SessionStore;
+use rig_memory::MemoryStore;
+
+use crate::settings_io::{
+    LlmProviderConfig, PortableHome, auto_detect_model, load_gui_config, load_skills_prompt,
+};
+
+/// Commands sent from the Iced UI thread to the embedded Rig agent thread.
+#[derive(Debug, Clone)]
+pub enum AgentCommand {
+    /// Send a user prompt (typed or spoken) to the main JARVIS agent.
+    SendMessage(String),
+    /// Cancel the active agent turn (for barge-in or emergency stop).
+    StopTurn,
+    /// Answer the currently open Tier-2 approval prompt.
+    AnswerAsk(bool),
+    /// Engage or clear `EmergencyStop`.
+    SetEmergencyStop(bool),
+    /// Apply LLM provider connection settings live without restarting.
+    ConfigureProvider(LlmProviderConfig),
+    /// Stop the agent thread cleanly.
+    Shutdown,
+}
+
+/// Events streamed back from the embedded Rig agent thread to the Iced UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEvent {
+    /// Active LLM model connected (for example `"openai/gpt-4o"`).
+    Connected(String),
+    /// Informational status update.
+    Status(String),
+    /// Streaming text fragment from the assistant turn.
+    TextDelta(String),
+    /// The active assistant turn finished.
+    TurnFinished,
+    /// A Tier-2 action requires user confirmation.
+    AskPrompt { title: String, body: String },
+    /// An open approval prompt was resolved/dismissed.
+    AskCleared,
+    /// Notice-level error from the agent runtime.
+    Error(String),
+}
+
+/// Live handle to the embedded Rig agent thread.
+pub struct AgentHandle {
+    cmd_tx: Sender<AgentCommand>,
+    evt_rx: Receiver<AgentEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AgentHandle {
+    /// Sends a command to the embedded agent without blocking.
+    pub fn send(&self, cmd: AgentCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Drains all pending events from the embedded agent.
+    pub fn drain_events(&self) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            out.push(evt);
+        }
+        out
+    }
+
+    /// Gracefully stops and joins the agent thread.
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(AgentCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AgentHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Resource)]
+struct BridgeChannels {
+    evt_tx: Sender<AgentEvent>,
+}
+
+#[derive(Resource, Default)]
+struct BridgeState {
+    last_model: Option<String>,
+    was_active: bool,
+    pending_approval: Option<(Entity, Entity)>,
+}
+
+#[derive(Resource)]
+struct PersonaPromptConfig {
+    settings: JarvisPersonaSettings,
+    voice_mode: VoiceMode,
+}
+
+#[derive(Resource)]
+struct PolicyConfig(JarvisPolicySettings);
+
+#[derive(Resource)]
+struct SkillsPrompt(String);
+
+#[derive(Resource, Clone)]
+struct SharedEmergencyStop(EmergencyStop);
+
+#[derive(Component)]
+struct ApprovedByUser;
+
+#[derive(Component)]
+struct ApprovalHold;
+
+/// Spawns the embedded lean `rig-ecs` LLM + 24-tool desktop agent on a background thread.
+pub fn spawn_agent_bridge(home: PortableHome) -> Result<AgentHandle, String> {
+    let (cmd_tx, cmd_rx) = unbounded::<AgentCommand>();
+    let (evt_tx, evt_rx) = unbounded::<AgentEvent>();
+
+    let thread = thread::Builder::new()
+        .name("jarvis-agent-bridge".to_owned())
+        .spawn(move || run_agent_loop(home, cmd_rx, evt_tx))
+        .map_err(|err| format!("failed to spawn agent thread: {err}"))?;
+
+    Ok(AgentHandle {
+        cmd_tx,
+        evt_rx,
+        thread: Some(thread),
+    })
+}
+
+fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Sender<AgentEvent>) {
+    home.ensure_dirs();
+    jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
+
+    let cfg = load_gui_config(&home);
+    let skills_prompt = load_skills_prompt(&home.skills_dir());
+    let emergency_stop = EmergencyStop::default();
+
+    let mut app = App::new();
+    app.insert_resource(SessionStore::new(MemoryStore::default()))
+        .insert_resource(BridgeChannels {
+            evt_tx: evt_tx.clone(),
+        })
+        .init_resource::<BridgeState>()
+        .insert_resource(PersonaPromptConfig {
+            settings: cfg.persona.clone(),
+            voice_mode: VoiceMode(true),
+        })
+        .insert_resource(PolicyConfig(cfg.policy.clone()))
+        .insert_resource(SkillsPrompt(skills_prompt))
+        .insert_resource(SharedEmergencyStop(emergency_stop.clone()))
+        .add_plugins((TaskPoolPlugin::default(), AgentPlugin))
+        .add_systems(
+            AgentPass,
+            (
+                apply_jarvis_persona.in_set(PrepareSystems::Compose),
+                gate_tool_calls
+                    .in_set(Stage::Gate)
+                    .after(GateSystems::FromRecord)
+                    .before(GateSystems::After),
+            ),
+        )
+        .add_systems(
+            Update,
+            (forward_stream_deltas, forward_notices, observe_agent_state)
+                .chain()
+                .after(AgentLoop),
+        );
+
+    let tool_count = if cfg.desktop.enabled {
+        desktop_control::ensure_dpi_aware();
+        jarvis_desktop::register_desktop_tools(
+            app.world_mut(),
+            cfg.desktop.clone(),
+            emergency_stop.clone(),
+        )
+    } else {
+        0
+    };
+
+    let agent = spawn_root(app.world_mut(), Name::new("jarvis")).id();
+
+    app.finish();
+    app.cleanup();
+
+    apply_llm_config(
+        app.world_mut(),
+        agent,
+        &cfg.llm,
+        cfg.default_model.as_deref(),
+        &evt_tx,
+        true,
+    );
+
+    let _ = evt_tx.send(AgentEvent::Status(format!(
+        "Embedded J.A.R.V.I.S. agent online with {tool_count} Windows PC-control tools."
+    )));
+
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if !handle_command(cmd, app.world_mut(), agent, &emergency_stop, &evt_tx) {
+                return;
+            }
+        }
+
+        if emergency_stop.is_active() {
+            desktop_control::request_emergency_stop();
+        } else if desktop_control::emergency_stop_requested() {
+            desktop_control::clear_emergency_stop();
+        }
+
+        app.update();
+
+        match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(cmd) => {
+                if !handle_command(cmd, app.world_mut(), agent, &emergency_stop, &evt_tx) {
+                    return;
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn apply_llm_config(
+    world: &mut World,
+    agent: Entity,
+    llm: &LlmProviderConfig,
+    fallback_default: Option<&str>,
+    evt_tx: &Sender<AgentEvent>,
+    is_startup: bool,
+) {
+    let target_model = llm
+        .effective_model_ref()
+        .or_else(|| fallback_default.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .or_else(|| auto_detect_model().map(str::to_owned));
+
+    let normalized_provider = llm.normalized_provider();
+    let vendor_from_model = target_model
+        .as_deref()
+        .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()));
+    let vendor = if normalized_provider != "auto" {
+        Some(normalized_provider)
+    } else {
+        vendor_from_model
+    };
+
+    let api_key = llm.api_key.trim();
+    let base_url = llm.base_url.trim();
+    if let Some(vendor_name) = vendor.as_deref()
+        && (!api_key.is_empty() || !base_url.is_empty())
+        && let Some(vendor_id) = ProviderId::catalog(vendor_name)
+    {
+        let mut opts = ConnectOptions::new();
+        if !api_key.is_empty() {
+            opts = opts.api_key(api_key.to_owned());
+        }
+        if !base_url.is_empty() {
+            opts = opts.base_url(base_url.to_owned());
+        }
+        if let Some(mut models) = world.get_resource_mut::<Models>() {
+            models.0.provide(vendor_id, opts);
+        }
+    }
+
+    let Some(model_id) = target_model else {
+        let _ = evt_tx.send(AgentEvent::Status(
+            "No LLM provider configured. Open Settings -> LLM Provider to connect.".to_owned(),
+        ));
+        return;
+    };
+
+    let connect_result = world
+        .get_resource::<Models>()
+        .map(|models| models.connect(&model_id));
+
+    match connect_result {
+        Some(Ok(conn)) => {
+            let reference = conn.spec.reference();
+            if is_startup {
+                if let Ok(mut entity_mut) = world.get_entity_mut(agent) {
+                    entity_mut.insert(ModelChoice(reference.clone()));
+                }
+            } else {
+                world.trigger(SetModel {
+                    entity: agent,
+                    model: reference.clone(),
+                    kind: ChoiceKind::ByUser,
+                });
+            }
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.last_model = Some(reference.clone());
+            }
+            let _ = evt_tx.send(AgentEvent::Connected(reference));
+        }
+        Some(Err(err)) => {
+            let _ = evt_tx.send(AgentEvent::Error(format!(
+                "Cannot connect to {model_id}: {err}"
+            )));
+        }
+        None => {
+            let _ = evt_tx.send(AgentEvent::Error(
+                "Models registry unavailable in embedded agent.".to_owned(),
+            ));
+        }
+    }
+}
+
+fn handle_command(
+    cmd: AgentCommand,
+    world: &mut World,
+    agent: Entity,
+    emergency_stop: &EmergencyStop,
+    evt_tx: &Sender<AgentEvent>,
+) -> bool {
+    match cmd {
+        AgentCommand::Shutdown => false,
+        AgentCommand::SendMessage(text) => {
+            world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+            true
+        }
+        AgentCommand::StopTurn => {
+            world.trigger(StopTurn::new(agent));
+            true
+        }
+        AgentCommand::AnswerAsk(allow) => {
+            answer_open_ask(world, allow);
+            true
+        }
+        AgentCommand::SetEmergencyStop(active) => {
+            if active {
+                emergency_stop.trigger();
+                desktop_control::request_emergency_stop();
+                world.trigger(StopTurn::new(agent));
+            } else {
+                emergency_stop.clear();
+                desktop_control::clear_emergency_stop();
+            }
+            true
+        }
+        AgentCommand::ConfigureProvider(llm) => {
+            apply_llm_config(world, agent, &llm, None, evt_tx, false);
+            true
+        }
+    }
+}
+
+fn answer_open_ask(world: &mut World, allow: bool) {
+    let pending = world.resource_mut::<BridgeState>().pending_approval.take();
+    let Some((tool_entity, hold_entity)) = pending else {
+        return;
+    };
+
+    if allow {
+        if let Ok(mut entity_mut) = world.get_entity_mut(tool_entity) {
+            entity_mut.insert(ApprovedByUser);
+        }
+    } else if let Some(mut decision) = world.get_mut::<Decision>(tool_entity)
+        && !decision.is_decided()
+    {
+        decision.decide(Decider::Person, Outcome::refused("Denied by user."));
+    }
+
+    if world.get_entity(hold_entity).is_ok() {
+        world.despawn(hold_entity);
+    }
+
+    let _ = world
+        .resource::<BridgeChannels>()
+        .evt_tx
+        .send(AgentEvent::AskCleared);
+}
+
+fn apply_jarvis_persona(
+    mut calls: Query<&mut ModelRequest, (Added<Admitted>, Or<(With<TurnCall>, With<SideCall>)>)>,
+    persona: Res<PersonaPromptConfig>,
+    skills: Res<SkillsPrompt>,
+) {
+    let base = select_prompt(&persona.settings, persona.voice_mode);
+    let combined = if skills.0.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}\n\n{}", skills.0)
+    };
+    for mut call in &mut calls {
+        if let Some(prompt) = &mut call.prompt
+            && prompt.role.is_empty()
+        {
+            prompt.role = combined.clone();
+        }
+    }
+}
+
+fn gate_tool_calls(
+    mut calls: Query<
+        (Entity, &ToolRequest, &mut Decision),
+        (ReadyToStart, ToolCalls, Without<ApprovedByUser>),
+    >,
+    policy: Res<PolicyConfig>,
+    emergency_stop: Res<SharedEmergencyStop>,
+    mut state: ResMut<BridgeState>,
+    channels: Res<BridgeChannels>,
+    mut commands: Commands,
+) {
+    for (call, request, mut decision) in &mut calls {
+        if decision.is_decided() {
+            continue;
+        }
+        let name = request.call.function.name.as_str();
+        let args = &request.call.function.arguments;
+        let (tier, reason) = classify_tool_call(name, args, &policy.0);
+
+        if emergency_stop.0.is_active() && tier != ActionTier::Safe {
+            decision.decide(
+                Decider::plugin(jarvis_policy::ORIGIN),
+                Outcome::refused("Emergency stop is active. Clear emergency stop to re-enable actions."),
+            );
+            continue;
+        }
+
+        if let Some(refusal) = app_list_refusal(name, args, &policy.0) {
+            decision.decide(
+                Decider::plugin(jarvis_policy::ORIGIN),
+                Outcome::refused(refusal),
+            );
+            continue;
+        }
+
+        if tier == ActionTier::Risky && !policy.0.allow_risky_actions {
+            if state.pending_approval.is_some_and(|(held, _)| held == call) {
+                continue;
+            }
+            if state.pending_approval.is_some() {
+                continue;
+            }
+            let body = reason.unwrap_or_else(|| format!("Approve `{name}`?"));
+            let hold = commands.spawn((HoldOf(call), ApprovalHold)).id();
+            state.pending_approval = Some((call, hold));
+            let _ = channels.evt_tx.send(AgentEvent::AskPrompt {
+                title: format!("Confirm {name}"),
+                body,
+            });
+        }
+    }
+}
+
+fn forward_stream_deltas(mut deltas: MessageReader<StreamDelta>, channels: Res<BridgeChannels>) {
+    for delta in deltas.read() {
+        if let StreamEvent::Text { text, .. } = &delta.event {
+            let _ = channels.evt_tx.send(AgentEvent::TextDelta(text.clone()));
+        }
+    }
+}
+
+fn forward_notices(mut notices: MessageReader<Notice>, channels: Res<BridgeChannels>) {
+    for notice in notices.read() {
+        if notice.level == NoticeLevel::Error {
+            let _ = channels.evt_tx.send(AgentEvent::Error(notice.text.clone()));
+        } else {
+            let _ = channels
+                .evt_tx
+                .send(AgentEvent::Status(notice.text.clone()));
+        }
+    }
+}
+
+fn observe_agent_state(
+    roots: Query<Entity, (With<Agent>, Without<SpawnedBy>)>,
+    models: Query<&Connection>,
+    turns: Query<Entity, With<ActiveTurn>>,
+    mut state: ResMut<BridgeState>,
+    channels: Res<BridgeChannels>,
+) {
+    if let Some(agent_entity) = roots.iter().next() {
+        if let Ok(conn) = models.get(agent_entity) {
+            let label = conn.spec.id.to_string();
+            if state.last_model.as_deref() != Some(label.as_str()) {
+                state.last_model = Some(label.clone());
+                let _ = channels.evt_tx.send(AgentEvent::Connected(label));
+            }
+        }
+        let is_active = turns.contains(agent_entity);
+        if state.was_active && !is_active {
+            let _ = channels.evt_tx.send(AgentEvent::TurnFinished);
+        }
+        state.was_active = is_active;
+    }
+}

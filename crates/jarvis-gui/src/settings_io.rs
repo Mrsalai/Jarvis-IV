@@ -1,0 +1,638 @@
+//! Portable beside-exe home directory, `settings.toml` IO, skills loader,
+//! local model health checks, and provider detection.
+
+use std::path::{Path, PathBuf};
+
+use jarvis_desktop::DesktopControlConfig;
+use jarvis_persona::JarvisPersonaSettings;
+use jarvis_policy::JarvisPolicySettings;
+use jarvis_voice::{JarvisVoiceSettings, ModelPaths};
+use serde::{Deserialize, Serialize};
+
+const SKILLS_README: &str = "# J.A.R.V.I.S. Skills\n\n\
+Drop Markdown skill files directly in this folder (for example `notes.md`) or\n\
+create a subfolder containing `SKILL.md` (for example `calendar/SKILL.md`).\n\n\
+Every non-empty skill file (except this `README.md`) is loaded automatically\n\
+into J.A.R.V.I.S.'s system prompt when the assistant starts.\n";
+
+/// Portable directory layout rooted beside `jarvis.exe` (or `JARVIS_HOME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableHome {
+    root: PathBuf,
+}
+
+impl PortableHome {
+    /// Creates a [`PortableHome`] rooted at `root`.
+    pub fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Root folder containing `jarvis.exe`, `settings.toml`, `skills/`, `models/`, and `logs/`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path to `settings.toml` beside `jarvis.exe`.
+    pub fn settings(&self) -> PathBuf {
+        self.root.join("settings.toml")
+    }
+
+    /// Path to `hud_state.toml` storing the floating orb position.
+    pub fn hud_state(&self) -> PathBuf {
+        self.root.join("hud_state.toml")
+    }
+
+    /// Path to the portable `skills/` folder.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.root.join("skills")
+    }
+
+    /// Path to the portable `models/` folder.
+    pub fn models_dir(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
+    /// Path to the portable `logs/` folder.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    /// Ensures `skills/`, `models/`, and `logs/` exist beside `jarvis.exe`, writing a
+    /// starter `skills/README.md` if `skills/` is empty.
+    pub fn ensure_dirs(&self) {
+        let skills = self.skills_dir();
+        let models = self.models_dir();
+        let logs = self.logs_dir();
+        let _ = std::fs::create_dir_all(&skills);
+        let _ = std::fs::create_dir_all(&models);
+        let _ = std::fs::create_dir_all(&logs);
+
+        let readme = skills.join("README.md");
+        if !readme.exists() {
+            let _ = std::fs::write(readme, SKILLS_README);
+        }
+    }
+}
+
+/// Resolves the portable home from `JARVIS_HOME`, or the folder containing `jarvis.exe`.
+pub fn default_home() -> PortableHome {
+    if let Some(root) = std::env::var_os("JARVIS_HOME").filter(|s| !s.is_empty()) {
+        return PortableHome::at(PathBuf::from(root));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return PortableHome::at(parent.to_path_buf());
+    }
+    PortableHome::at(PathBuf::from("."))
+}
+
+/// Optional `[model]` section stored in portable `settings.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelSection {
+    /// Explicit catalog model id (for example `"openai/gpt-4o"` or `"gemini/gemini-2.5-flash"`).
+    pub default: Option<String>,
+}
+
+/// Static preset metadata for an LLM provider shown in the Settings GUI and Setup Wizard.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub env_var: &'static str,
+    pub default_model: &'static str,
+    pub sample_models: &'static [&'static str],
+    pub default_base_url: &'static str,
+}
+
+/// Supported LLM provider presets.
+pub const LLM_PROVIDERS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "auto",
+        label: "Auto (from environment)",
+        env_var: "",
+        default_model: "",
+        sample_models: &[],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "openai",
+        label: "OpenAI",
+        env_var: "OPENAI_API_KEY",
+        default_model: "gpt-4o",
+        sample_models: &["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini"],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "gemini",
+        label: "Google Gemini",
+        env_var: "GEMINI_API_KEY",
+        default_model: "gemini-2.5-flash",
+        sample_models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "anthropic",
+        label: "Anthropic Claude",
+        env_var: "ANTHROPIC_API_KEY",
+        default_model: "claude-sonnet-4-20250514",
+        sample_models: &[
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-20250514",
+            "claude-3-5-haiku-20241022",
+        ],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        env_var: "OPENROUTER_API_KEY",
+        default_model: "openai/gpt-4o",
+        sample_models: &[
+            "openai/gpt-4o",
+            "anthropic/claude-sonnet-4",
+            "google/gemini-2.5-flash",
+        ],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "ollama",
+        label: "Ollama (Local)",
+        env_var: "OLLAMA_API_BASE_URL",
+        default_model: "llama3.2",
+        sample_models: &["llama3.2", "qwen2.5:7b", "mistral", "gemma3"],
+        default_base_url: "http://localhost:11434/v1",
+    },
+];
+
+const AUTO_PRESET: ProviderPreset = ProviderPreset {
+    id: "auto",
+    label: "Auto (from environment)",
+    env_var: "",
+    default_model: "",
+    sample_models: &[],
+    default_base_url: "",
+};
+
+/// Looks up the [`ProviderPreset`] matching `id`, falling back to `auto`.
+pub fn provider_preset(id: &str) -> &'static ProviderPreset {
+    let trimmed = id.trim();
+    LLM_PROVIDERS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.label.eq_ignore_ascii_case(trimmed))
+        .or_else(|| LLM_PROVIDERS.first())
+        .unwrap_or(&AUTO_PRESET)
+}
+
+/// Optional `[llm]` section storing provider connection settings in `settings.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmProviderConfig {
+    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`).
+    pub provider: String,
+    /// Model identifier (for example `"gpt-4o"`, `"gemini-2.5-flash"`, or `"openai/gpt-4o"`).
+    pub model: String,
+    /// Optional API key override (when empty, falls back to the provider's env var).
+    pub api_key: String,
+    /// Optional base URL override (for Ollama or custom OpenAI-compatible endpoints).
+    pub base_url: String,
+}
+
+impl LlmProviderConfig {
+    /// Lowercase provider id, defaulting empty strings to `"auto"`.
+    pub fn normalized_provider(&self) -> String {
+        let trimmed = self.provider.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "auto".to_owned()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Computes the catalog model reference (`vendor/model`) if one is configured.
+    pub fn effective_model_ref(&self) -> Option<String> {
+        let model = self.model.trim();
+        let provider = self.normalized_provider();
+
+        if provider != "auto" {
+            let preset = provider_preset(&provider);
+            let chosen = if !model.is_empty() {
+                if let Some(stripped) = model.strip_prefix(&format!("{provider}/")) {
+                    stripped.trim()
+                } else if model.contains('/') && provider != "openrouter" {
+                    return Some(model.to_owned());
+                } else {
+                    model
+                }
+            } else {
+                preset.default_model
+            };
+            if chosen.is_empty() {
+                None
+            } else {
+                Some(format!("{provider}/{chosen}"))
+            }
+        } else if !model.is_empty() {
+            Some(model.to_owned())
+        } else {
+            None
+        }
+    }
+}
+
+/// On-disk TOML representation of portable `settings.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PortableSettingsFile {
+    configured: bool,
+    model: ModelSection,
+    llm: LlmProviderConfig,
+    jarvis_voice: JarvisVoiceSettings,
+    jarvis_policy: JarvisPolicySettings,
+    jarvis_desktop: DesktopControlConfig,
+    jarvis_persona: JarvisPersonaSettings,
+}
+
+/// Unified editable configuration rendered by the Setup Wizard and Settings tabs.
+#[derive(Debug, Clone)]
+pub struct JarvisGuiConfig {
+    pub home_root: PathBuf,
+    pub configured: bool,
+    pub default_model: Option<String>,
+    pub llm: LlmProviderConfig,
+    pub voice: JarvisVoiceSettings,
+    pub policy: JarvisPolicySettings,
+    pub desktop: DesktopControlConfig,
+    pub persona: JarvisPersonaSettings,
+}
+
+impl JarvisGuiConfig {
+    /// Default J.A.R.V.I.S. configuration for `home`.
+    pub fn default_for(home: &PortableHome) -> Self {
+        Self {
+            home_root: home.root().to_path_buf(),
+            configured: false,
+            default_model: None,
+            llm: LlmProviderConfig::default(),
+            voice: JarvisVoiceSettings::default(),
+            policy: JarvisPolicySettings::default(),
+            desktop: DesktopControlConfig::default(),
+            persona: JarvisPersonaSettings::default(),
+        }
+    }
+}
+
+/// One row of the local model health check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCheck {
+    pub name: &'static str,
+    pub present: bool,
+    pub detail: String,
+}
+
+/// Snapshot of local ONNX/model files under `models_dir`.
+#[derive(Debug, Clone)]
+pub struct ModelHealth {
+    pub models_dir: PathBuf,
+    pub checks: Vec<ModelCheck>,
+}
+
+fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+impl ModelHealth {
+    /// Scans `models_dir` for every model required by `settings`.
+    pub fn inspect(models_dir: &Path, settings: &JarvisVoiceSettings) -> Self {
+        let paths = ModelPaths::resolve(models_dir, settings);
+        let oww_fe = non_empty_file(&paths.mel_onnx) && non_empty_file(&paths.embedding_onnx);
+        let oww_cls = non_empty_file(&paths.primary_wake_onnx);
+        let vad_ok = non_empty_file(&paths.vad_onnx);
+        let onnx_dir = paths.whisper_dir.join("onnx");
+        let whisper_has_onnx = non_empty_file(&onnx_dir.join("encoder_model.onnx"))
+            && non_empty_file(&onnx_dir.join("decoder_model.onnx"));
+        let whisper_has_safetensors = non_empty_file(&paths.whisper_dir.join("model.safetensors"));
+        let whisper_has_kv_cache =
+            non_empty_file(&onnx_dir.join("decoder_with_past_model.onnx"));
+        let whisper_ok = non_empty_file(&paths.whisper_dir.join("config.json"))
+            && non_empty_file(&paths.whisper_dir.join("tokenizer.json"))
+            && (whisper_has_onnx || whisper_has_safetensors);
+        let piper_ok = non_empty_file(&paths.piper_onnx) && non_empty_file(&paths.piper_config);
+        let kokoro_ok = non_empty_file(&paths.kokoro_onnx)
+            && non_empty_file(&paths.kokoro_tokenizer)
+            && non_empty_file(&paths.kokoro_voice);
+        let ort_dll = jarvis_voice::ort_env::onnxruntime_dll_path();
+
+        let alias_note = paths
+            .alias_wake_onnx
+            .as_ref()
+            .filter(|p| non_empty_file(p))
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| format!(" + alias {n}"))
+            .unwrap_or_default();
+
+        let whisper_detail = if whisper_ok {
+            if whisper_has_onnx && whisper_has_kv_cache {
+                format!("{} (ONNX + KV-cache)", paths.whisper_dir.display())
+            } else if whisper_has_onnx {
+                format!("{} (ONNX)", paths.whisper_dir.display())
+            } else {
+                format!("{} (safetensors)", paths.whisper_dir.display())
+            }
+        } else {
+            format!(
+                "Missing config/tokenizer/ONNX weights in {}",
+                paths.whisper_dir.display()
+            )
+        };
+
+        let checks = vec![
+            ModelCheck {
+                name: "openWakeWord front-end",
+                present: oww_fe,
+                detail: if oww_fe {
+                    "melspectrogram.onnx + embedding_model.onnx".to_owned()
+                } else {
+                    format!("Missing under {}", models_dir.join("openwakeword").display())
+                },
+            },
+            ModelCheck {
+                name: "Wake-word classifier",
+                present: oww_cls,
+                detail: if oww_cls {
+                    let fname = paths
+                        .primary_wake_onnx
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("hey_jarvis");
+                    format!("{fname}{alias_note}")
+                } else {
+                    "Missing hey_jarvis_v0.1.onnx / jarvis_v2.onnx".to_owned()
+                },
+            },
+            ModelCheck {
+                name: "Silero VAD",
+                present: vad_ok,
+                detail: if vad_ok {
+                    "vad/silero_vad.onnx".to_owned()
+                } else {
+                    "Missing vad/silero_vad.onnx".to_owned()
+                },
+            },
+            ModelCheck {
+                name: "Whisper STT",
+                present: whisper_ok,
+                detail: whisper_detail,
+            },
+            ModelCheck {
+                name: "Piper JARVIS TTS",
+                present: piper_ok,
+                detail: if piper_ok {
+                    paths
+                        .piper_onnx
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("piper")
+                        .to_owned()
+                } else {
+                    "Optional fallback missing (piper/jarvis-high.onnx)".to_owned()
+                },
+            },
+            ModelCheck {
+                name: "Kokoro British TTS",
+                present: kokoro_ok,
+                detail: if kokoro_ok {
+                    paths
+                        .kokoro_voice
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("kokoro")
+                        .to_owned()
+                } else {
+                    "Optional fallback missing (kokoro/model_quantized.onnx)".to_owned()
+                },
+            },
+            ModelCheck {
+                name: "ONNX Runtime",
+                present: ort_dll.is_some(),
+                detail: match ort_dll {
+                    Some(path) => path.display().to_string(),
+                    None => "Missing onnxruntime.dll beside jarvis.exe".to_owned(),
+                },
+            },
+        ];
+
+        Self {
+            models_dir: models_dir.to_path_buf(),
+            checks,
+        }
+    }
+
+    /// True when wake-word, VAD, Whisper STT, and at least one TTS voice are present.
+    pub fn all_required_present(&self) -> bool {
+        let has = |needle: &str| self.checks.iter().any(|c| c.name == needle && c.present);
+        has("openWakeWord front-end")
+            && has("Wake-word classifier")
+            && has("Silero VAD")
+            && has("Whisper STT")
+            && (has("Piper JARVIS TTS") || has("Kokoro British TTS"))
+    }
+}
+
+/// True if portable `settings.toml` exists and has `configured = true`.
+pub fn is_jarvis_configured(home: &PortableHome) -> bool {
+    let Ok(raw) = std::fs::read_to_string(home.settings()) else {
+        return false;
+    };
+    toml::from_str::<PortableSettingsFile>(&raw).is_ok_and(|f| f.configured)
+}
+
+/// Loads [`JarvisGuiConfig`] from portable `settings.toml` with sensible defaults.
+pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
+    let mut cfg = JarvisGuiConfig::default_for(home);
+    let Ok(raw) = std::fs::read_to_string(home.settings()) else {
+        return cfg;
+    };
+    let Ok(file) = toml::from_str::<PortableSettingsFile>(&raw) else {
+        return cfg;
+    };
+
+    cfg.configured = file.configured;
+    cfg.default_model = file
+        .model
+        .default
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    cfg.llm = file.llm;
+    if cfg.llm.model.trim().is_empty()
+        && let Some(default_ref) = &cfg.default_model
+    {
+        if let Some((vendor, rest)) = default_ref.split_once('/') {
+            if cfg.llm.provider.trim().is_empty() {
+                cfg.llm.provider = vendor.to_ascii_lowercase();
+            }
+            cfg.llm.model = rest.to_owned();
+        } else {
+            cfg.llm.model = default_ref.clone();
+        }
+    }
+    cfg.voice = file.jarvis_voice;
+    if matches!(
+        cfg.voice.tts.voice.as_str(),
+        "jarvis_piper" | "jarvis_piper_medium" | ""
+    ) {
+        cfg.voice.tts.voice = "jarvis_piper_high".to_owned();
+    }
+    cfg.policy = file.jarvis_policy;
+    cfg.desktop = file.jarvis_desktop;
+    cfg.persona = file.jarvis_persona;
+    cfg
+}
+
+/// Saves all J.A.R.V.I.S. settings into portable `settings.toml` beside `jarvis.exe`.
+pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<PathBuf, String> {
+    home.ensure_dirs();
+    let path = home.settings();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+
+    let synced_default = cfg.llm.effective_model_ref().or_else(|| {
+        cfg.default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let file = PortableSettingsFile {
+        configured: true,
+        model: ModelSection {
+            default: synced_default,
+        },
+        llm: cfg.llm.clone(),
+        jarvis_voice: cfg.voice.clone(),
+        jarvis_policy: cfg.policy.clone(),
+        jarvis_desktop: cfg.desktop.clone(),
+        jarvis_persona: cfg.persona.clone(),
+    };
+
+    let body = toml::to_string_pretty(&file)
+        .map_err(|err| format!("failed to serialize settings.toml: {err}"))?;
+    std::fs::write(&path, body)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+
+    Ok(path)
+}
+
+/// Loads all non-empty skill Markdown files from `skills_dir` (`*.md` except
+/// `README.md`, and `<subdir>/SKILL.md`) into a prompt section.
+pub fn load_skills_prompt(skills_dir: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(skills_dir) else {
+        return String::new();
+    };
+
+    let mut skill_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.eq_ignore_ascii_case("README.md") {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file_name)
+                    .to_owned();
+                skill_files.push((name, path));
+            }
+        } else if path.is_dir() {
+            let candidate = path.join("SKILL.md");
+            if candidate.is_file() {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("skill")
+                    .to_owned();
+                skill_files.push((name, candidate));
+            }
+        }
+    }
+
+    skill_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut sections: Vec<String> = Vec::new();
+    for (name, path) in skill_files {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        sections.push(format!("### Skill: {name}\n{trimmed}"));
+    }
+
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!("Available Skills:\n\n{}", sections.join("\n\n"))
+    }
+}
+
+/// Checks presence of common LLM provider environment variables (values are never exposed).
+pub fn detected_provider_env_keys() -> Vec<(&'static str, bool)> {
+    [
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OLLAMA_API_BASE_URL",
+    ]
+    .into_iter()
+    .map(|var| {
+        let present = std::env::var_os(var).is_some_and(|v| !v.is_empty());
+        (var, present)
+    })
+    .collect()
+}
+
+/// Infers a default catalog model ID from configured environment variables.
+pub fn auto_detect_model() -> Option<&'static str> {
+    const CANDIDATES: &[(&str, &str)] = &[
+        ("OPENAI_API_KEY", "openai/gpt-4o"),
+        ("GEMINI_API_KEY", "gemini/gemini-2.5-flash"),
+        ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-4-20250514"),
+        ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o"),
+        ("OLLAMA_API_BASE_URL", "ollama/llama3.2"),
+    ];
+    CANDIDATES
+        .iter()
+        .find(|(var, _)| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+        .map(|(_, model)| *model)
+}
+
+/// Parses a comma-separated list from a text field into trimmed non-empty strings.
+pub fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Joins a string slice into a comma-separated text field value.
+pub fn format_csv_list(items: &[String]) -> String {
+    items.join(", ")
+}

@@ -1,0 +1,135 @@
+//! Adapts `desktop_control` tool specifications into `rig-ecs` tools.
+
+use std::sync::Arc;
+
+use jarvis_policy::EmergencyStop;
+use rig_core::completion::ToolDefinition;
+use rig_core::message::{ImageMediaType, ToolName, ToolResultContent};
+use rig_core::serve::ErasedHandler;
+use rig_core::tool::{DynamicTool, Scope, ToolContext, ToolExecutionError, ToolOutput, Touches};
+use rig_core::wasm_compat::WasmBoxedFuture;
+use rig_ecs::prelude::*;
+use serde_json::Value;
+
+use crate::config::DesktopControlConfig;
+use crate::desktop_control;
+
+/// Number of desktop tools registered when enabled.
+pub const DESKTOP_TOOL_COUNT: usize = 24;
+
+/// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`.
+///
+/// Returns the number of tools successfully registered.
+pub fn register_desktop_tools(
+    world: &mut World,
+    cfg: DesktopControlConfig,
+    emergency_stop: EmergencyStop,
+) -> usize {
+    crate::config::set_cursor_mode(cfg.cursor_mode);
+    let cfg = Arc::new(cfg);
+    let mut registered = 0usize;
+
+    for def in desktop_control::tool_definitions_mcp() {
+        let Some(name_str) = def.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(tool_name) = ToolName::new(name_str) else {
+            continue;
+        };
+        let description = def
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let parameters = def
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+
+        let definition = ToolDefinition::new(tool_name.clone(), description.clone(), parameters.clone());
+        let exec_name = name_str.to_owned();
+        let exec_cfg = Arc::clone(&cfg);
+        let exec_stop = emergency_stop.clone();
+
+        let dynamic = DynamicTool::new_with_context(
+            tool_name,
+            description,
+            parameters,
+            move |_ctx: &mut ToolContext, args: Value| {
+                let name = exec_name.clone();
+                let cfg = Arc::clone(&exec_cfg);
+                let stop = exec_stop.clone();
+                Box::pin(async move { run_desktop_tool(name, args, cfg, stop).await })
+                    as WasmBoxedFuture<'_, Result<ToolOutput, ToolExecutionError>>
+            },
+        );
+
+        let footprint = tool_footprint(name_str);
+        let options = ToolOptions {
+            footprint: Some(footprint),
+        };
+        if world
+            .spawn_tool(definition, ErasedHandler::new(dynamic), options)
+            .is_some()
+        {
+            registered = registered.saturating_add(1);
+        }
+    }
+
+    registered
+}
+
+fn tool_footprint(name: &str) -> Touches {
+    match name {
+        "list_windows" | "list_elements" | "find_element" | "capture_screen" => {
+            Touches::Independent
+        }
+        _ => Touches::Writes(Scope::Anything),
+    }
+}
+
+async fn run_desktop_tool(
+    name: String,
+    args: Value,
+    cfg: Arc<DesktopControlConfig>,
+    emergency_stop: EmergencyStop,
+) -> Result<ToolOutput, ToolExecutionError> {
+    if emergency_stop.is_active() {
+        desktop_control::request_emergency_stop();
+    } else if desktop_control::emergency_stop_requested() {
+        desktop_control::clear_emergency_stop();
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("jarvis-desktop-tool".to_owned())
+        .spawn(move || {
+            let mut effective_cfg = (*cfg).clone();
+            // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
+            // When a call reaches execution, it was already allowed or explicitly approved.
+            effective_cfg.allow_risky_actions = true;
+            let outcome = desktop_control::execute_tool_with_config(&name, &args, &effective_cfg)
+                .map_err(|err| ToolExecutionError::other(format!("{err:#}")));
+            let _ = tx.send(outcome);
+        })
+        .map_err(|err| ToolExecutionError::other(format!("failed to spawn tool thread: {err}")))?;
+
+    let result = rx
+        .recv()
+        .map_err(|_| ToolExecutionError::other("desktop tool thread exited without responding"))??;
+
+    if let Some(b64) = result.image_base64 {
+        let media_type = match result.image_mime {
+            Some("image/png") => ImageMediaType::PNG,
+            Some("image/webp") => ImageMediaType::WEBP,
+            Some("image/gif") => ImageMediaType::GIF,
+            _ => ImageMediaType::JPEG,
+        };
+        ToolOutput::content(vec![
+            ToolResultContent::text(result.text),
+            ToolResultContent::image_base64(b64, Some(media_type), None),
+        ])
+    } else {
+        Ok(ToolOutput::text(result.text))
+    }
+}

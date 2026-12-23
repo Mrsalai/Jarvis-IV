@@ -1,0 +1,813 @@
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unreachable
+)]
+
+use crate::audio::store_f32_atomic;
+use cpal::traits::{DeviceTrait, HostTrait};
+use rodio::buffer::SamplesBuffer;
+use rodio::source::Source;
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Interval used by the playback thread to poll for control commands while audio is active.
+/// Keeping this small makes barge-in `Stop` commands take effect promptly.
+pub const STOP_POLL_INTERVAL_MS: u64 = 5;
+
+/// Duration of each RMS envelope bucket used to drive the output level visualizer.
+pub const ENVELOPE_FRAME_MS: u32 = 25;
+
+#[derive(Debug)]
+pub enum PlaybackCommand {
+    PlaySamples {
+        samples: Vec<f32>,
+        sample_rate: u32,
+        envelope: Vec<f32>,
+    },
+    PlayImmediate {
+        samples: Vec<f32>,
+        sample_rate: u32,
+        envelope: Vec<f32>,
+    },
+    Stop,
+    SetVolume(f32),
+    /// Reopens the output sink, optionally selecting a named device (None = system default).
+    ReopenDevice {
+        preferred: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+pub struct AudioPlayer {
+    tx: mpsc::Sender<PlaybackCommand>,
+    pending_plays: Arc<AtomicUsize>,
+    pub is_speaking: Arc<AtomicBool>,
+    device_sample_rate: Arc<AtomicU32>,
+    active_device_name: Arc<Mutex<Option<String>>>,
+}
+
+pub fn default_output_device_name() -> Option<String> {
+    let host = cpal::default_host();
+    let device = host.default_output_device()?;
+    device.description().ok().map(|d| d.name().to_string())
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    if let Ok(devices) = host.output_devices() {
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                let name = desc.name().trim().to_string();
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Strips excess leading near-silence from synthesized TTS speech so instant wake acknowledgments
+/// like `"Yes, sir?"` begin speaking immediately without dead air, while preserving a short
+/// click-free lead-in ramp.
+pub fn trim_leading_silence(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    const ONSET_THRESHOLD: f32 = 0.008;
+    let Some(onset) = samples.iter().position(|s| s.abs() >= ONSET_THRESHOLD) else {
+        return samples.to_vec();
+    };
+    let lead_in = ((0.005 * sample_rate.max(1) as f32).round() as usize).min(onset);
+    let start = onset - lead_in;
+    let mut trimmed = samples[start..].to_vec();
+    if start > 0 {
+        let fade_len = ((0.003 * sample_rate.max(1) as f32).round() as usize).min(trimmed.len());
+        for (i, s) in trimmed.iter_mut().take(fade_len).enumerate() {
+            let x = (i + 1) as f32 / fade_len.max(1) as f32;
+            *s *= 0.5 * (1.0 - (std::f32::consts::PI * x).cos());
+        }
+    }
+    trimmed
+}
+
+/// Computes a normalized RMS amplitude envelope in `[0.0, 1.0]` in buckets of `chunk_len`
+/// samples so visualizers can expand and contract in sync with real speech.
+pub fn rms_envelope(samples: &[f32], chunk_len: usize) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let chunk_len = chunk_len.max(1);
+    samples
+        .chunks(chunk_len)
+        .map(|chunk| {
+            let rms = crate::audio::rms_level(chunk);
+            ((rms * 5.5).powf(0.75)).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
+/// Computes a normalized RMS amplitude envelope in `[0.0, 1.0]` sampled every `frame_ms`
+/// milliseconds so visualizers can expand and contract in sync with real speech.
+pub fn compute_rms_envelope(samples: &[f32], sample_rate: u32, frame_ms: u32) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let frame_len = ((sample_rate.max(1) as u64 * frame_ms.max(1) as u64) / 1000).max(1) as usize;
+    rms_envelope(samples, frame_len)
+}
+
+/// Resamples synthesized PCM to the output device's sample rate in one call.
+/// Returns the input unchanged when rates already match (or are invalid).
+pub fn resample_for_device(pcm: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if pcm.is_empty() || from_rate == to_rate || from_rate == 0 || to_rate == 0 {
+        return pcm.to_vec();
+    }
+    resample_audio_sinc(pcm, from_rate, to_rate)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// One tap of the Blackman-windowed sinc interpolation kernel.
+#[inline]
+fn sinc_blackman_tap(x: f64, fc: f64) -> f64 {
+    const HALF_WIDTH: f64 = 12.0;
+    if x.abs() >= HALF_WIDTH {
+        return 0.0;
+    }
+    let sinc = if x.abs() < 1e-8 {
+        fc
+    } else {
+        let px = std::f64::consts::PI * x;
+        (fc * px).sin() / px
+    };
+    // Symmetric Blackman window centered at x = 0 over [-HALF_WIDTH, +HALF_WIDTH].
+    let t = (x + HALF_WIDTH) / (2.0 * HALF_WIDTH);
+    let window = 0.42
+        - 0.5 * (std::f64::consts::TAU * t).cos()
+        + 0.08 * (2.0 * std::f64::consts::TAU * t).cos();
+    sinc * window
+}
+
+/// Resamples mono PCM audio from `src_rate` to `dst_rate` using a Blackman-windowed sinc
+/// filter (`HALF_WIDTH = 12`, 24 taps per output sample) so non-integer rate ratios like
+/// Piper's `22,050 Hz -> 48,000 Hz` avoid `rodio`'s unfiltered linear-interpolation imaging.
+///
+/// The filter is polyphase: windowed-sinc weights are computed once per distinct fractional
+/// phase and then reused across every output sample, avoiding millions of trig calls on
+/// synthesized speech.
+pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if samples.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        return samples.to_vec();
+    }
+
+    const HALF_WIDTH: usize = 12;
+    const TAPS: usize = HALF_WIDTH * 2; // offsets -11..=12
+    const FIRST_OFFSET: isize = -(HALF_WIDTH as isize - 1);
+    const MAX_TABLE_PHASES: u64 = 4096;
+
+    let ratio = dst_rate as f64 / src_rate as f64;
+    let out_len = ((samples.len() as f64 * ratio).round() as usize).max(1);
+    let fc = ratio.min(1.0) * 0.96;
+
+    // src_pos = i * src_rate / dst_rate = i * step_num / step_den (reduced exact fraction).
+    let g = gcd_u64(src_rate as u64, dst_rate as u64);
+    let step_num = src_rate as u64 / g;
+    let step_den = (dst_rate as u64 / g).max(1);
+
+    // Precompute one 24-tap kernel per fractional phase. Typical audio rates reduce to a few
+    // hundred phases; extremely odd rate pairs fall back to on-the-fly kernel evaluation.
+    let mut phase_table: Vec<f64> = Vec::new();
+    if step_den <= MAX_TABLE_PHASES {
+        phase_table.reserve((step_den as usize) * TAPS);
+        for phase in 0..step_den {
+            let frac = phase as f64 / step_den as f64;
+            for tap in 0..TAPS {
+                let offset = FIRST_OFFSET + tap as isize;
+                phase_table.push(sinc_blackman_tap(frac - offset as f64, fc));
+            }
+        }
+    }
+
+    let src_len = samples.len() as isize;
+    let mut out = Vec::with_capacity(out_len);
+    let mut pos_num: u64 = 0;
+    for _ in 0..out_len {
+        let center = (pos_num / step_den) as isize;
+        let rem = (pos_num % step_den) as usize;
+        let fallback_frac = (rem as f64) / (step_den as f64);
+        let table_row = if phase_table.is_empty() {
+            &[][..]
+        } else {
+            &phase_table[rem * TAPS..(rem + 1) * TAPS]
+        };
+
+        let mut acc = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for tap in 0..TAPS {
+            let offset = FIRST_OFFSET + tap as isize;
+            let w = if table_row.is_empty() {
+                sinc_blackman_tap(fallback_frac - offset as f64, fc)
+            } else {
+                table_row[tap]
+            };
+            if w == 0.0 {
+                continue;
+            }
+            let k = center + offset;
+            let sample = if (0..src_len).contains(&k) {
+                let s = samples[k as usize];
+                if s.is_finite() { s as f64 } else { 0.0 }
+            } else {
+                0.0
+            };
+            acc += sample * w;
+            weight_sum += w;
+        }
+
+        let y = if weight_sum.abs() > 1e-12 {
+            acc / weight_sum
+        } else {
+            0.0
+        };
+        out.push(if y.is_finite() {
+            (y as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
+        pos_num += step_num;
+    }
+
+    out
+}
+
+/// Wraps a playback source and forwards its consumed samples, downsampled to 16 kHz, as the
+/// acoustic echo-cancellation reference. Because `next()` is driven by rodio's output stream,
+/// the reference is timed to actual playback rather than to command enqueueing.
+struct EchoTapSource<S: Source<Item = f32>> {
+    inner: S,
+    tx: mpsc::SyncSender<Vec<f32>>,
+    step: f64,
+    phase: f64,
+    acc: f32,
+    count: u32,
+    out: Vec<f32>,
+}
+
+impl<S: Source<Item = f32>> EchoTapSource<S> {
+    fn new(inner: S, tx: mpsc::SyncSender<Vec<f32>>, sink_rate: u32) -> Self {
+        let rate = sink_rate.max(crate::audio::aec::AEC_SAMPLE_RATE);
+        Self {
+            inner,
+            tx,
+            step: rate as f64 / crate::audio::aec::AEC_SAMPLE_RATE as f64,
+            phase: 0.0,
+            acc: 0.0,
+            count: 0,
+            out: Vec::with_capacity(256),
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.out.is_empty() {
+            return;
+        }
+        let block = std::mem::replace(&mut self.out, Vec::with_capacity(256));
+        // Never block the real-time audio thread: if the consumer lags, drop this block.
+        let _ = self.tx.try_send(block);
+    }
+
+    fn finish_tail(&mut self) {
+        if self.count > 0 {
+            self.out.push(self.acc / self.count as f32);
+            self.acc = 0.0;
+            self.count = 0;
+        }
+        self.flush();
+    }
+}
+
+impl<S: Source<Item = f32>> Drop for EchoTapSource<S> {
+    fn drop(&mut self) {
+        // If playback is cleared/stopped mid-block, forward samples already consumed by the
+        // sink so the reference does not lose the final partial block.
+        self.finish_tail();
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for EchoTapSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let sample = match self.inner.next() {
+            Some(sample) => sample,
+            None => {
+                self.finish_tail();
+                return None;
+            }
+        };
+        self.acc += sample;
+        self.count += 1;
+        self.phase += 1.0;
+        while self.phase >= self.step && self.count > 0 {
+            self.out.push(self.acc / self.count as f32);
+            self.acc = 0.0;
+            self.count = 0;
+            self.phase -= self.step;
+            if self.out.len() >= 256 {
+                self.flush();
+            }
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for EchoTapSource<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+
+/// Opens a mixer sink for the named output device when present, otherwise the system default.
+fn open_output_sink(
+    preferred: Option<&str>,
+    device_lost: Arc<AtomicBool>,
+) -> Result<(MixerDeviceSink, String), String> {
+    let host = cpal::default_host();
+    let wanted = preferred.map(str::trim).filter(|s| !s.is_empty());
+    let mut candidates: Vec<cpal::Device> = Vec::new();
+    if let Some(name) = wanted
+        && let Ok(devices) = host.output_devices()
+    {
+        for device in devices {
+            if device
+                .description()
+                .ok()
+                .is_some_and(|d| d.name().eq_ignore_ascii_case(name))
+            {
+                candidates.push(device);
+                break;
+            }
+        }
+    }
+    if let Some(default) = host.default_output_device() {
+        candidates.push(default);
+    }
+    if candidates.is_empty() {
+        return match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => Ok((sink, "Default Output".to_string())),
+            Err(err) => Err(format!("open_default_sink failed: {err:?}")),
+        };
+    }
+    let mut last_err = String::from("no audio output device available");
+    for device in candidates {
+        let name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "Default Output".to_string());
+        let builder = match DeviceSinkBuilder::from_device(device) {
+            Ok(builder) => builder,
+            Err(err) => {
+                last_err = format!("{err:?}");
+                continue;
+            }
+        };
+        let lost = Arc::clone(&device_lost);
+        let builder = builder.with_error_callback(move |err| {
+            tracing::warn!(error = %err, "audio output stream error; reopening output device");
+            lost.store(true, Ordering::Release);
+        });
+        match builder.open_stream() {
+            Ok(sink) => return Ok((sink, name)),
+            Err(err) => {
+                last_err = format!("{err:?}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+impl AudioPlayer {
+    pub fn spawn(
+        initial_volume: f32,
+        output_level: Arc<AtomicU32>,
+    ) -> (Self, mpsc::Receiver<Vec<f32>>) {
+        let (tx, rx) = mpsc::channel::<PlaybackCommand>();
+        let (echo_tx, echo_rx) = mpsc::sync_channel::<Vec<f32>>(128);
+        let pending_plays = Arc::new(AtomicUsize::new(0));
+        let is_speaking = Arc::new(AtomicBool::new(false));
+        let device_sample_rate = Arc::new(AtomicU32::new(0));
+        let active_device_name = Arc::new(Mutex::new(None));
+
+        let pending_plays_t = Arc::clone(&pending_plays);
+        let is_speaking_t = Arc::clone(&is_speaking);
+        let output_level_t = Arc::clone(&output_level);
+        let device_sample_rate_t = Arc::clone(&device_sample_rate);
+        let active_device_name_t = Arc::clone(&active_device_name);
+        let initial_volume = initial_volume.clamp(0.0, 1.5);
+
+        thread::Builder::new()
+            .name("jarvis-audio-playback".to_string())
+            .spawn(move || {
+                let mut volume = initial_volume;
+                let mut preferred: Option<String> = None;
+                let device_lost = Arc::new(AtomicBool::new(false));
+                let mut sink: Option<MixerDeviceSink> = None;
+                let mut player: Option<Player> = None;
+                let mut sink_sample_rate: u32 = 0;
+                let mut next_open_attempt = Instant::now();
+                let mut active_until: Option<Instant> = None;
+                let mut envelope: Vec<f32> = Vec::new();
+                let mut envelope_origin: Option<Instant> = None;
+
+                loop {
+                    if sink.is_none() && Instant::now() >= next_open_attempt {
+                        match open_output_sink(preferred.as_deref(), Arc::clone(&device_lost)) {
+                            Ok((new_sink, name)) => {
+                                let new_player = Player::connect_new(new_sink.mixer());
+                                new_player.set_volume(volume);
+                                let sr = new_sink.config().sample_rate().get().max(8_000);
+                                sink_sample_rate = sr;
+                                device_sample_rate_t.store(sr, Ordering::Release);
+                                if let Ok(mut g) = active_device_name_t.lock() {
+                                    *g = Some(name.clone());
+                                }
+                                device_lost.store(false, Ordering::Release);
+                                tracing::info!(
+                                    sink_sample_rate = sr,
+                                    output_device = %name,
+                                    "opened audio output device"
+                                );
+                                player = Some(new_player);
+                                sink = Some(new_sink);
+                            }
+                            Err(err) => {
+                                device_sample_rate_t.store(0, Ordering::Release);
+                                if let Ok(mut g) = active_device_name_t.lock() {
+                                    *g = None;
+                                }
+                                tracing::warn!(
+                                    error = %err,
+                                    "audio output device unavailable; retrying shortly"
+                                );
+                                next_open_attempt = Instant::now() + Duration::from_millis(750);
+                            }
+                        }
+                    }
+
+                    if sink.is_some() && device_lost.swap(false, Ordering::AcqRel) {
+                        tracing::warn!("audio output stream was lost; reopening output device");
+                        player = None;
+                        sink = None;
+                        sink_sample_rate = 0;
+                        device_sample_rate_t.store(0, Ordering::Release);
+                        if let Ok(mut g) = active_device_name_t.lock() {
+                            *g = None;
+                        }
+                        next_open_attempt = Instant::now();
+                    }
+
+                    let is_idle = match player.as_ref() {
+                        Some(p) => {
+                            p.empty()
+                                && pending_plays_t.load(Ordering::Acquire) == 0
+                                && crate::audio::load_f32_atomic(&output_level_t) <= 0.001
+                        }
+                        None => pending_plays_t.load(Ordering::Acquire) == 0,
+                    };
+                    let recv_res = if is_idle {
+                        store_f32_atomic(&output_level_t, 0.0);
+                        rx.recv_timeout(Duration::from_millis(150))
+                    } else {
+                        rx.recv_timeout(Duration::from_millis(STOP_POLL_INTERVAL_MS))
+                    };
+
+                    let mut reopen_pref: Option<Option<String>> = None;
+
+                    match recv_res {
+                        Ok(PlaybackCommand::PlaySamples {
+                            samples,
+                            sample_rate,
+                            envelope: prepared_envelope,
+                        }) => {
+                            if let Some(player) = player.as_mut()
+                                && !samples.is_empty()
+                            {
+                                let dur_secs = samples.len() as f32 / sample_rate.max(1) as f32;
+                                let rms = crate::audio::rms_level(&samples);
+                                store_f32_atomic(&output_level_t, (rms * 4.5).clamp(0.0, 1.0));
+                                is_speaking_t.store(true, Ordering::Release);
+
+                                let now = Instant::now();
+                                let frames = prepared_envelope;
+                                if envelope_origin.is_none()
+                                    || active_until.is_none_or(|t| t <= now)
+                                {
+                                    envelope = frames;
+                                    envelope_origin = Some(now);
+                                } else {
+                                    envelope.extend(frames);
+                                }
+                                let start = active_until.filter(|t| *t > now).unwrap_or(now);
+                                active_until = Some(start + Duration::from_secs_f32(dur_secs));
+
+                                let channels = NonZeroU16::new(1).expect("non-zero");
+                                let (out_samples, out_sr) = if sample_rate != sink_sample_rate {
+                                    (
+                                        resample_audio_sinc(&samples, sample_rate, sink_sample_rate),
+                                        sink_sample_rate,
+                                    )
+                                } else {
+                                    (samples, sample_rate.max(1))
+                                };
+                                let sr = std::num::NonZeroU32::new(out_sr).expect("non-zero");
+                                let src = EchoTapSource::new(
+                                    SamplesBuffer::new(channels, sr, out_samples),
+                                    echo_tx.clone(),
+                                    sink_sample_rate,
+                                );
+                                player.append(src);
+                                player.set_volume(volume);
+                            }
+                            pending_plays_t.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        Ok(PlaybackCommand::PlayImmediate {
+                            samples,
+                            sample_rate,
+                            envelope: prepared_envelope,
+                        }) => {
+                            if let Some(player) = player.as_mut()
+                                && !samples.is_empty()
+                            {
+                                if !player.empty() {
+                                    player.clear();
+                                }
+                                player.play();
+                                let dur_secs = samples.len() as f32 / sample_rate.max(1) as f32;
+                                let rms = crate::audio::rms_level(&samples);
+                                store_f32_atomic(&output_level_t, (rms * 4.5).clamp(0.0, 1.0));
+                                is_speaking_t.store(true, Ordering::Release);
+
+                                let now = Instant::now();
+                                envelope = prepared_envelope;
+                                envelope_origin = Some(now);
+                                active_until = Some(now + Duration::from_secs_f32(dur_secs));
+
+                                let channels = NonZeroU16::new(1).expect("non-zero");
+                                let (out_samples, out_sr) = if sample_rate != sink_sample_rate {
+                                    (
+                                        resample_audio_sinc(&samples, sample_rate, sink_sample_rate),
+                                        sink_sample_rate,
+                                    )
+                                } else {
+                                    (samples, sample_rate.max(1))
+                                };
+                                let sr = std::num::NonZeroU32::new(out_sr).expect("non-zero");
+                                let src = EchoTapSource::new(
+                                    SamplesBuffer::new(channels, sr, out_samples),
+                                    echo_tx.clone(),
+                                    sink_sample_rate,
+                                );
+                                player.append(src);
+                                player.set_volume(volume);
+                            }
+                            pending_plays_t.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        Ok(PlaybackCommand::Stop) => {
+                            if let Some(player) = player.as_mut() {
+                                if !player.empty() {
+                                    player.clear();
+                                }
+                                player.play();
+                                player.set_volume(volume);
+                            }
+                            active_until = None;
+                            envelope.clear();
+                            envelope_origin = None;
+                            if pending_plays_t.load(Ordering::Acquire) == 0 {
+                                is_speaking_t.store(false, Ordering::Release);
+                            }
+                            store_f32_atomic(&output_level_t, 0.0);
+                        }
+                        Ok(PlaybackCommand::SetVolume(v)) => {
+                            volume = v.clamp(0.0, 1.5);
+                            if let Some(player) = player.as_ref() {
+                                player.set_volume(volume);
+                            }
+                        }
+                        Ok(PlaybackCommand::ReopenDevice { preferred: new_pref }) => {
+                            reopen_pref = Some(new_pref);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if let Some(new_pref) = reopen_pref {
+                        preferred = new_pref;
+                        player = None;
+                        sink = None;
+                        sink_sample_rate = 0;
+                        device_sample_rate_t.store(0, Ordering::Release);
+                        if let Ok(mut g) = active_device_name_t.lock() {
+                            *g = None;
+                        }
+                        device_lost.store(false, Ordering::Release);
+                        next_open_attempt = Instant::now();
+                        if pending_plays_t.load(Ordering::Acquire) == 0 {
+                            is_speaking_t.store(false, Ordering::Release);
+                            active_until = None;
+                            envelope.clear();
+                            envelope_origin = None;
+                            store_f32_atomic(&output_level_t, 0.0);
+                        }
+                        continue;
+                    }
+
+                    if let Some(player_ref) = player.as_ref() {
+                        let stalled_past_deadline = active_until.is_some_and(|deadline| {
+                            Instant::now() > deadline + Duration::from_secs(2)
+                        });
+                        if player_ref.empty() || stalled_past_deadline {
+                            if stalled_past_deadline && !player_ref.empty() {
+                                tracing::warn!(
+                                    "audio playback exceeded expected duration; resetting stalled sink"
+                                );
+                                player_ref.clear();
+                                player_ref.play();
+                            }
+                            if pending_plays_t.load(Ordering::Acquire) == 0 {
+                                is_speaking_t.store(false, Ordering::Release);
+                                active_until = None;
+                                envelope.clear();
+                                envelope_origin = None;
+                            }
+                            let prev = crate::audio::load_f32_atomic(&output_level_t);
+                            store_f32_atomic(&output_level_t, prev * 0.6);
+                        } else if is_speaking_t.load(Ordering::Relaxed) {
+                            let idx = envelope_origin
+                                .map(|o| {
+                                    (o.elapsed().as_millis() as usize)
+                                        / ENVELOPE_FRAME_MS as usize
+                                })
+                                .unwrap_or(0);
+                            let target = envelope.get(idx).copied().unwrap_or(0.0);
+                            let prev = crate::audio::load_f32_atomic(&output_level_t);
+                            store_f32_atomic(&output_level_t, prev * 0.35 + target * 0.65);
+                        }
+                    } else if pending_plays_t.load(Ordering::Acquire) == 0 {
+                        is_speaking_t.store(false, Ordering::Release);
+                        active_until = None;
+                        envelope.clear();
+                        envelope_origin = None;
+                        store_f32_atomic(&output_level_t, 0.0);
+                    }
+                }
+            })
+            .expect("failed to spawn audio playback thread");
+
+        (
+            Self {
+                tx,
+                pending_plays,
+                is_speaking,
+                device_sample_rate,
+                active_device_name,
+            },
+            echo_rx,
+        )
+    }
+
+    /// Returns the sample rate reported by the opened default output sink, or `None` until the
+    /// playback thread has opened it (or when no output device is available).
+    pub fn device_sample_rate(&self) -> Option<u32> {
+        let rate = self.device_sample_rate.load(Ordering::Acquire);
+        (rate != 0).then_some(rate)
+    }
+
+    pub fn active_device_name(&self) -> Option<String> {
+        self.active_device_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Requests the playback thread to reopen its sink (named device or system default).
+    pub fn reload_device(&self, preferred: Option<String>) {
+        let _ = self.tx.send(PlaybackCommand::ReopenDevice { preferred });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, mpsc::Receiver<PlaybackCommand>) {
+        let (tx, rx) = mpsc::channel::<PlaybackCommand>();
+        let player = Self {
+            tx,
+            pending_plays: Arc::new(AtomicUsize::new(0)),
+            is_speaking: Arc::new(AtomicBool::new(false)),
+            device_sample_rate: Arc::new(AtomicU32::new(0)),
+            active_device_name: Arc::new(Mutex::new(None)),
+        };
+        (player, rx)
+    }
+
+    fn send_with_pending(&self, command: PlaybackCommand) {
+        self.pending_plays.fetch_add(1, Ordering::AcqRel);
+        self.is_speaking.store(true, Ordering::Release);
+        if self.tx.send(command).is_err()
+            && self.pending_plays.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.is_speaking.store(false, Ordering::Release);
+        }
+    }
+
+    /// Appends spoken PCM samples to the playback queue and synchronously marks `is_speaking`
+    /// before returning so mic/VAD echo-guarding engages immediately with zero race window.
+    pub fn play_samples(&self, samples: Vec<f32>, sample_rate: u32) {
+        if samples.is_empty() {
+            return;
+        }
+        let envelope = compute_rms_envelope(&samples, sample_rate, ENVELOPE_FRAME_MS);
+        self.play_samples_with_envelope(samples, sample_rate, envelope);
+    }
+
+    /// Appends PCM samples whose resampling and RMS envelope were already prepared on the
+    /// caller's thread (keeping the playback thread free of per-utterance analysis).
+    pub fn play_samples_with_envelope(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        envelope: Vec<f32>,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        self.send_with_pending(PlaybackCommand::PlaySamples {
+            samples,
+            sample_rate,
+            envelope,
+        });
+    }
+
+    /// Clears any stale queued audio and immediately starts playing `samples` at sample 0,
+    /// synchronously marking `is_speaking` before returning so VAD never captures speaker echo.
+    pub fn play_samples_immediate(&self, samples: Vec<f32>, sample_rate: u32) {
+        if samples.is_empty() {
+            return;
+        }
+        let envelope = compute_rms_envelope(&samples, sample_rate, ENVELOPE_FRAME_MS);
+        self.play_samples_immediate_with_envelope(samples, sample_rate, envelope);
+    }
+
+    /// Immediate-playback variant for pre-resampled audio with a precomputed RMS envelope.
+    pub fn play_samples_immediate_with_envelope(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        envelope: Vec<f32>,
+    ) {
+        if samples.is_empty() {
+            return;
+        }
+        self.send_with_pending(PlaybackCommand::PlayImmediate {
+            samples,
+            sample_rate,
+            envelope,
+        });
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(PlaybackCommand::Stop);
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.tx.send(PlaybackCommand::SetVolume(volume));
+    }
+}
