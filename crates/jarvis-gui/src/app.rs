@@ -151,6 +151,8 @@ pub enum Message {
     LlmBaseUrlChanged(String),
     ToggleShowApiKey,
     ConnectLlmProvider,
+    ConfirmCloudUploadsToggled(bool),
+    ConfirmCloudPrompt { allow: bool, remember_session: bool },
     FetchModels,
     FetchedModels(Result<Vec<String>, String>),
     OpenFolder(PathBuf),
@@ -285,6 +287,9 @@ pub struct JarvisGuiApp {
     llm_base_url_text: String,
     show_api_key: bool,
     llm_error: Option<String>,
+    confirm_cloud_uploads: bool,
+    cloud_prompt_session_approved: bool,
+    pending_cloud_prompt: Option<(String, String, String)>,
     fetched_models: Vec<String>,
     fetching_models: bool,
     pending_ask: Option<(String, String)>,
@@ -400,6 +405,7 @@ impl JarvisGuiApp {
         };
         let hud_position = load_hud_placement(&home).point();
 
+        let confirm_cloud_uploads = config.llm.confirm_cloud_uploads;
         let mut app = Self {
             home,
             config,
@@ -434,6 +440,9 @@ impl JarvisGuiApp {
             llm_base_url_text,
             show_api_key: false,
             llm_error: None,
+            confirm_cloud_uploads,
+            cloud_prompt_session_approved: false,
+            pending_cloud_prompt: None,
             fetched_models: Vec::new(),
             fetching_models: false,
             pending_ask: None,
@@ -651,8 +660,38 @@ impl JarvisGuiApp {
                     self.llm_base_url_text = preset.default_base_url.to_owned();
                 }
                 self.llm_error = None;
+                self.cloud_prompt_session_approved = false;
+                self.pending_cloud_prompt = None;
                 self.fetched_models.clear();
                 self.fetching_models = false;
+            }
+            Message::ConfirmCloudUploadsToggled(enabled) => {
+                self.confirm_cloud_uploads = enabled;
+                self.config.llm.confirm_cloud_uploads = enabled;
+                if enabled {
+                    self.cloud_prompt_session_approved = false;
+                }
+                if let Some(agent) = &self.agent_bridge
+                    && self.connected_model.is_some()
+                {
+                    agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                }
+            }
+            Message::ConfirmCloudPrompt {
+                allow,
+                remember_session,
+            } => {
+                let pending = self.pending_cloud_prompt.take();
+                if let Some((text, _, _)) = pending {
+                    if allow {
+                        if remember_session {
+                            self.cloud_prompt_session_approved = true;
+                        }
+                        self.dispatch_user_message(text);
+                    } else {
+                        self.push_log("Cancelled cloud upload — prompt kept local.".to_owned());
+                    }
+                }
             }
             Message::FetchModels => {
                 if !self.fetching_models {
@@ -1271,6 +1310,34 @@ impl JarvisGuiApp {
                                 .size(11)
                                 .color(if models_ok { GREEN_OK } else { AMBER }),
                         ],
+                        container(Space::new().height(1))
+                            .width(Length::Fill)
+                            .style(divider_style),
+                        row![
+                            text("Boundary")
+                                .size(11)
+                                .color(TEXT_MUTED)
+                                .width(Length::Fill),
+                            text(
+                                if self.config.llm.boundary(self.connected_model.as_deref())
+                                    == crate::settings_io::ExecutionBoundary::Local
+                                {
+                                    "LOCAL ONLY"
+                                } else {
+                                    "CLOUD"
+                                }
+                            )
+                            .size(11)
+                            .color(
+                                if self.config.llm.boundary(self.connected_model.as_deref())
+                                    == crate::settings_io::ExecutionBoundary::Local
+                                {
+                                    GREEN_OK
+                                } else {
+                                    AMBER
+                                }
+                            ),
+                        ],
                     ]
                     .spacing(6)
                 )
@@ -1291,6 +1358,53 @@ impl JarvisGuiApp {
         .style(sidebar_style);
 
         let mut content_col = column![].spacing(14);
+        if let Some((_, destination, context_summary)) = &self.pending_cloud_prompt {
+            content_col = content_col.push(
+                container(
+                    row![
+                        column![
+                            text("CLOUD ESCALATION — CONTEXT LEAVING THIS PC")
+                                .size(13)
+                                .color(AMBER),
+                            text(format!("Destination: {destination} (Cloud)"))
+                                .size(11)
+                                .color(TEXT_PRIMARY),
+                            text(format!("Leaving this PC: {context_summary}"))
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Send Once").size(12))
+                            .on_press(Message::ConfirmCloudPrompt {
+                                allow: true,
+                                remember_session: false,
+                            })
+                            .padding([6, 12])
+                            .style(primary_button),
+                        button(text("Allow Session").size(12))
+                            .on_press(Message::ConfirmCloudPrompt {
+                                allow: true,
+                                remember_session: true,
+                            })
+                            .padding([6, 12])
+                            .style(ghost_button),
+                        button(text("Cancel").size(12))
+                            .on_press(Message::ConfirmCloudPrompt {
+                                allow: false,
+                                remember_session: false,
+                            })
+                            .padding([6, 12])
+                            .style(danger_button),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(alert_banner_style(false)),
+            );
+        }
         if let Some((title, body)) = &self.pending_ask {
             content_col = content_col.push(
                 container(
@@ -2172,6 +2286,12 @@ impl JarvisGuiApp {
             );
         }
 
+        card = card.push(
+            checkbox(self.confirm_cloud_uploads)
+                .label("Confirm before sending local context to cloud (prompts, screenshots, window/UI lists)")
+                .on_toggle(Message::ConfirmCloudUploadsToggled),
+        );
+
         if !preset.sample_models.is_empty() {
             card = card.push(
                 row![
@@ -2847,6 +2967,29 @@ impl JarvisGuiApp {
     }
 
     fn submit_user_message(&mut self, text: String) {
+        let boundary = self.config.llm.boundary(self.connected_model.as_deref());
+        if self.confirm_cloud_uploads
+            && boundary == crate::settings_io::ExecutionBoundary::Cloud
+            && !self.cloud_prompt_session_approved
+        {
+            let destination = self
+                .config
+                .llm
+                .boundary_destination(self.connected_model.as_deref());
+            let preview: String = text.trim().chars().take(120).collect();
+            let has_skills = !crate::settings_io::load_skills_prompt(&self.home.skills_dir()).is_empty();
+            let context_summary = if has_skills {
+                format!("Prompt: \"{preview}\" + J.A.R.V.I.S. persona + local skills/")
+            } else {
+                format!("Prompt: \"{preview}\" + J.A.R.V.I.S. persona")
+            };
+            self.pending_cloud_prompt = Some((text, destination, context_summary));
+            return;
+        }
+        self.dispatch_user_message(text);
+    }
+
+    fn dispatch_user_message(&mut self, text: String) {
         self.transcript.push(("You".to_owned(), text.clone()));
         self.streaming_reply_idx = None;
         self.turn_reply_text.clear();

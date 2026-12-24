@@ -113,6 +113,13 @@ struct BridgeState {
     pending_approvals: std::collections::VecDeque<(Entity, Entity, String, String)>,
 }
 
+#[derive(Resource, Default)]
+struct CloudBoundaryState {
+    is_cloud: bool,
+    confirm_cloud_uploads: bool,
+    destination: String,
+}
+
 #[derive(Resource)]
 struct PersonaPromptConfig {
     settings: JarvisPersonaSettings,
@@ -174,6 +181,7 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
             evt_tx: evt_tx.clone(),
         })
         .init_resource::<BridgeState>()
+        .init_resource::<CloudBoundaryState>()
         .insert_resource(PersonaPromptConfig {
             settings: cfg.persona.clone(),
             voice_mode: VoiceMode(true),
@@ -315,6 +323,11 @@ fn apply_llm_config(
                 if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
                     state.last_model = Some(reference.clone());
                 }
+                if let Some(mut boundary) = world.get_resource_mut::<CloudBoundaryState>() {
+                    boundary.is_cloud = true;
+                    boundary.confirm_cloud_uploads = llm.confirm_cloud_uploads;
+                    boundary.destination = reference.clone();
+                }
                 let _ = evt_tx.send(AgentEvent::Connected(reference));
                 let _ = evt_tx.send(AgentEvent::Status(
                     "Connected via Antigravity CLI (using your signed-in subscription).".to_owned(),
@@ -392,6 +405,12 @@ fn apply_llm_config(
             }
             if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
                 state.last_model = Some(reference.clone());
+            }
+            if let Some(mut boundary) = world.get_resource_mut::<CloudBoundaryState>() {
+                boundary.is_cloud = llm.boundary(Some(&reference))
+                    == crate::settings_io::ExecutionBoundary::Cloud;
+                boundary.confirm_cloud_uploads = llm.confirm_cloud_uploads;
+                boundary.destination = reference.clone();
             }
             let _ = evt_tx.send(AgentEvent::Connected(reference));
         }
@@ -557,6 +576,7 @@ fn gate_tool_calls(
         (ReadyToStart, ToolCalls, Without<ApprovedByUser>),
     >,
     policy: Res<PolicyConfig>,
+    cloud_boundary: Res<CloudBoundaryState>,
     emergency_stop: Res<SharedEmergencyStop>,
     mut state: ResMut<BridgeState>,
     channels: Res<BridgeChannels>,
@@ -583,6 +603,32 @@ fn gate_tool_calls(
                 Decider::plugin(jarvis_policy::ORIGIN),
                 Outcome::refused(refusal),
             );
+            continue;
+        }
+
+        if cloud_boundary.is_cloud
+            && cloud_boundary.confirm_cloud_uploads
+            && let Some((label, desc)) = crate::settings_io::describe_cloud_tool_context(name)
+        {
+            if state
+                .pending_approvals
+                .iter()
+                .any(|(held, ..)| *held == call)
+            {
+                continue;
+            }
+            let title = format!("Cloud Upload: {label}");
+            let body = format!(
+                "Destination: {} (Cloud)\nLeaving this PC: {desc}",
+                cloud_boundary.destination
+            );
+            let hold = commands.spawn((HoldOf(call), ApprovalHold)).id();
+            state
+                .pending_approvals
+                .push_back((call, hold, title.clone(), body.clone()));
+            if state.pending_approvals.len() == 1 {
+                let _ = channels.evt_tx.send(AgentEvent::AskPrompt { title, body });
+            }
             continue;
         }
 

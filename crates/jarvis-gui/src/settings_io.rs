@@ -241,8 +241,69 @@ pub fn provider_preset(id: &str) -> &'static ProviderPreset {
         .unwrap_or(&AUTO_PRESET)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Whether LLM requests stay on this machine or leave for a cloud endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionBoundary {
+    Local,
+    Cloud,
+}
+
+/// Returns true when `base_url` points to a loopback host (`localhost`, `127.0.0.1`, `::1`).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// Describes local desktop context that a read-only inspection tool would upload
+/// to a cloud LLM, returning `(short_label, explanation)`.
+pub fn describe_cloud_tool_context(tool_name: &str) -> Option<(&'static str, &'static str)> {
+    match tool_name {
+        "capture_screen" => Some((
+            "Screen capture",
+            "Captures a JPEG screenshot of your primary monitor and uploads it to the cloud LLM.",
+        )),
+        "list_windows" => Some((
+            "Open window list",
+            "Sends the titles of all currently open windows on your PC to the cloud LLM.",
+        )),
+        "list_elements" => Some((
+            "Desktop UI tree",
+            "Sends visible UI labels, text, and controls from your desktop window to the cloud LLM.",
+        )),
+        "find_element" => Some((
+            "Desktop UI search",
+            "Inspects and sends matching UI element labels and text from your desktop to the cloud LLM.",
+        )),
+        _ => None,
+    }
+}
+
 /// Optional `[llm]` section storing provider connection settings in `settings.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmProviderConfig {
     /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`, `"opencode"`, `"opencode-go"`).
@@ -253,9 +314,59 @@ pub struct LlmProviderConfig {
     pub api_key: String,
     /// Optional base URL override (for Ollama or custom OpenAI-compatible endpoints).
     pub base_url: String,
+    /// Ask before sending prompts or local PC context (screenshots, window titles, UI tree)
+    /// to a cloud LLM.
+    #[serde(default = "default_true")]
+    pub confirm_cloud_uploads: bool,
+}
+
+impl Default for LlmProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            base_url: String::new(),
+            confirm_cloud_uploads: true,
+        }
+    }
 }
 
 impl LlmProviderConfig {
+    /// Classifies whether the current provider configuration stays local or talks to the cloud.
+    pub fn boundary(&self, connected_model: Option<&str>) -> ExecutionBoundary {
+        if !self.base_url.trim().is_empty() {
+            return if is_loopback_base_url(&self.base_url) {
+                ExecutionBoundary::Local
+            } else {
+                ExecutionBoundary::Cloud
+            };
+        }
+        let provider = self.normalized_provider();
+        let effective = if provider == "auto" {
+            connected_model
+                .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()))
+                .unwrap_or_default()
+        } else {
+            provider
+        };
+        if effective == "ollama" {
+            ExecutionBoundary::Local
+        } else {
+            ExecutionBoundary::Cloud
+        }
+    }
+
+    /// Human-readable destination label shown in cloud boundary badges and prompts.
+    pub fn boundary_destination(&self, connected_model: Option<&str>) -> String {
+        if let Some(model) = connected_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return model.to_owned();
+        }
+        if let Some(model_ref) = self.effective_model_ref() {
+            return model_ref;
+        }
+        provider_preset(&self.provider).label.to_owned()
+    }
     /// Lowercase provider id, defaulting empty strings to `"auto"`.
     pub fn normalized_provider(&self) -> String {
         let trimmed = self.provider.trim().to_ascii_lowercase();

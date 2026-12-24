@@ -358,14 +358,28 @@ fn view_welcome<'a>(
         .into()
     };
 
+    let is_local_provider = preset.id == "ollama"
+        && (llm.base_url.trim().is_empty()
+            || crate::settings_io::is_loopback_base_url(llm.base_url));
+    let boundary_label = if is_local_provider {
+        "LOCAL ONLY"
+    } else {
+        "CLOUD"
+    };
+    let boundary_color = if is_local_provider { GREEN_OK } else { AMBER };
+
     let mut llm_card = column![
         row![
             text("Connect LLM Provider").size(14).color(CYAN_CORE),
             Space::new().width(Length::Fill),
+            container(text(boundary_label).size(10).color(boundary_color))
+                .padding([3, 8])
+                .style(badge_style(boundary_color)),
             container(text(llm_badge_text).size(10).color(llm_badge_color))
                 .padding([3, 8])
                 .style(badge_style(llm_badge_color)),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
         row![
             column![

@@ -277,6 +277,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
         model: "openai/gpt-4o-mini".to_owned(),
         api_key: String::new(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         auto_explicit.effective_model_ref().as_deref(),
@@ -288,6 +289,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
         model: String::new(),
         api_key: "test-key".to_owned(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         provider_default.effective_model_ref().as_deref(),
@@ -299,6 +301,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
         model: "qwen2.5:7b".to_owned(),
         api_key: String::new(),
         base_url: "http://localhost:11434/v1".to_owned(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         provider_custom.effective_model_ref().as_deref(),
@@ -310,6 +313,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
         model: "anthropic/claude-sonnet-4".to_owned(),
         api_key: "or-key".to_owned(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         openrouter_cfg.effective_model_ref().as_deref(),
@@ -324,6 +328,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
         model: "gpt-4o".to_owned(),
         api_key: "sk-test-123".to_owned(),
         base_url: "https://example.invalid/v1".to_owned(),
+        ..LlmProviderConfig::default()
     };
     assert!(save_gui_config(&home, &cfg).is_ok());
 
@@ -418,6 +423,7 @@ fn agy_provider_preset_and_effective_model_ref() {
         model: String::new(),
         api_key: String::new(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         cfg.effective_model_ref().as_deref(),
@@ -440,6 +446,7 @@ fn opencode_presets_and_effective_model_refs() {
         model: String::new(),
         api_key: String::new(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         zen_cfg.effective_model_ref().as_deref(),
@@ -451,6 +458,7 @@ fn opencode_presets_and_effective_model_refs() {
         model: String::new(),
         api_key: String::new(),
         base_url: String::new(),
+        ..LlmProviderConfig::default()
     };
     assert_eq!(
         go_cfg.effective_model_ref().as_deref(),
@@ -474,4 +482,47 @@ gemini-helium-low\tGemini Helium (Low)\n";
             "gemini-4-neon-medium".to_owned()
         ]
     );
+}
+
+#[test]
+fn execution_boundary_distinguishes_local_and_cloud_providers() {
+    use crate::settings_io::ExecutionBoundary;
+
+    let ollama_local = LlmProviderConfig {
+        provider: "ollama".to_owned(),
+        base_url: "http://localhost:11434/v1".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(ollama_local.boundary(None), ExecutionBoundary::Local);
+
+    let loopback_custom = LlmProviderConfig {
+        provider: "openai".to_owned(),
+        base_url: "http://127.0.0.1:8080/v1".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(loopback_custom.boundary(None), ExecutionBoundary::Local);
+
+    let openai_cloud = LlmProviderConfig {
+        provider: "openai".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(openai_cloud.boundary(None), ExecutionBoundary::Cloud);
+
+    let agy_cloud = LlmProviderConfig {
+        provider: "agy".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(agy_cloud.boundary(None), ExecutionBoundary::Cloud);
+    assert!(LlmProviderConfig::default().confirm_cloud_uploads);
+}
+
+#[test]
+fn cloud_tool_context_flags_desktop_inspection_tools() {
+    use crate::settings_io::describe_cloud_tool_context;
+
+    assert!(describe_cloud_tool_context("capture_screen").is_some());
+    assert!(describe_cloud_tool_context("list_windows").is_some());
+    assert!(describe_cloud_tool_context("list_elements").is_some());
+    assert!(describe_cloud_tool_context("find_element").is_some());
+    assert!(describe_cloud_tool_context("mouse_click").is_none());
 }

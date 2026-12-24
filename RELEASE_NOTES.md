@@ -1,20 +1,19 @@
-# J.A.R.V.I.S. IV v0.1.5
+# J.A.R.V.I.S. IV v0.1.6
 
-Adds **OpenCode Zen / Go** providers, live **Fetch Models**, and sets `gemini-helium-low` as the default Antigravity CLI (`agy`) model.
+Adds an explicit **Local-to-Cloud Boundary** indicator and **Cloud Escalation Confirmation Guard** so you always know what leaves your PC.
 
 ## Highlights
 
-- **OpenCode Zen & OpenCode Go Providers**
-  - Added **OpenCode Zen** (`opencode`, default `deepseek-v4.1-flash-free`) and **OpenCode Go** (`opencode-go`, default `claude-haiku-5-5`) backed by `OPENCODE_API_KEY`.
-  - Automatically registers credentials across both OpenAI and Anthropic Messages formats used by OpenCode models.
-- **Live "Fetch Models"**
-  - Added a **Fetch Models** button and dropdown picker in both **Settings → AI Model** and the **Setup Wizard**.
-  - Fetches available models directly from OpenAI, Gemini, Anthropic, OpenRouter, OpenCode Zen/Go, Ollama, and Antigravity CLI (`agy models`).
-- **Antigravity CLI Default**
-  - Updated the default `agy` model to `gemini-helium-low` (**Gemini Helium (Low)**).
+- **Explicit Local-to-Cloud Boundary Indicator**
+  - The Control Center sidebar and Setup Wizard now clearly show `LOCAL ONLY` (green) for local/loopback providers (`ollama`, `localhost`, `127.0.0.1`, `::1`) vs `CLOUD` (amber) for cloud providers.
+- **Cloud Escalation Confirmation Guard**
+  - Enabled by default (`confirm_cloud_uploads = true` in `settings.toml`, configurable under **Settings → AI Model**).
+  - Before sending a prompt to a cloud provider, J.A.R.V.I.S. shows the exact destination and context leaving the PC (prompt preview, persona, and local `skills/`) with **Send Once**, **Allow Session**, or **Cancel**.
+- **Desktop Context Upload Prompts**
+  - When connected to a cloud LLM, read-only desktop inspection tools (`capture_screen`, `list_windows`, `list_elements`, `find_element`) pause and ask for confirmation before uploading screenshots, open window titles, or desktop UI trees. Local providers run with zero extra prompts.
 
 ## Getting Started
 
-1. Download `Jarvis-IV-v0.1.5-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.1.6-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
 3. Run `jarvis.exe` to complete the Setup Wizard (or replace `jarvis.exe` in your existing portable folder).
