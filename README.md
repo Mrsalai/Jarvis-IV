@@ -1,10 +1,75 @@
-# J.A.R.V.I.S. IV
+<div align="center">
 
-A portable, voice-first Windows desktop assistant built in Rust with **Iced 0.14**, local **ONNX Runtime** speech/wake-word models, and 24 native Windows PC-control tools.
+<img src="docs/images/hero-banner.png" alt="J.A.R.V.I.S. IV — Local Voice-First Windows Desktop Assistant" width="100%" />
+
+<br />
+<br />
+
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Mrsalai/Jarvis-IV/releases)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024-f97316?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-Iced%200.14-22d3ee?style=for-the-badge)](https://iced.rs/)
+[![Voice](https://img.shields.io/badge/Voice-100%25%20Local%20ONNX-10b981?style=for-the-badge)](https://onnxruntime.ai/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-6366f1?style=for-the-badge)](LICENSE)
+
+<h3>A portable, voice-first Windows desktop assistant built in Rust with <strong>Iced 0.14</strong>, local <strong>ONNX Runtime</strong> speech & wake-word models, and 24 native Windows PC-control tools.</h3>
+
+<p>
+  <a href="#showcase">Showcase</a> •
+  <a href="#features">Features</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#building-from-source">Build from Source</a> •
+  <a href="#workspace-architecture">Architecture</a>
+</p>
+
+</div>
+
+---
 
 Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `models/`, `skills/`, `logs/`) with no installer required.
 
 > **Built with AI — not a one-prompter.** This project was coded with AI, but getting J.A.R.V.I.S. IV to this point took sustained, iterative human-in-the-loop engineering: architecture design, real-world testing on Windows, debugging tricky native integrations (DirectComposition transparent HUD, WASAPI loopback AEC barge-in, wake-word/VAD/Whisper tuning, Win32 UI Automation, and safety policy hardening), and many rounds of refinement, bug fixing, and optimization.
+
+## Showcase
+
+### Control Center — Arc Reactor & Live Conversation
+<p align="center">
+  <img src="docs/images/control-center-home.png" alt="J.A.R.V.I.S. IV Control Center Home Dashboard" width="100%" />
+  <br />
+  <sub><em>Animated holographic Arc Reactor status, one-click voice controls, live system vitals, local/cloud execution boundary indicator, and persistent conversation history.</em></sub>
+</p>
+
+### Floating Holographic Orb HUD
+<p align="center">
+  <img src="docs/images/floating-orb-hud.png" alt="J.A.R.V.I.S. IV Floating Holographic Orb HUD in Standby and Active Voice modes" width="100%" />
+  <br />
+  <sub><em>Frameless, transparent, always-on-top DirectComposition 3D Fibonacci neural-matrix orb — shifts dynamically across Standby, Listening, Thinking, and Speaking states with voice-reactive resonance and live captions.</em></sub>
+</p>
+
+### Voice Pipeline & AI Provider Controls
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/voice-audio.png" alt="J.A.R.V.I.S. IV Voice and Audio Configuration" width="100%" />
+      <br />
+      <strong>Voice &amp; Audio Pipeline</strong><br />
+      <sub><em>Local openWakeWord sensitivity, Whisper INT8/GPU compute selection, greeting delay, and Piper HD / Kokoro British TTS controls.</em></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/ai-providers-safety.png" alt="J.A.R.V.I.S. IV Local and Cloud AI Provider Settings" width="100%" />
+      <br />
+      <strong>Local &amp; Cloud LLM + Privacy Boundary</strong><br />
+      <sub><em>Switch seamlessly between local Ollama models and cloud providers with explicit safety presets and cloud-upload confirmation gates.</em></sub>
+    </td>
+  </tr>
+</table>
+
+### Guided Setup Wizard — Native PC Control & Safety Policy
+<p align="center">
+  <img src="docs/images/setup-wizard-safety.png" alt="J.A.R.V.I.S. IV Guided Setup Wizard PC Control and Safety Policy" width="92%" />
+  <br />
+  <sub><em>5-step first-run Setup Wizard covering local ONNX model downloads, audio devices, 24 Win32 PC-control tools, AI cursor modes, verbal confirmation for risky actions, and app allowlist/denylist rules.</em></sub>
+</p>
 
 ## Features
 
