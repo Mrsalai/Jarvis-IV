@@ -220,7 +220,6 @@ impl FloatingHudApp {
         jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
         let config = load_gui_config(&home);
         let models_root = config.voice.resolve_models_dir(Some(home.root()));
-        jarvis_voice::config::set_openvino_cache_dir(models_root.join("openvino_cache"));
         let (voice_worker, status_text) =
             match spawn_voice_worker(config.voice.clone(), models_root, None) {
                 Ok(handle) => (Some(handle), "Say \"Hey Jarvis\"".to_owned()),

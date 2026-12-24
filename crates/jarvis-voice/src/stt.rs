@@ -8,9 +8,7 @@
 )]
 
 use crate::config::SttComputeDevice;
-use crate::ort_env::{
-    ExecutionDevice, build_cpu_session, build_gpu_session, build_openvino_npu_session,
-};
+use crate::ort_env::{ExecutionDevice, build_cpu_session, build_gpu_session};
 use anyhow::{Context, Result};
 #[cfg(feature = "candle")]
 use candle_core::{Device, IndexOp, Tensor};
@@ -666,9 +664,17 @@ fn is_quantized_int8_path(path: &Path) -> bool {
         })
 }
 
+/// Returns a balanced CPU intra-op thread count for Whisper ONNX sessions so
+/// both low-core and high-core PCs get low latency without excessive ORT memory arenas.
+fn optimal_cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 4))
+        .unwrap_or(4)
+}
+
 /// Returns the ordered device fallback chain for `preference` and `encoder_path`.
-/// In `Auto` mode, INT8 quantized models run directly on CPU so OpenVINO NPU and DirectML GPU
-/// do not load heavy runtimes or dequantize weights back to FP32 in RAM.
+/// In `Auto` mode, INT8 quantized models run directly on CPU so DirectML GPU
+/// does not dequantize weights back to FP32 in RAM.
 pub(crate) fn select_compute_devices(
     preference: SttComputeDevice,
     encoder_path: &Path,
@@ -681,16 +687,12 @@ pub(crate) fn select_compute_devices(
 }
 
 /// Returns the ordered device fallback chain for the configured Whisper preference.
-/// Auto defaults to Intel OpenVINO NPU primary, DirectML GPU secondary, CPU last.
+/// Auto tries DirectML GPU for non-quantized models, with CPU fallback.
 fn candidate_compute_devices(preference: SttComputeDevice) -> Vec<ExecutionDevice> {
     match preference {
-        SttComputeDevice::Auto => vec![
-            ExecutionDevice::OpenVinoNpu,
-            ExecutionDevice::DirectMlGpu,
-            ExecutionDevice::Cpu,
-        ],
-        SttComputeDevice::Npu => vec![ExecutionDevice::OpenVinoNpu, ExecutionDevice::Cpu],
-        SttComputeDevice::Gpu => vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu],
+        SttComputeDevice::Auto | SttComputeDevice::Gpu => {
+            vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
+        }
         SttComputeDevice::Cpu => vec![ExecutionDevice::Cpu],
     }
 }
@@ -891,12 +893,6 @@ impl WhisperStt {
         no_timestamps_token: u32,
         compute_device: SttComputeDevice,
     ) -> Result<WhisperBackend> {
-        let encoder_overrides = [
-            ("batch_size", 1),
-            ("feature_size", config.num_mel_bins as i64),
-            ("encoder_sequence_length", ENCODER_FRAMES as i64),
-        ];
-
         let mut lib_suppress_mask = vec![false; config.vocab_size];
         for &tok in &config.suppress_tokens {
             if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
@@ -919,28 +915,13 @@ impl WhisperStt {
             *slot = false;
         }
 
+        let cpu_threads = optimal_cpu_threads();
+
         let mut last_err: Option<anyhow::Error> = None;
         for device in select_compute_devices(compute_device, encoder_path) {
             let loaded: Result<(Session, ExecutionDevice, Session, ExecutionDevice)> = match device {
-                ExecutionDevice::OpenVinoNpu => {
-                    match build_openvino_npu_session(encoder_path, &encoder_overrides) {
-                        Ok((encoder, encoder_device)) => {
-                            match build_openvino_npu_session(decoder_path, &[]) {
-                                Ok((decoder, decoder_device)) => {
-                                    Ok((encoder, encoder_device, decoder, decoder_device))
-                                }
-                                Err(err) => Err(err.context(
-                                    "failed to load ONNX Whisper decoder on OpenVINO NPU",
-                                )),
-                            }
-                        }
-                        Err(err) => {
-                            Err(err.context("failed to load ONNX Whisper encoder on OpenVINO NPU"))
-                        }
-                    }
-                }
                 ExecutionDevice::DirectMlGpu => {
-                    match build_gpu_session(encoder_path, &encoder_overrides) {
+                    match build_gpu_session(encoder_path, &[]) {
                         Ok((encoder, encoder_device)) => match build_gpu_session(decoder_path, &[]) {
                             Ok((decoder, decoder_device)) => {
                                 Ok((encoder, encoder_device, decoder, decoder_device))
@@ -955,8 +936,8 @@ impl WhisperStt {
                     }
                 }
                 ExecutionDevice::Cpu => {
-                    match build_cpu_session(encoder_path, Some(4)) {
-                        Ok(encoder) => match build_cpu_session(decoder_path, Some(4)) {
+                    match build_cpu_session(encoder_path, Some(cpu_threads)) {
+                        Ok(encoder) => match build_cpu_session(decoder_path, Some(cpu_threads)) {
                             Ok(decoder) => Ok((
                                 encoder,
                                 ExecutionDevice::Cpu,
@@ -976,14 +957,12 @@ impl WhisperStt {
                 Ok((encoder, encoder_device, decoder, decoder_device)) => {
                     let decoder_past = decoder_past_path.and_then(|path| {
                         let loaded = match encoder_device {
-                            ExecutionDevice::OpenVinoNpu => {
-                                build_openvino_npu_session(path, &[]).map(|(s, _)| (s, ExecutionDevice::OpenVinoNpu))
-                            }
                             ExecutionDevice::DirectMlGpu => {
                                 build_gpu_session(path, &[]).map(|(s, _)| (s, ExecutionDevice::DirectMlGpu))
                             }
                             ExecutionDevice::Cpu => {
-                                build_cpu_session(path, Some(4)).map(|s| (s, ExecutionDevice::Cpu))
+                                build_cpu_session(path, Some(cpu_threads))
+                                    .map(|s| (s, ExecutionDevice::Cpu))
                             }
                         };
                         match loaded {

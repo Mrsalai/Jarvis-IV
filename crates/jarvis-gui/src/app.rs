@@ -315,7 +315,6 @@ impl JarvisGuiApp {
         jarvis_desktop::set_cursor_mode(config.desktop.cursor_mode);
         let configured = is_jarvis_configured(&home);
         let resolved_models = config.voice.resolve_models_dir(Some(home.root()));
-        jarvis_voice::config::set_openvino_cache_dir(resolved_models.join("openvino_cache"));
         let model_health = ModelHealth::inspect(&resolved_models, &config.voice);
         let initial_missing = missing_download_specs(&resolved_models, &config.voice, true).len();
         let model_transfer = ModelTransferState::new(initial_missing);

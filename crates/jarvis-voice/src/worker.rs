@@ -17,7 +17,7 @@ pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 use crate::audio::aec::{EchoCanceller, EchoReferenceReader};
 use crate::audio::capture::AudioCapture;
 use crate::audio::playback::AudioPlayer;
-use crate::config::{JarvisVoiceSettings, ModelPaths, set_openvino_cache_dir};
+use crate::config::{JarvisVoiceSettings, ModelPaths};
 use crate::stt::WhisperStt;
 use crate::tts::KokoroTts;
 use crate::vad::{UtteranceEvent, UtteranceRecorder, VAD_CHUNK_SAMPLES, VadDetector};
@@ -271,7 +271,6 @@ pub fn spawn_voice_worker(
     models_root: PathBuf,
     wake: Option<WakeCallback>,
 ) -> Result<VoiceHandle, String> {
-    set_openvino_cache_dir(models_root.join("openvino_cache"));
     let paths = ModelPaths::resolve(&models_root, &settings);
 
     let (cmd_tx, cmd_rx) = unbounded::<VoiceCommand>();
@@ -659,6 +658,8 @@ fn run_audio_loop(
     let mut echo_buf = Vec::<f32>::new();
     let mut wake_buf = VecDeque::<f32>::with_capacity(CHUNK_SAMPLES * 2);
     let mut vad_buf = VecDeque::<f32>::with_capacity(VAD_CHUNK_SAMPLES * 2);
+    let mut wake_chunk = [0.0f32; CHUNK_SAMPLES];
+    let mut vad_chunk = [0.0f32; VAD_CHUNK_SAMPLES];
 
     let mut state = ListenState::Standby;
     let mut last_listening_emitted = false;
@@ -848,14 +849,16 @@ fn run_audio_loop(
         let mut woke_this_iteration = false;
         wake_buf.extend(samples.iter().copied());
         while wake_buf.len() >= CHUNK_SAMPLES {
-            let chunk: Vec<f32> = wake_buf.drain(..CHUNK_SAMPLES).collect();
+            for (dst, src) in wake_chunk.iter_mut().zip(wake_buf.drain(..CHUNK_SAMPLES)) {
+                *dst = src;
+            }
             let Some(detector) = wake_detector.as_mut() else {
                 continue;
             };
             let result = if is_speaking {
-                detector.process_samples_barge_in(&chunk)
+                detector.process_samples_barge_in(&wake_chunk)
             } else {
-                detector.process_samples(&chunk)
+                detector.process_samples(&wake_chunk)
             };
             if let Ok(Some(event)) = result {
                 let score_pct = (event.score.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -910,9 +913,11 @@ fn run_audio_loop(
             if settings.wake_word.enabled && stt.is_some() {
                 vad_buf.extend(samples.iter().copied());
                 while vad_buf.len() >= VAD_CHUNK_SAMPLES {
-                    let chunk: Vec<f32> = vad_buf.drain(..VAD_CHUNK_SAMPLES).collect();
-                    let prob = vad.process_chunk(&chunk).unwrap_or(0.0);
-                    match standby_recorder.feed(&chunk, prob) {
+                    for (dst, src) in vad_chunk.iter_mut().zip(vad_buf.drain(..VAD_CHUNK_SAMPLES)) {
+                        *dst = src;
+                    }
+                    let prob = vad.process_chunk(&vad_chunk).unwrap_or(0.0);
+                    match standby_recorder.feed(&vad_chunk, prob) {
                         None => {
                             if !standby_recorder.is_recording() {
                                 standby_peeks_done = 0;
@@ -1075,9 +1080,11 @@ fn run_audio_loop(
 
         vad_buf.extend(samples.iter().copied());
         while vad_buf.len() >= VAD_CHUNK_SAMPLES {
-            let chunk: Vec<f32> = vad_buf.drain(..VAD_CHUNK_SAMPLES).collect();
-            let prob = vad.process_chunk(&chunk).unwrap_or(0.0);
-            let event = recorder.feed(&chunk, prob);
+            for (dst, src) in vad_chunk.iter_mut().zip(vad_buf.drain(..VAD_CHUNK_SAMPLES)) {
+                *dst = src;
+            }
+            let prob = vad.process_chunk(&vad_chunk).unwrap_or(0.0);
+            let event = recorder.feed(&vad_chunk, prob);
             wake_prompt.on_recording_progress(
                 recorder.is_recording(),
                 recorder.current_audio().len(),

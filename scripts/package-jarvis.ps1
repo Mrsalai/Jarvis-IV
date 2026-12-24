@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$IncludeModels,
     [string]$ModelsSource = ""
 )
@@ -56,8 +56,9 @@ if ($OrtDll) {
 
 # Copy DirectML.dll if available locally.
 $DmlCandidates = @(
-    "C:\Users\szala\Documents\progi\Jarvis\target\release\DirectML.dll",
-    "C:\Users\szala\Documents\progi\Jarvis\target\debug\DirectML.dll"
+    (Join-Path $ReleaseDir "DirectML.dll"),
+    (Join-Path $RepoRoot "target\debug\DirectML.dll"),
+    "C:\Windows\System32\DirectML.dll"
 )
 $DmlDll = $DmlCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($DmlDll) {

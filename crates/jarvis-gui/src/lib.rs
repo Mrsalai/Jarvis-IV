@@ -46,7 +46,6 @@ fn window_theme(_app: &JarvisGuiApp, _id: iced::window::Id) -> iced::Theme {
 pub fn run_tray_app(home: PortableHome, mode: LaunchMode) -> iced::Result {
     home.ensure_dirs();
     jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
-    jarvis_voice::config::set_openvino_cache_dir(home.models_dir().join("openvino_cache"));
 
     iced::daemon(
         move || JarvisGuiApp::boot(home.clone(), mode),

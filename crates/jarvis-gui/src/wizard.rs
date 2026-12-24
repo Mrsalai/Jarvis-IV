@@ -138,16 +138,14 @@ pub struct ModelTransferView<'a> {
 
 /// Compute device labels matching [`SttComputeDevice`].
 pub const COMPUTE_DEVICES: &[&str] = &[
-    "Auto (NPU -> GPU -> CPU)",
-    "NPU (OpenVINO)",
+    "Auto (CPU INT8 / GPU)",
     "GPU (DirectML)",
     "CPU",
 ];
 
 pub fn compute_device_label(dev: SttComputeDevice) -> &'static str {
     match dev {
-        SttComputeDevice::Auto => "Auto (NPU -> GPU -> CPU)",
-        SttComputeDevice::Npu => "NPU (OpenVINO)",
+        SttComputeDevice::Auto => "Auto (CPU INT8 / GPU)",
         SttComputeDevice::Gpu => "GPU (DirectML)",
         SttComputeDevice::Cpu => "CPU",
     }
@@ -155,7 +153,6 @@ pub fn compute_device_label(dev: SttComputeDevice) -> &'static str {
 
 pub fn parse_compute_device(label: &str) -> SttComputeDevice {
     match label {
-        "NPU (OpenVINO)" => SttComputeDevice::Npu,
         "GPU (DirectML)" => SttComputeDevice::Gpu,
         "CPU" => SttComputeDevice::Cpu,
         _ => SttComputeDevice::Auto,

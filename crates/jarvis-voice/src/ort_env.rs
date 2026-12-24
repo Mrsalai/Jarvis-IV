@@ -15,7 +15,6 @@ use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionDevice {
-    OpenVinoNpu,
     DirectMlGpu,
     Cpu,
 }
@@ -23,7 +22,6 @@ pub enum ExecutionDevice {
 impl ExecutionDevice {
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenVinoNpu => "NPU (OpenVINO)",
             Self::DirectMlGpu => "GPU (DirectML)",
             Self::Cpu => "CPU (ONNX Runtime)",
         }
@@ -31,7 +29,6 @@ impl ExecutionDevice {
 }
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
-static OPENVINO_PLUGIN_REGISTERED: OnceLock<bool> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
 fn find_appx_package_root(prefix: &str) -> Option<PathBuf> {
@@ -109,20 +106,7 @@ pub fn onnxruntime_dll_path() -> Option<PathBuf> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn find_openvino_plugin_dll() -> Option<PathBuf> {
-    let root = find_appx_package_root("WindowsWorkload.EP.Intel.OpenVINO.")?;
-    let plugin = root
-        .join("ExecutionProvider")
-        .join("onnxruntime_providers_openvino_plugin.dll");
-    plugin.is_file().then_some(plugin)
-}
-
 /// Returns the process-wide ONNX Runtime environment.
-///
-/// The OpenVINO NPU plugin is registered lazily in `build_accelerated_session` so that
-/// CPU-only sessions created before Whisper (such as Silero VAD and openWakeWord) are
-/// not affected by WinML's automatic EP selection.
 pub fn get_ort_env() -> Result<&'static Environment> {
     let res = ORT_ENV.get_or_init(|| {
         #[cfg(target_os = "windows")]
@@ -155,102 +139,8 @@ pub fn get_ort_env() -> Result<&'static Environment> {
     }
 }
 
-/// Registers the Windows ML OpenVINO execution-provider plugin once so its NPU/GPU/CPU
-/// devices appear in `Environment::devices()` for explicit device selection.
-pub fn ensure_openvino_plugin_registered(env: &Environment) -> bool {
-    *OPENVINO_PLUGIN_REGISTERED.get_or_init(|| {
-        #[cfg(target_os = "windows")]
-        if let Some(plugin_path) = find_openvino_plugin_dll() {
-            match env.register_ep_library("OpenVINOExecutionProvider", &plugin_path) {
-                Ok(()) => {
-                    tracing::info!(
-                        path = %plugin_path.display(),
-                        "registered Intel OpenVINO NPU execution provider plugin"
-                    );
-                    return true;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        path = %plugin_path.display(),
-                        "failed to register OpenVINO execution provider plugin"
-                    );
-                }
-            }
-        }
-        false
-    })
-}
-
-/// Creates an ONNX Runtime session explicitly bound to the Intel OpenVINO NPU device.
-pub fn build_openvino_npu_session(
-    model_path: &Path,
-    dim_overrides: &[(&str, i64)],
-) -> Result<(Session, ExecutionDevice)> {
-    use ort::memory::DeviceType;
-
-    let env = get_ort_env()?;
-    let _ = ensure_openvino_plugin_registered(env);
-    let npu_available = env.devices().any(|device| {
-        device.ep().ok() == Some("OpenVINOExecutionProvider")
-            && device.hardware_device().ty() == DeviceType::NPU
-    });
-    if !npu_available {
-        anyhow::bail!(
-            "Intel OpenVINO NPU device is not available (is the Intel NPU driver and Windows ML OpenVINO EP installed?)"
-        );
-    }
-
-    // Cache compiled NPU blobs beside the portable install so restarts skip the
-    // one-time OpenVINO/VPU compilation (otherwise model load takes ~30s).
-    // This plugin EP ignores the legacy `cache_dir` option; properties must be
-    // passed through the `load_config` JSON map.
-    let cache_dir = crate::config::openvino_cache_dir();
-    let ep_options = match std::fs::create_dir_all(&cache_dir) {
-        Ok(()) => {
-            let load_config = serde_json::json!({
-                "NPU": { "CACHE_DIR": cache_dir.to_string_lossy() }
-            })
-            .to_string();
-            vec![(
-                "OpenVINOExecutionProvider.load_config".to_string(),
-                load_config,
-            )]
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                dir = %cache_dir.display(),
-                "could not create OpenVINO cache directory; NPU load will not be cached"
-            );
-            Vec::new()
-        }
-    };
-
-    let mut builder = Session::builder(env)
-        .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?
-        .with_devices(
-            env.devices().filter(|device| {
-                device.ep().ok() == Some("OpenVINOExecutionProvider")
-                    && device.hardware_device().ty() == DeviceType::NPU
-            }),
-            Some(&ep_options),
-        )
-        .map_err(|e| anyhow::anyhow!("failed to bind OpenVINO NPU device: {e}"))?;
-    for &(name, val) in dim_overrides {
-        builder = builder
-            .with_dimension_override(name, val)
-            .map_err(|e| anyhow::anyhow!("failed to override dimension {name}={val}: {e}"))?;
-    }
-    let session = builder
-        .commit_from_file(model_path)
-        .map_err(|e| anyhow::anyhow!("failed to load {} on OpenVINO NPU: {e}", model_path.display()))?;
-    Ok((session, ExecutionDevice::OpenVinoNpu))
-}
-
 /// Creates a CPU-only ONNX Runtime session that explicitly selects `CPUExecutionProvider`
-/// via `with_devices` so models with dynamic control-flow ops (such as openWakeWord's `If-13`,
-/// Silero VAD, or Kokoro TTS) are never intercepted by the registered OpenVINO NPU plugin.
+/// for portable, predictable memory usage across Windows PCs.
 pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Result<Session> {
     use ort::session::builder::AutoDevicePolicy;
     let env = get_ort_env()?;

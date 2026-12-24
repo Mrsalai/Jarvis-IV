@@ -613,7 +613,9 @@ impl WakeWordDetector {
         let skip = self.mel_buffer.len() - EMBED_WINDOW_FRAMES;
         for (dst, row) in self
             .embedding_window
-            .chunks_exact_mut(MEL_BINS)
+            .as_chunks_mut::<MEL_BINS>()
+            .0
+            .iter_mut()
             .zip(self.mel_buffer.iter().skip(skip))
         {
             dst.copy_from_slice(row);
@@ -653,7 +655,9 @@ impl WakeWordDetector {
         let skip_f = self.feature_buffer.len() - CLASSIFIER_WINDOW;
         for (dst, vec) in self
             .classifier_window
-            .chunks_exact_mut(EMBED_DIM)
+            .as_chunks_mut::<EMBED_DIM>()
+            .0
+            .iter_mut()
             .zip(self.feature_buffer.iter().skip(skip_f))
         {
             dst.copy_from_slice(vec);

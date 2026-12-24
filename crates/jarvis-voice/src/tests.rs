@@ -346,12 +346,11 @@ fn select_compute_devices_prefers_cpu_for_quantized_auto() {
     );
     assert_eq!(
         stt::select_compute_devices(SttComputeDevice::Auto, fp32_path),
-        vec![
-            ExecutionDevice::OpenVinoNpu,
-            ExecutionDevice::DirectMlGpu,
-            ExecutionDevice::Cpu,
-        ]
+        vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
     );
+    let legacy: SttConfig =
+        serde_json::from_str(r#"{"compute_device":"npu"}"#).unwrap_or_default();
+    assert_eq!(legacy.compute_device, SttComputeDevice::Auto);
 }
 
 #[test]

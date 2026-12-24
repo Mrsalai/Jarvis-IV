@@ -1,14 +1,10 @@
 //! Settings and local model path resolution for `jarvis-voice`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
 
 #[cfg(feature = "harness")]
 use bevy_ecs::prelude::Resource;
 use serde::{Deserialize, Serialize};
-
-/// Default location of pre-downloaded Jarvis models on this machine.
-const FALLBACK_MODELS_DIR: &str = r"C:\Users\szala\Documents\progi\Jarvis\dist\Jarvis\models";
 
 /// Settings read from `[jarvis_voice]` in `settings.toml`.
 #[cfg_attr(feature = "harness", derive(Resource))]
@@ -47,7 +43,7 @@ impl Default for JarvisVoiceSettings {
 
 impl JarvisVoiceSettings {
     /// Resolves the effective models directory using settings, `<portable_root>/models`,
-    /// `JARVIS_MODELS_DIR`, and the local Jarvis dist folder.
+    /// or `JARVIS_MODELS_DIR`.
     pub fn resolve_models_dir(&self, portable_root: Option<&Path>) -> PathBuf {
         if let Some(dir) = &self.models_dir
             && !dir.as_os_str().is_empty()
@@ -69,10 +65,6 @@ impl JarvisVoiceSettings {
             && !env_dir.is_empty()
         {
             return PathBuf::from(env_dir);
-        }
-        let fallback = PathBuf::from(FALLBACK_MODELS_DIR);
-        if fallback.is_dir() {
-            return fallback;
         }
         portable_root
             .map(|h| h.join("models"))
@@ -180,11 +172,10 @@ impl Default for VadConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SttComputeDevice {
-    /// Intel OpenVINO NPU primary, DirectML GPU secondary, CPU fallback.
+    /// CPU for INT8 quantized models (lowest RAM, fastest native INT8), DirectML GPU for FP32/FP16 with CPU fallback.
     #[default]
+    #[serde(alias = "npu")]
     Auto,
-    /// Intel OpenVINO NPU primary, CPU fallback.
-    Npu,
     /// DirectML GPU primary, CPU fallback.
     Gpu,
     /// CPU only.
@@ -317,25 +308,4 @@ impl ModelPaths {
             kokoro_voice: kokoro_dir.join("voices").join(kokoro_voice_file),
         }
     }
-}
-
-static OPENVINO_CACHE_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
-
-/// Sets the OpenVINO cache directory used by `ort_env`.
-pub fn set_openvino_cache_dir(dir: PathBuf) {
-    let cell = OPENVINO_CACHE_DIR.get_or_init(|| RwLock::new(None));
-    if let Ok(mut guard) = cell.write() {
-        *guard = Some(dir);
-    }
-}
-
-/// Returns the OpenVINO cache directory.
-pub fn openvino_cache_dir() -> PathBuf {
-    if let Some(cell) = OPENVINO_CACHE_DIR.get()
-        && let Ok(guard) = cell.read()
-        && let Some(dir) = guard.as_ref()
-    {
-        return dir.clone();
-    }
-    std::env::temp_dir().join("jarvis-openvino-cache")
 }
