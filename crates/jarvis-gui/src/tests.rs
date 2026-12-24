@@ -370,3 +370,57 @@ some_future_field = true
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agy_stream_json_parser_handles_init_deltas_and_result() {
+    use crate::agy_backend::{AgyStreamEvent, parse_agy_stream_line};
+
+    assert_eq!(
+        parse_agy_stream_line(r#"{"event":"init","conversation_id":"conv-123"}"#),
+        Some(AgyStreamEvent::Init {
+            conversation_id: "conv-123".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_agy_stream_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hello sir."}}"#
+        ),
+        Some(AgyStreamEvent::TextDelta("Hello sir.".to_owned()))
+    );
+    assert_eq!(
+        parse_agy_stream_line(
+            r#"{"event":"step_update","step_update":{"step_type":"user_input"}}"#
+        ),
+        None
+    );
+    assert_eq!(
+        parse_agy_stream_line(
+            r#"{"event":"result","result":{"conversation_id":"conv-123","status":"SUCCESS","response":"Hello sir.\n"}}"#
+        ),
+        Some(AgyStreamEvent::Result {
+            conversation_id: Some("conv-123".to_owned()),
+            status: "SUCCESS".to_owned(),
+            response: Some("Hello sir.\n".to_owned()),
+            error: None,
+        })
+    );
+    assert_eq!(parse_agy_stream_line("not json"), None);
+}
+
+#[test]
+fn agy_provider_preset_and_effective_model_ref() {
+    let preset = provider_preset("agy");
+    assert_eq!(preset.id, "agy");
+    assert_eq!(preset.env_var, "");
+
+    let cfg = LlmProviderConfig {
+        provider: "agy".to_owned(),
+        model: String::new(),
+        api_key: String::new(),
+        base_url: String::new(),
+    };
+    assert_eq!(
+        cfg.effective_model_ref().as_deref(),
+        Some("agy/gemini-4-hydrogen-medium")
+    );
+}

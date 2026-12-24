@@ -180,6 +180,19 @@ pub const LLM_PROVIDERS: &[ProviderPreset] = &[
         sample_models: &["llama3.2", "qwen2.5:7b", "mistral", "gemma3"],
         default_base_url: "http://localhost:11434/v1",
     },
+    ProviderPreset {
+        id: "agy",
+        label: "Antigravity CLI (Subscription)",
+        env_var: "",
+        default_model: "gemini-4-hydrogen-medium",
+        sample_models: &[
+            "gemini-4-hydrogen-medium",
+            "gemini-4-neon-medium",
+            "gemini-4-carbon-medium",
+            "claude-sonnet-5-5-medium",
+        ],
+        default_base_url: "",
+    },
 ];
 
 const AUTO_PRESET: ProviderPreset = ProviderPreset {
@@ -205,7 +218,7 @@ pub fn provider_preset(id: &str) -> &'static ProviderPreset {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmProviderConfig {
-    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`).
+    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`).
     pub provider: String,
     /// Model identifier (for example `"gpt-4o"`, `"gemini-2.5-flash"`, or `"openai/gpt-4o"`).
     pub model: String,

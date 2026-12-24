@@ -321,6 +321,41 @@ fn view_welcome<'a>(
         "Paste API key (or leave blank to use env var)"
     };
 
+    let auth_row: Element<'_, Message> = if preset.id == "agy" {
+        row![
+            text("Uses your signed-in Antigravity CLI subscription (`agy login`) — no API key needed.")
+                .size(12)
+                .color(TEXT_MUTED)
+                .width(Length::Fill),
+            button(text("Connect Now").size(12))
+                .on_press(Message::ConnectLlmProvider)
+                .padding([8, 14])
+                .style(primary_button),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![
+            text_input(key_placeholder, llm.api_key)
+                .on_input(Message::LlmApiKeyChanged)
+                .secure(!llm.show_api_key)
+                .padding(8)
+                .width(Length::Fill),
+            button(text(if llm.show_api_key { "Hide" } else { "Show" }).size(12))
+                .on_press(Message::ToggleShowApiKey)
+                .padding([8, 12])
+                .style(ghost_button),
+            button(text("Connect Now").size(12))
+                .on_press(Message::ConnectLlmProvider)
+                .padding([8, 14])
+                .style(primary_button),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
     let mut llm_card = column![
         row![
             text("Connect LLM Provider").size(14).color(CYAN_CORE),
@@ -350,23 +385,7 @@ fn view_welcome<'a>(
             .width(Length::Fill),
         ]
         .spacing(12),
-        row![
-            text_input(key_placeholder, llm.api_key)
-                .on_input(Message::LlmApiKeyChanged)
-                .secure(!llm.show_api_key)
-                .padding(8)
-                .width(Length::Fill),
-            button(text(if llm.show_api_key { "Hide" } else { "Show" }).size(12))
-                .on_press(Message::ToggleShowApiKey)
-                .padding([8, 12])
-                .style(ghost_button),
-            button(text("Connect Now").size(12))
-                .on_press(Message::ConnectLlmProvider)
-                .padding([8, 14])
-                .style(primary_button),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        auth_row,
     ]
     .spacing(10);
 

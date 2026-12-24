@@ -22,8 +22,10 @@ use rig_ecs::prelude::*;
 use rig_ecs::session_log::SessionStore;
 use rig_memory::MemoryStore;
 
+use crate::agy_backend::{AgyBackend, resolve_agy_executable};
 use crate::settings_io::{
     LlmProviderConfig, PortableHome, auto_detect_model, load_gui_config, load_skills_prompt,
+    provider_preset,
 };
 
 /// Commands sent from the Iced UI thread to the embedded Rig agent thread.
@@ -155,6 +157,15 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
 
     let cfg = load_gui_config(&home);
     let skills_prompt = load_skills_prompt(&home.skills_dir());
+    let persona_prompt = {
+        let base = select_prompt(&cfg.persona, VoiceMode(true));
+        if skills_prompt.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}\n\n{skills_prompt}")
+        }
+    };
+    let mut agy_backend: Option<AgyBackend> = None;
     let emergency_stop = EmergencyStop::default();
 
     let mut app = App::new();
@@ -211,6 +222,8 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
         cfg.default_model.as_deref(),
         &evt_tx,
         true,
+        &mut agy_backend,
+        &persona_prompt,
     );
 
     let _ = evt_tx.send(AgentEvent::Status(format!(
@@ -219,7 +232,15 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if !handle_command(cmd, app.world_mut(), agent, &emergency_stop, &evt_tx) {
+            if !handle_command(
+                cmd,
+                app.world_mut(),
+                agent,
+                &emergency_stop,
+                &evt_tx,
+                &mut agy_backend,
+                &persona_prompt,
+            ) {
                 return;
             }
         }
@@ -234,7 +255,15 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
 
         match cmd_rx.recv_timeout(Duration::from_millis(25)) {
             Ok(cmd) => {
-                if !handle_command(cmd, app.world_mut(), agent, &emergency_stop, &evt_tx) {
+                if !handle_command(
+                    cmd,
+                    app.world_mut(),
+                    agent,
+                    &emergency_stop,
+                    &evt_tx,
+                    &mut agy_backend,
+                    &persona_prompt,
+                ) {
                     return;
                 }
             }
@@ -251,6 +280,8 @@ fn apply_llm_config(
     fallback_default: Option<&str>,
     evt_tx: &Sender<AgentEvent>,
     is_startup: bool,
+    agy_backend: &mut Option<AgyBackend>,
+    persona_prompt: &str,
 ) {
     let target_model = llm
         .effective_model_ref()
@@ -258,6 +289,49 @@ fn apply_llm_config(
         .or_else(|| auto_detect_model().map(str::to_owned));
 
     let normalized_provider = llm.normalized_provider();
+    let is_agy = normalized_provider == "agy"
+        || target_model
+            .as_deref()
+            .is_some_and(|m| m.starts_with("agy/"));
+    if is_agy {
+        if let Some(prev) = agy_backend.take() {
+            prev.cancel();
+        }
+        let raw_model = target_model
+            .as_deref()
+            .map(|m| m.strip_prefix("agy/").unwrap_or(m).trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| provider_preset("agy").default_model)
+            .to_owned();
+        let base_url = llm.base_url.trim();
+        match resolve_agy_executable(base_url) {
+            Some(exe) => {
+                *agy_backend = Some(AgyBackend::new(
+                    exe,
+                    raw_model.clone(),
+                    persona_prompt.to_owned(),
+                ));
+                let reference = format!("agy/{raw_model}");
+                if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                    state.last_model = Some(reference.clone());
+                }
+                let _ = evt_tx.send(AgentEvent::Connected(reference));
+                let _ = evt_tx.send(AgentEvent::Status(
+                    "Connected via Antigravity CLI (using your signed-in subscription).".to_owned(),
+                ));
+            }
+            None => {
+                let _ = evt_tx.send(AgentEvent::Error(
+                    "Antigravity CLI (`agy`) not found. Install it or set the path to agy.exe in Base URL, then run `agy login`.".to_owned(),
+                ));
+            }
+        }
+        return;
+    }
+
+    if let Some(prev) = agy_backend.take() {
+        prev.cancel();
+    }
     let vendor_from_model = target_model
         .as_deref()
         .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()));
@@ -334,14 +408,28 @@ fn handle_command(
     agent: Entity,
     emergency_stop: &EmergencyStop,
     evt_tx: &Sender<AgentEvent>,
+    agy_backend: &mut Option<AgyBackend>,
+    persona_prompt: &str,
 ) -> bool {
     match cmd {
-        AgentCommand::Shutdown => false,
+        AgentCommand::Shutdown => {
+            if let Some(backend) = agy_backend.take() {
+                backend.cancel();
+            }
+            false
+        }
         AgentCommand::SendMessage(text) => {
-            world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+            if let Some(backend) = agy_backend.as_ref() {
+                backend.send_message(text, evt_tx.clone());
+            } else {
+                world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+            }
             true
         }
         AgentCommand::StopTurn => {
+            if let Some(backend) = agy_backend.as_ref() {
+                backend.cancel();
+            }
             clear_pending_approvals(world, evt_tx);
             world.trigger(StopTurn::new(agent));
             true
@@ -352,6 +440,9 @@ fn handle_command(
         }
         AgentCommand::SetEmergencyStop(active) => {
             if active {
+                if let Some(backend) = agy_backend.as_ref() {
+                    backend.cancel();
+                }
                 emergency_stop.trigger();
                 desktop_control::request_emergency_stop();
                 clear_pending_approvals(world, evt_tx);
@@ -363,7 +454,16 @@ fn handle_command(
             true
         }
         AgentCommand::ConfigureProvider(llm) => {
-            apply_llm_config(world, agent, &llm, None, evt_tx, false);
+            apply_llm_config(
+                world,
+                agent,
+                &llm,
+                None,
+                evt_tx,
+                false,
+                agy_backend,
+                persona_prompt,
+            );
             true
         }
     }

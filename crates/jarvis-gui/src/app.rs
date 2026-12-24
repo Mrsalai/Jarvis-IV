@@ -2038,7 +2038,9 @@ impl JarvisGuiApp {
             );
         }
 
-        let key_hint = if preset.env_var.is_empty() {
+        let key_hint = if preset.id == "agy" {
+            "Authentication: Uses your signed-in Antigravity CLI subscription (`agy login`) — no API key needed.".to_owned()
+        } else if preset.env_var.is_empty() {
             "API Key (optional — leave blank to use environment variable)".to_owned()
         } else if env_set {
             format!("API Key (optional override — {} is already set in env)", preset.env_var)
@@ -2051,7 +2053,9 @@ impl JarvisGuiApp {
         } else {
             preset.default_model
         };
-        let base_url_placeholder = if preset.default_base_url.is_empty() {
+        let base_url_placeholder = if preset.id == "agy" {
+            "Optional path to agy.exe (auto-detected by default)"
+        } else if preset.default_base_url.is_empty() {
             "Optional custom endpoint (e.g. https://api.openai.com/v1)"
         } else {
             preset.default_base_url

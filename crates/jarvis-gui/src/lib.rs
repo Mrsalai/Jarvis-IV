@@ -1,6 +1,7 @@
 //! Lean portable Iron Man–themed Iced 0.14 desktop GUI, floating HUD, and
 //! 5-step Setup Wizard for J.A.R.V.I.S.
 
+pub mod agy_backend;
 pub mod agent_bridge;
 pub mod app;
 pub mod arc_reactor;
