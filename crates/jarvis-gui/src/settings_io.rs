@@ -87,6 +87,22 @@ pub fn default_home() -> PortableHome {
     PortableHome::at(PathBuf::from("."))
 }
 
+/// `[jarvis_hud]` section controlling floating HUD behavior in `settings.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HudConfig {
+    /// Seconds of inactivity before the floating HUD hides itself. `0` disables auto-hide.
+    pub auto_hide_seconds: u64,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            auto_hide_seconds: 10,
+        }
+    }
+}
+
 /// Optional `[model]` section stored in portable `settings.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,6 +268,7 @@ struct PortableSettingsFile {
     jarvis_policy: JarvisPolicySettings,
     jarvis_desktop: DesktopControlConfig,
     jarvis_persona: JarvisPersonaSettings,
+    jarvis_hud: HudConfig,
 }
 
 /// Unified editable configuration rendered by the Setup Wizard and Settings tabs.
@@ -265,6 +282,7 @@ pub struct JarvisGuiConfig {
     pub policy: JarvisPolicySettings,
     pub desktop: DesktopControlConfig,
     pub persona: JarvisPersonaSettings,
+    pub hud: HudConfig,
 }
 
 impl JarvisGuiConfig {
@@ -279,6 +297,7 @@ impl JarvisGuiConfig {
             policy: JarvisPolicySettings::default(),
             desktop: DesktopControlConfig::default(),
             persona: JarvisPersonaSettings::default(),
+            hud: HudConfig::default(),
         }
     }
 }
@@ -310,11 +329,11 @@ impl ModelHealth {
         let oww_cls = non_empty_file(&paths.primary_wake_onnx);
         let vad_ok = non_empty_file(&paths.vad_onnx);
         let onnx_dir = paths.whisper_dir.join("onnx");
-        let whisper_has_onnx = non_empty_file(&onnx_dir.join("encoder_model.onnx"))
-            && non_empty_file(&onnx_dir.join("decoder_model.onnx"));
+        let (whisper_enc, whisper_dec, whisper_past) =
+            jarvis_voice::stt::resolve_whisper_onnx_paths(&onnx_dir);
+        let whisper_has_onnx = whisper_enc.is_some() && whisper_dec.is_some();
         let whisper_has_safetensors = non_empty_file(&paths.whisper_dir.join("model.safetensors"));
-        let whisper_has_kv_cache =
-            non_empty_file(&onnx_dir.join("decoder_with_past_model.onnx"));
+        let whisper_has_kv_cache = whisper_past.is_some();
         let whisper_ok = non_empty_file(&paths.whisper_dir.join("config.json"))
             && non_empty_file(&paths.whisper_dir.join("tokenizer.json"))
             && (whisper_has_onnx || whisper_has_safetensors);
@@ -488,6 +507,7 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
     cfg.policy = file.jarvis_policy;
     cfg.desktop = file.jarvis_desktop;
     cfg.persona = file.jarvis_persona;
+    cfg.hud = file.jarvis_hud;
     cfg
 }
 
@@ -518,6 +538,7 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
         jarvis_policy: cfg.policy.clone(),
         jarvis_desktop: cfg.desktop.clone(),
         jarvis_persona: cfg.persona.clone(),
+        jarvis_hud: cfg.hud.clone(),
     };
 
     let body = toml::to_string_pretty(&file)

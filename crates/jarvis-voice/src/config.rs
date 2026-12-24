@@ -135,7 +135,7 @@ impl Default for WakeWordConfig {
         Self {
             enabled: true,
             threshold: 0.5,
-            jarvis_alias_threshold: 0.5,
+            jarvis_alias_threshold: 0.25,
             cooldown_ms: 2000,
             consecutive_frames: 1,
         }

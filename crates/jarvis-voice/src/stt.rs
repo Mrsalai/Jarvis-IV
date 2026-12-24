@@ -670,6 +670,42 @@ fn candidate_compute_devices(preference: SttComputeDevice) -> Vec<ExecutionDevic
     }
 }
 
+/// Resolves Whisper ONNX encoder, decoder, and optional KV-cache decoder files in `onnx_dir`,
+/// preferring quantized INT8/FP16 variants to keep RAM usage low while falling back to FP32.
+pub fn resolve_whisper_onnx_paths(
+    onnx_dir: &Path,
+) -> (
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+) {
+    let pick = |candidates: &[&str]| -> Option<std::path::PathBuf> {
+        candidates
+            .iter()
+            .map(|name| onnx_dir.join(name))
+            .find(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0))
+    };
+    let encoder = pick(&[
+        "encoder_model_quantized.onnx",
+        "encoder_model_int8.onnx",
+        "encoder_model_fp16.onnx",
+        "encoder_model.onnx",
+    ]);
+    let decoder = pick(&[
+        "decoder_model_quantized.onnx",
+        "decoder_model_int8.onnx",
+        "decoder_model_fp16.onnx",
+        "decoder_model.onnx",
+    ]);
+    let decoder_past = pick(&[
+        "decoder_with_past_model_quantized.onnx",
+        "decoder_with_past_model_int8.onnx",
+        "decoder_with_past_model_fp16.onnx",
+        "decoder_with_past_model.onnx",
+    ]);
+    (encoder, decoder, decoder_past)
+}
+
 pub struct WhisperStt {
     backend: WhisperBackend,
     tokenizer: Tokenizer,
@@ -734,23 +770,19 @@ impl WhisperStt {
         };
 
         // Prefer ONNX Whisper (OpenVINO NPU encoder + DirectML GPU minimum-power decoder)
-        // to keep Whisper off the CPU; fall back to Candle CPU if ONNX files are absent or fail.
+        // to keep Whisper off the CPU; prefer quantized ONNX variants to cut RAM usage.
         let onnx_dir = model_dir.join("onnx");
-        let encoder_path = onnx_dir.join("encoder_model.onnx");
-        let decoder_path = onnx_dir.join("decoder_model.onnx");
-        let decoder_past_path = [
-            onnx_dir.join("decoder_with_past_model.onnx"),
-            onnx_dir.join("decoder_with_past_model_quantized.onnx"),
-        ]
-        .into_iter()
-        .find(|path| path.is_file());
+        let (encoder_path, decoder_path, decoder_past_path) =
+            resolve_whisper_onnx_paths(&onnx_dir);
 
-        let backend = if encoder_path.is_file() && decoder_path.is_file() {
+        let backend = if let (Some(encoder_path), Some(decoder_path)) =
+            (encoder_path.as_deref(), decoder_path.as_deref())
+        {
             match Self::load_onnx_backend(
                 &config,
                 &onnx_dir,
-                encoder_path.as_path(),
-                decoder_path.as_path(),
+                encoder_path,
+                decoder_path,
                 decoder_past_path.as_deref(),
                 sot_token,
                 eot_token,

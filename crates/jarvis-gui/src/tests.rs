@@ -41,6 +41,7 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     cfg.desktop.screenshot_max_width = 1280;
     cfg.desktop.cursor_mode = jarvis_desktop::CursorMode::Separate;
     cfg.persona.voice_concise = false;
+    cfg.hud.auto_hide_seconds = 25;
 
     let saved = save_gui_config(&home, &cfg);
     assert!(saved.is_ok(), "save failed: {saved:?}");
@@ -57,6 +58,7 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     assert_eq!(loaded.desktop.screenshot_max_width, 1280);
     assert_eq!(loaded.desktop.cursor_mode, jarvis_desktop::CursorMode::Separate);
     assert!(!loaded.persona.voice_concise);
+    assert_eq!(loaded.hud.auto_hide_seconds, 25);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -127,9 +129,23 @@ fn model_health_detects_missing_and_present_models() {
 
 #[test]
 fn floating_hud_curves_stay_in_expected_bounds() {
+    for phase in [
+        ReactorPhase::Standby,
+        ReactorPhase::Listening,
+        ReactorPhase::Thinking,
+        ReactorPhase::Speaking,
+        ReactorPhase::Muted,
+        ReactorPhase::Error,
+        ReactorPhase::EmergencyStop,
+    ] {
+        assert!(
+            (speaking_scale_factor(phase, 0.0) - 1.0).abs() < 1e-5,
+            "all phases must share the same resting size"
+        );
+    }
     assert!((speaking_scale_factor(ReactorPhase::Standby, 1.0) - 1.0).abs() < 1e-5);
-    assert!((speaking_scale_factor(ReactorPhase::Speaking, 0.0) - 0.82).abs() < 1e-5);
-    assert!((speaking_scale_factor(ReactorPhase::Speaking, 1.0) - 1.18).abs() < 1e-5);
+    assert!((speaking_scale_factor(ReactorPhase::Speaking, 1.0) - 1.30).abs() < 1e-5);
+    assert!((speaking_scale_factor(ReactorPhase::Listening, 1.0) - 1.30).abs() < 1e-5);
     assert!((orb_open_ease_back(0.0) - 0.0).abs() < 1e-5);
     assert!((orb_open_ease_back(1.0) - 1.0).abs() < 1e-5);
     assert!((orb_reveal_alpha(0.0) - 0.0).abs() < 1e-5);
@@ -151,7 +167,87 @@ fn hud_placement_round_trip() {
     assert!(save_hud_placement(&home, saved).is_ok());
     assert_eq!(load_hud_placement(&home), saved);
 
+    // Simulate an app restart: a fresh PortableHome reads the same saved position.
+    let restarted_home = PortableHome::at(dir.clone());
+    let restored = load_hud_placement(&restarted_home);
+    assert_eq!(restored.point(), saved.point());
+    assert_eq!(
+        restored.point().map(|p| (p.x, p.y)),
+        Some((120.0, 240.0))
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wake_greeter_varies_replies_without_consecutive_repeats() {
+    assert!(WAKE_ACKNOWLEDGEMENTS.len() >= 5);
+    let mut greeter = WakeGreeter::new();
+    let mut previous: Option<&str> = None;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let reply = greeter.next_reply();
+        assert!(WAKE_ACKNOWLEDGEMENTS.contains(&reply));
+        if let Some(prev) = previous {
+            assert_ne!(prev, reply, "wake reply repeated consecutively: {reply}");
+        }
+        seen.insert(reply);
+        previous = Some(reply);
+    }
+    assert!(seen.len() > 1, "wake greeter should rotate between replies");
+}
+
+#[test]
+fn sleep_phrases_are_recognized_with_common_variants() {
+    for phrase in [
+        "goodbye",
+        "Good bye!",
+        "Goodbye, Jarvis.",
+        "thank you",
+        "Thank you, Jarvis!",
+        "thanks",
+        "THANKS JARVIS",
+        "that's all",
+        "go to sleep",
+    ] {
+        assert!(is_sleep_phrase(phrase), "{phrase:?} should be a sleep phrase");
+    }
+    for phrase in [
+        "thank you for opening notepad",
+        "goodbye world settings",
+        "what is the weather",
+        "open spotify",
+    ] {
+        assert!(!is_sleep_phrase(phrase), "{phrase:?} must not be a sleep phrase");
+    }
+}
+
+#[test]
+fn follow_up_detection_recognizes_questions_and_reply_prompts() {
+    for reply in [
+        "Would you like me to open Notepad?",
+        "Done. Anything else?",
+        "Shall I proceed",
+        "Please confirm the folder path",
+        "Let me know which monitor you want to use",
+        "Say yes to allow or no to deny",
+        "What would you like me to do next",
+    ] {
+        assert!(
+            reply_expects_follow_up(reply),
+            "{reply:?} should expect a follow-up"
+        );
+    }
+    for reply in [
+        "Opening Notepad now.",
+        "The weather is sunny and 22 degrees.",
+        "All systems operational, sir.",
+    ] {
+        assert!(
+            !reply_expects_follow_up(reply),
+            "{reply:?} should not expect a follow-up"
+        );
+    }
 }
 
 #[test]

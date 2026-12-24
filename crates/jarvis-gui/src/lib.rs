@@ -5,9 +5,12 @@ pub mod agent_bridge;
 pub mod app;
 pub mod arc_reactor;
 pub mod floating_hud;
+pub mod floating_orb;
+pub mod follow_up;
 pub mod settings_io;
 pub mod theme;
 pub mod tray;
+pub mod wake_reply;
 pub mod wizard;
 
 use iced::Color;
@@ -15,6 +18,7 @@ use iced::Color;
 pub use agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 pub use app::{JarvisGuiApp, LaunchMode, Message, SettingsSection, Tab};
 pub use arc_reactor::{ArcReactorCanvas, ReactorPhase};
+pub use follow_up::reply_expects_follow_up;
 pub use floating_hud::{
     FloatingHudApp, FloatingOrbCanvas, HudMessage, HudPlacement, ORB_RADIUS_FRACTION,
     ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH, hud_placement_path, load_hud_placement,
@@ -22,11 +26,12 @@ pub use floating_hud::{
     save_hud_placement, speaking_scale_factor,
 };
 pub use settings_io::{
-    JarvisGuiConfig, LLM_PROVIDERS, LlmProviderConfig, ModelCheck, ModelHealth, PortableHome,
-    ProviderPreset, auto_detect_model, default_home, is_jarvis_configured, load_gui_config,
-    load_skills_prompt, provider_preset, save_gui_config,
+    HudConfig, JarvisGuiConfig, LLM_PROVIDERS, LlmProviderConfig, ModelCheck, ModelHealth,
+    PortableHome, ProviderPreset, auto_detect_model, default_home, is_jarvis_configured,
+    load_gui_config, load_skills_prompt, provider_preset, save_gui_config,
 };
 pub use tray::{TrayEvent, TrayHandle};
+pub use wake_reply::{WAKE_ACKNOWLEDGEMENTS, WakeGreeter, is_sleep_phrase};
 pub use wizard::WizardStep;
 
 #[cfg(test)]

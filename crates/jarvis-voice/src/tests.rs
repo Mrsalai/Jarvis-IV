@@ -13,8 +13,32 @@ fn stages_are_ordered() {
 #[test]
 fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
     assert_eq!(
+        match_wake_phrase("Jarvis"),
+        Some(WakePhraseMatch::WakeOnly)
+    );
+    assert_eq!(
+        match_wake_phrase("Jarvis."),
+        Some(WakePhraseMatch::WakeOnly)
+    );
+    assert_eq!(
         match_wake_phrase("Hey Jarvis"),
         Some(WakePhraseMatch::WakeOnly)
+    );
+    assert_eq!(
+        match_wake_phrase("Jarvis open a notepad"),
+        Some(WakePhraseMatch::WakeWithCommand("open a notepad".to_owned()))
+    );
+    assert_eq!(
+        match_wake_phrase("Jarvis, open a notepad"),
+        Some(WakePhraseMatch::WakeWithCommand("open a notepad".to_owned()))
+    );
+    assert_eq!(
+        match_wake_phrase("Jarvus open notepad"),
+        Some(WakePhraseMatch::WakeWithCommand("open notepad".to_owned()))
+    );
+    assert_eq!(
+        match_wake_phrase("Javis, open notepad"),
+        Some(WakePhraseMatch::WakeWithCommand("open notepad".to_owned()))
     );
     assert_eq!(
         match_wake_phrase("Hey Jarvis, open Notepad"),
@@ -25,6 +49,39 @@ fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
         Some(WakePhraseMatch::WakeWithCommand("open spotify".to_owned()))
     );
     assert_eq!(match_wake_phrase("what is the weather today"), None);
+}
+
+#[test]
+fn wake_prompt_controller_fires_after_grace_when_silent() {
+    let mut ctrl = worker::WakePromptController::new();
+    let start = std::time::Instant::now();
+    let grace = std::time::Duration::from_millis(worker::WAKE_PROMPT_GRACE_MS);
+
+    ctrl.arm_grace(start, grace);
+    assert!(!ctrl.poll_grace_expired(start + std::time::Duration::from_millis(300), false));
+    assert!(ctrl.poll_grace_expired(start + grace, false));
+    assert!(!ctrl.poll_grace_expired(start + grace + std::time::Duration::from_secs(1), false));
+}
+
+#[test]
+fn wake_prompt_controller_suppresses_greeting_when_speech_starts() {
+    let mut ctrl = worker::WakePromptController::new();
+    let start = std::time::Instant::now();
+    let grace = std::time::Duration::from_millis(worker::WAKE_PROMPT_GRACE_MS);
+    let min_samples = 3200;
+
+    ctrl.arm_grace(start, grace);
+    // Brief sub-threshold noise does not suppress the prompt.
+    ctrl.on_recording_progress(true, 512, min_samples);
+    assert!(!ctrl.poll_grace_expired(start + grace, true));
+    assert!(ctrl.poll_grace_expired(start + grace, false));
+
+    // Real speech reaching min_speech_samples suppresses the prompt and awaits transcript.
+    ctrl.arm_grace(start, grace);
+    ctrl.on_recording_progress(true, min_samples, min_samples);
+    assert!(!ctrl.poll_grace_expired(start + grace, false));
+    assert!(ctrl.take_awaiting_transcript());
+    assert!(!ctrl.take_awaiting_transcript());
 }
 
 #[test]
@@ -170,9 +227,9 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("hey_jarvis_v0.1.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("djar_vis.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("silero_vad.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("encoder_model.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_model.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_with_past_model.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("encoder_model_quantized.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_model_quantized.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_with_past_model_quantized.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx.json")));
     assert!(with_kokoro.iter().any(|s| s.dest.ends_with("model_quantized.onnx")));
@@ -200,6 +257,41 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     assert_eq!(missing.len(), 11);
     assert!(!missing.iter().any(|s| s.dest == vad_path));
     assert!(missing.iter().any(|s| s.dest == mel_path));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_whisper_onnx_paths_prefers_quantized_and_falls_back_to_fp32() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("jarvis-whisper-resolve-{nanos}"));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let fp32_enc = dir.join("encoder_model.onnx");
+    let fp32_dec = dir.join("decoder_model.onnx");
+    let fp32_past = dir.join("decoder_with_past_model.onnx");
+    let _ = std::fs::write(&fp32_enc, b"enc");
+    let _ = std::fs::write(&fp32_dec, b"dec");
+    let _ = std::fs::write(&fp32_past, b"past");
+
+    assert_eq!(
+        stt::resolve_whisper_onnx_paths(&dir),
+        (Some(fp32_enc), Some(fp32_dec), Some(fp32_past))
+    );
+
+    let q_enc = dir.join("encoder_model_quantized.onnx");
+    let q_dec = dir.join("decoder_model_quantized.onnx");
+    let q_past = dir.join("decoder_with_past_model_quantized.onnx");
+    let _ = std::fs::write(&q_enc, b"q-enc");
+    let _ = std::fs::write(&q_dec, b"q-dec");
+    let _ = std::fs::write(&q_past, b"q-past");
+
+    assert_eq!(
+        stt::resolve_whisper_onnx_paths(&dir),
+        (Some(q_enc), Some(q_dec), Some(q_past))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

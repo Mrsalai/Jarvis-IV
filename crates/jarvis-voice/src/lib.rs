@@ -338,7 +338,9 @@ fn process_voice_events(
             VoiceEvent::Wake { label, score_pct } => {
                 eprintln!("[JARVIS] Wake detected: {label} ({score_pct}%)");
             }
+            VoiceEvent::WakePrompt => {}
             VoiceEvent::Speaking(_) => {}
+            VoiceEvent::Listening(_) => {}
             VoiceEvent::BargeIn { label } => {
                 eprintln!("[JARVIS] Barge-in ({label})");
                 speech.0 = SentenceChunker::new(48);
@@ -452,7 +454,7 @@ fn drain_stream_deltas_for_tts(
             w.0.send(VoiceCommand::Speak(tail));
         }
         if let Some(w) = worker.as_ref() {
-            w.0.send(VoiceCommand::TurnFinished);
+            w.0.send(VoiceCommand::TurnFinished { expect_reply: false });
         }
     }
     *was_active = is_active;

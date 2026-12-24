@@ -210,22 +210,26 @@ pub fn build_download_specs(
         specs.push(ModelSpec {
             label: format!("Whisper ONNX Encoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
-            url: format!("https://huggingface.co/{onnx_repo}/resolve/main/onnx/encoder_model.onnx"),
-            dest: onnx_dir.join("encoder_model.onnx"),
+            url: format!(
+                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/encoder_model_quantized.onnx"
+            ),
+            dest: onnx_dir.join("encoder_model_quantized.onnx"),
         });
         specs.push(ModelSpec {
             label: format!("Whisper ONNX Decoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
-            url: format!("https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model.onnx"),
-            dest: onnx_dir.join("decoder_model.onnx"),
+            url: format!(
+                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_quantized.onnx"
+            ),
+            dest: onnx_dir.join("decoder_model_quantized.onnx"),
         });
         specs.push(ModelSpec {
             label: format!("Whisper ONNX KV-Cache Decoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
             url: format!(
-                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_with_past_model.onnx"
+                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_with_past_model_quantized.onnx"
             ),
-            dest: onnx_dir.join("decoder_with_past_model.onnx"),
+            dest: onnx_dir.join("decoder_with_past_model_quantized.onnx"),
         });
     } else {
         specs.push(ModelSpec {

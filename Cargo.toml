@@ -108,3 +108,7 @@ rig-ecs = { path = "vendor/rig-ecs", version = "0.47.2" }
 rig-http = { path = "vendor/rig-http", version = "0.47.2" }
 rig-memory = { path = "vendor/rig-memory", version = "0.47.2" }
 rig-reqwest = { path = "vendor/rig-reqwest", version = "0.47.2", default-features = false }
+
+# Patch iced_wgpu so Windows DX12 uses DirectComposition visuals (transparent windows).
+[patch.crates-io]
+iced_wgpu = { path = "vendor/iced_wgpu" }

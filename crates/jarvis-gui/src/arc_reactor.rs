@@ -5,7 +5,7 @@ use std::f32::consts::{PI, TAU};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke};
 use iced::{Color, Point, Rectangle, Renderer, Theme, mouse};
 
-use crate::theme::{AMBER, CYAN_CORE, CYAN_GLOW, GREEN_OK, RED_DANGER, SLATE_MUTED};
+use crate::theme::SLATE_MUTED;
 
 /// Visual state driving the Arc Reactor's color, rotation speed, and pulse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +14,7 @@ pub enum ReactorPhase {
     Listening,
     Thinking,
     Speaking,
+    Error,
     Muted,
     EmergencyStop,
 }
@@ -26,20 +27,33 @@ impl ReactorPhase {
             Self::Listening => "LISTENING",
             Self::Thinking => "THINKING",
             Self::Speaking => "SPEAKING",
+            Self::Error => "ERROR",
             Self::Muted => "MUTED",
             Self::EmergencyStop => "EMERGENCY STOP",
         }
     }
 
-    /// Primary ring/core color for this phase.
+    /// Primary holographic color for this phase (blue/green idle, yellow thinking, red error).
     pub fn accent_color(self) -> Color {
         match self {
-            Self::Standby => CYAN_CORE,
-            Self::Listening => GREEN_OK,
-            Self::Thinking => AMBER,
-            Self::Speaking => CYAN_GLOW,
+            Self::Standby => Color::from_rgb(0.13, 0.83, 0.93),
+            Self::Listening => Color::from_rgb(0.22, 0.88, 0.96),
+            Self::Thinking => Color::from_rgb(0.98, 0.80, 0.12),
+            Self::Speaking => Color::from_rgb(0.18, 0.85, 0.98),
+            Self::Error | Self::EmergencyStop => Color::from_rgb(0.95, 0.25, 0.25),
             Self::Muted => SLATE_MUTED,
-            Self::EmergencyStop => RED_DANGER,
+        }
+    }
+
+    /// Secondary complementary color used for the dual-tone neural mesh orb.
+    pub fn secondary_color(self) -> Color {
+        match self {
+            Self::Standby => Color::from_rgb(0.10, 0.82, 0.56),
+            Self::Listening => Color::from_rgb(0.20, 0.92, 0.54),
+            Self::Thinking => Color::from_rgb(0.96, 0.62, 0.04),
+            Self::Speaking => Color::from_rgb(0.16, 0.86, 0.68),
+            Self::Error | Self::EmergencyStop => Color::from_rgb(1.00, 0.44, 0.36),
+            Self::Muted => Color::from_rgb(0.32, 0.40, 0.50),
         }
     }
 
@@ -47,9 +61,10 @@ impl ReactorPhase {
     pub fn rotation_speed(self) -> f32 {
         match self {
             Self::Standby => 0.35,
-            Self::Listening => 1.10,
-            Self::Thinking => 1.90,
-            Self::Speaking => 1.45,
+            Self::Listening => 1.15,
+            Self::Thinking => 1.95,
+            Self::Speaking => 1.50,
+            Self::Error => 0.90,
             Self::Muted => 0.08,
             Self::EmergencyStop => 0.0,
         }

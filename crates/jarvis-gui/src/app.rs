@@ -1,14 +1,14 @@
 //! Main Iced 0.14 application state, tabs, update loop, and views.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{
     Space, button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable,
     slider, text, text_input,
 };
-use iced::window::{self, Level, Position};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Size, Subscription, Task, Theme, time};
+use iced::window::{self, Position};
+use iced::{Alignment, Background, Element, Length, Point, Size, Subscription, Task, Theme, time};
 use jarvis_desktop::CursorMode;
 use jarvis_desktop::desktop_control::{self, DesktopAuditEntry, WindowInfo};
 use jarvis_voice::audio::capture::list_input_devices;
@@ -23,9 +23,11 @@ use jarvis_voice::{
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 use crate::arc_reactor::{ReactorPhase, reactor_canvas};
 use crate::floating_hud::{
-    FloatingOrbCanvas, HudPlacement, ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH, load_hud_placement,
-    save_hud_placement,
+    FloatingOrbCanvas, HudPlacement, ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH,
+    configure_hud_window_native, hud_window_settings, load_hud_placement, save_hud_placement,
 };
+use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
+use crate::follow_up::reply_expects_follow_up;
 use crate::settings_io::{
     JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, detected_provider_env_keys,
     format_csv_list, is_jarvis_configured, load_gui_config, parse_csv_list, provider_preset,
@@ -37,6 +39,7 @@ use crate::theme::{
     primary_button, sidebar_style,
 };
 use crate::tray::{TrayEvent, TrayHandle};
+use crate::wake_reply::{WakeGreeter, is_sleep_phrase};
 use crate::wizard::{
     COMPUTE_DEVICES, CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES, WizardStep,
     compute_device_label, cursor_mode_label, parse_compute_device, parse_cursor_mode, view_wizard,
@@ -126,6 +129,7 @@ pub enum Message {
     HudToggleControls,
     HudHoverChanged(bool),
     WindowOpened(window::Id),
+    WindowRawId(window::Id, u64),
     WindowCloseRequested(window::Id),
     WindowMoved(window::Id, Point),
     WindowClosed(window::Id),
@@ -172,6 +176,7 @@ pub enum Message {
     UrlDenylistChanged(String),
     CustomPromptChanged(String),
     DefaultModelChanged(String),
+    HudAutoHideSecondsChanged(f32),
     SaveSettings,
     StartVoice,
     StopVoice,
@@ -240,10 +245,15 @@ pub struct JarvisGuiApp {
     settings_section: SettingsSection,
     wizard_step: WizardStep,
     hud_window: Option<window::Id>,
+    hud_visible: bool,
+    hud_position: Option<Point>,
     control_window: Option<window::Id>,
     tray: Option<TrayHandle>,
     hud_presence: f32,
-    hud_voice_level: f32,
+    orb_anim: OrbAnimState,
+    orb_time: f32,
+    last_frame: Instant,
+    hud_last_activity: Instant,
     hud_hovered: bool,
     hud_controls_pinned: bool,
     hud_status_text: String,
@@ -262,6 +272,7 @@ pub struct JarvisGuiApp {
     pending_ask: Option<(String, String)>,
     speech_chunker: SentenceChunker,
     streaming_reply_idx: Option<usize>,
+    turn_reply_text: String,
     input_devices: Vec<String>,
     output_devices: Vec<String>,
     open_windows: Vec<WindowInfo>,
@@ -277,6 +288,7 @@ pub struct JarvisGuiApp {
     url_denylist_text: String,
     custom_prompt_text: String,
     default_model_text: String,
+    wake_greeter: WakeGreeter,
 }
 
 impl JarvisGuiApp {
@@ -319,23 +331,23 @@ impl JarvisGuiApp {
         let llm_api_key_text = config.llm.api_key.clone();
         let llm_base_url_text = config.llm.base_url.clone();
 
-        let (open_hud, open_control, active_tab) = match mode {
+        let (open_hud, hud_visible_init, open_control, active_tab) = match mode {
             LaunchMode::Auto => {
                 if configured {
-                    (false, false, Tab::Dashboard)
+                    (true, false, false, Tab::Dashboard)
                 } else {
-                    (false, true, Tab::Wizard)
+                    (false, false, true, Tab::Wizard)
                 }
             }
             LaunchMode::ControlCenter => {
                 if configured {
-                    (false, true, Tab::Dashboard)
+                    (true, false, true, Tab::Dashboard)
                 } else {
-                    (false, true, Tab::Wizard)
+                    (false, false, true, Tab::Wizard)
                 }
             }
-            LaunchMode::SetupWizard => (false, true, Tab::Wizard),
-            LaunchMode::HudOnly => (true, false, Tab::Dashboard),
+            LaunchMode::SetupWizard => (false, false, true, Tab::Wizard),
+            LaunchMode::HudOnly => (true, true, false, Tab::Dashboard),
         };
 
         let mut logs = vec![format!(
@@ -362,12 +374,14 @@ impl JarvisGuiApp {
             (None, Task::none())
         };
 
+        warm_up_orb();
         let (hud_window, hud_task) = if open_hud {
-            let (id, task) = open_hud_window(&home);
+            let (id, task) = open_hud_window(&home, hud_visible_init);
             (Some(id), task.map(Message::WindowOpened))
         } else {
             (None, Task::none())
         };
+        let hud_position = load_hud_placement(&home).point();
 
         let mut app = Self {
             home,
@@ -378,10 +392,15 @@ impl JarvisGuiApp {
             settings_section: SettingsSection::LlmProvider,
             wizard_step: WizardStep::Welcome,
             hud_window,
+            hud_visible: hud_visible_init,
+            hud_position,
             control_window,
             tray,
             hud_presence: 0.0,
-            hud_voice_level: 0.2,
+            orb_anim: OrbAnimState::new(ReactorPhase::Standby),
+            orb_time: 0.0,
+            last_frame: Instant::now(),
+            hud_last_activity: Instant::now(),
             hud_hovered: false,
             hud_controls_pinned: false,
             hud_status_text: "Say \"Hey Jarvis\"".to_owned(),
@@ -400,6 +419,7 @@ impl JarvisGuiApp {
             pending_ask: None,
             speech_chunker: SentenceChunker::new(48),
             streaming_reply_idx: None,
+            turn_reply_text: String::new(),
             input_devices,
             output_devices,
             open_windows,
@@ -418,6 +438,7 @@ impl JarvisGuiApp {
             url_denylist_text,
             custom_prompt_text,
             default_model_text,
+            wake_greeter: WakeGreeter::new(),
         };
 
         if (configured && app.model_health.all_required_present())
@@ -459,23 +480,53 @@ impl JarvisGuiApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
-                let dt = 0.016f32;
+                let now = Instant::now();
+                let dt = now
+                    .duration_since(self.last_frame)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1);
+                self.last_frame = now;
                 self.reactor_angle =
                     (self.reactor_angle + dt * self.reactor_phase.rotation_speed()) % std::f32::consts::TAU;
                 self.reactor_pulse = (self.reactor_pulse + dt * 2.6) % std::f32::consts::TAU;
-                if self.hud_window.is_some() {
-                    self.hud_presence = (self.hud_presence + dt * 2.4).min(1.0);
-                    let target_level = match self.reactor_phase {
-                        ReactorPhase::Speaking => 0.48 + 0.32 * (self.reactor_pulse * 2.3).sin().abs(),
-                        ReactorPhase::Listening => 0.35 + 0.22 * (self.reactor_pulse * 1.7).sin().abs(),
-                        _ => 0.0,
-                    };
-                    self.hud_voice_level += (target_level - self.hud_voice_level) * 0.16;
+                if self.hud_visible {
+                    self.hud_presence = (self.hud_presence + dt / 0.26).min(1.0);
                 }
-                self.poll_voice_events();
+                self.orb_time += dt;
+                let in_level = self
+                    .voice_worker
+                    .as_ref()
+                    .map_or(0.0, VoiceHandle::input_level);
+                let out_level = self
+                    .voice_worker
+                    .as_ref()
+                    .map_or(0.0, VoiceHandle::output_level);
+                self.orb_anim
+                    .update(dt, self.reactor_phase, in_level, out_level);
+                let voice_task = self.poll_voice_events();
                 self.poll_agent_events();
                 self.poll_model_transfer_events();
-                return self.poll_tray_events();
+                let tray_task = self.poll_tray_events();
+                let mut tasks = vec![voice_task, tray_task];
+                if self.hud_visible && self.config.hud.auto_hide_seconds > 0 {
+                    let active = matches!(
+                        self.reactor_phase,
+                        ReactorPhase::Listening | ReactorPhase::Thinking | ReactorPhase::Speaking
+                    ) || self.emergency_stop
+                        || self.pending_ask.is_some()
+                        || self
+                            .voice_worker
+                            .as_ref()
+                            .is_some_and(VoiceHandle::is_speaking);
+                    if active {
+                        self.hud_last_activity = now;
+                    } else if now.duration_since(self.hud_last_activity)
+                        >= Duration::from_secs(self.config.hud.auto_hide_seconds)
+                    {
+                        tasks.push(self.hide_hud_window());
+                    }
+                }
+                return Task::batch(tasks);
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
@@ -497,11 +548,10 @@ impl JarvisGuiApp {
                 return self.toggle_hud_window();
             }
             Message::CloseHud => {
-                if let Some(id) = self.hud_window.take() {
-                    return window::close(id);
-                }
+                return self.hide_hud_window();
             }
             Message::HudStartDrag => {
+                self.hud_last_activity = Instant::now();
                 if let Some(id) = self.hud_window {
                     return window::drag(id);
                 }
@@ -512,10 +562,23 @@ impl JarvisGuiApp {
             Message::HudHoverChanged(hovered) => {
                 self.hud_hovered = hovered;
             }
-            Message::WindowOpened(_) => {}
+            Message::WindowOpened(id) => {
+                if self.hud_window == Some(id) {
+                    return window::raw_id::<Message>(id)
+                        .map(move |raw| Message::WindowRawId(id, raw));
+                }
+            }
+            Message::WindowRawId(id, raw_id) => {
+                if self.hud_window == Some(id) {
+                    configure_hud_window_native(raw_id);
+                }
+            }
             Message::WindowCloseRequested(id) => {
                 if self.hud_window == Some(id) {
-                    self.hud_window = None;
+                    if self.hud_visible {
+                        return self.hide_hud_window();
+                    }
+                    return Task::none();
                 } else if self.control_window == Some(id) {
                     self.control_window = None;
                 }
@@ -523,6 +586,8 @@ impl JarvisGuiApp {
             }
             Message::WindowMoved(id, pos) => {
                 if self.hud_window == Some(id) {
+                    self.hud_last_activity = Instant::now();
+                    self.hud_position = Some(pos);
                     let _ = save_hud_placement(
                         &self.home,
                         HudPlacement {
@@ -534,12 +599,15 @@ impl JarvisGuiApp {
             }
             Message::WindowClosed(id) => {
                 if self.hud_window == Some(id) {
+                    self.persist_hud_position();
                     self.hud_window = None;
+                    self.hud_visible = false;
                 } else if self.control_window == Some(id) {
                     self.control_window = None;
                 }
             }
             Message::QuitApp => {
+                self.persist_hud_position();
                 if let Some(mut agent) = self.agent_bridge.take() {
                     agent.shutdown();
                 }
@@ -844,6 +912,10 @@ impl JarvisGuiApp {
                     Some(trimmed.to_owned())
                 };
             }
+            Message::HudAutoHideSecondsChanged(seconds) => {
+                self.config.hud.auto_hide_seconds =
+                    seconds.round().clamp(0.0, 3600.0) as u64;
+            }
             Message::SaveSettings => {
                 self.sync_text_fields_into_config();
                 match save_gui_config(&self.home, &self.config) {
@@ -997,119 +1069,17 @@ impl JarvisGuiApp {
 
     fn view_hud(&self) -> Element<'_, Message> {
         let orb = canvas::Canvas::new(FloatingOrbCanvas {
-            phase: self.reactor_phase,
-            angle: self.reactor_angle,
-            pulse: self.reactor_pulse,
+            anim: self.orb_anim,
+            time: self.orb_time,
             presence: self.hud_presence,
-            voice_level: self.hud_voice_level,
+            appearing: true,
         })
         .width(ORB_VIEWPORT_WIDTH)
-        .height(176.0);
+        .height(ORB_VIEWPORT_HEIGHT);
 
-        let interactive_orb = mouse_area(orb)
+        mouse_area(orb)
             .on_press(Message::HudStartDrag)
             .on_double_click(Message::OpenControlCenter)
-            .on_right_press(Message::HudToggleControls);
-
-        let accent = self.reactor_phase.accent_color();
-        let show_controls = self.hud_hovered || self.hud_controls_pinned || self.emergency_stop;
-
-        let pill: Element<'_, Message> = container(
-            text(&self.hud_status_text)
-                .size(11)
-                .color(if self.emergency_stop {
-                    RED_DANGER
-                } else {
-                    accent
-                }),
-        )
-        .padding([3, 10])
-        .style(badge_style(if self.emergency_stop {
-            RED_DANGER
-        } else {
-            accent
-        }))
-        .into();
-
-        let footer: Element<'_, Message> = if let Some((ask_title, _)) = &self.pending_ask {
-            column![
-                container(text(truncate_label(ask_title, 26)).size(10).color(TEXT_PRIMARY))
-                    .padding([3, 8])
-                    .style(badge_style(AMBER)),
-                row![
-                    button(text("Allow").size(10))
-                        .on_press(Message::AnswerAsk(true))
-                        .padding([3, 10])
-                        .style(primary_button),
-                    button(text("Deny").size(10))
-                        .on_press(Message::AnswerAsk(false))
-                        .padding([3, 10])
-                        .style(danger_button),
-                ]
-                .spacing(6),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-        } else if show_controls {
-            let muted = self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted);
-            column![
-                pill,
-                container(
-                    row![
-                        button(text("Mic").size(10))
-                            .on_press(Message::ListenNow)
-                            .padding([3, 6])
-                            .style(primary_button),
-                        button(text(if muted { "Unm" } else { "Mute" }).size(10))
-                            .on_press(Message::ToggleMute)
-                            .padding([3, 6])
-                            .style(ghost_button),
-                        button(text("GUI").size(10))
-                            .on_press(Message::OpenControlCenter)
-                            .padding([3, 6])
-                            .style(ghost_button),
-                        button(text("!").size(10))
-                            .on_press(Message::ToggleEmergencyStop)
-                            .padding([3, 6])
-                            .style(danger_button),
-                        button(text("x").size(10))
-                            .on_press(Message::CloseHud)
-                            .padding([3, 6])
-                            .style(ghost_button),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 6])
-                .style(|_theme: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.03, 0.05, 0.09, 0.80))),
-                    border: Border {
-                        color: Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.35),
-                        width: 1.0,
-                        radius: 999.0.into(),
-                    },
-                    text_color: Some(TEXT_PRIMARY),
-                    ..container::Style::default()
-                }),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            column![Space::new().height(4), pill]
-                .align_x(Alignment::Center)
-                .into()
-        };
-
-        let root = column![interactive_orb, footer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center);
-
-        mouse_area(root)
-            .on_enter(Message::HudHoverChanged(true))
-            .on_exit(Message::HudHoverChanged(false))
             .into()
     }
 
@@ -1117,7 +1087,7 @@ impl JarvisGuiApp {
     pub fn view(&self) -> Element<'_, Message> {
         let phase_color = self.reactor_phase.accent_color();
         let voice_running = self.voice_worker.is_some();
-        let hud_open = self.hud_window.is_some();
+        let hud_open = self.hud_visible;
 
         let header = container(
             row![
@@ -1989,7 +1959,8 @@ impl JarvisGuiApp {
     }
 
     fn view_settings_tray_portable(&self) -> Element<'_, Message> {
-        let hud_open = self.hud_window.is_some();
+        let hud_open = self.hud_visible;
+        let auto_hide = self.config.hud.auto_hide_seconds;
         let path_row = |label: &'static str, path: String| {
             row![
                 text(label).size(12).color(TEXT_MUTED).width(140),
@@ -2024,6 +1995,36 @@ impl JarvisGuiApp {
                         .style(danger_button),
                 ]
                 .spacing(10),
+                container(
+                    column![
+                        text("Floating HUD").size(14).color(CYAN_CORE),
+                        text(format!(
+                            "Auto-hide HUD after {}s of inactivity (0 = never)",
+                            auto_hide
+                        ))
+                        .size(12)
+                        .color(TEXT_MUTED),
+                        row![
+                            slider(
+                                0.0..=120.0,
+                                auto_hide as f32,
+                                Message::HudAutoHideSecondsChanged,
+                            )
+                            .step(1.0_f32)
+                            .width(Length::Fill),
+                            button(text("Save Settings").size(13))
+                                .on_press(Message::SaveSettings)
+                                .padding([8, 16])
+                                .style(primary_button),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(8),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(elevated_style),
                 container(
                     column![
                         path_row("Config file", self.home.settings().display().to_string()),
@@ -2086,13 +2087,74 @@ impl JarvisGuiApp {
     }
 
     fn toggle_hud_window(&mut self) -> Task<Message> {
-        if let Some(id) = self.hud_window.take() {
-            window::close(id)
+        if self.hud_visible {
+            self.hide_hud_window()
         } else {
-            let (id, task) = open_hud_window(&self.home);
-            self.hud_window = Some(id);
+            self.show_hud_window()
+        }
+    }
+
+    fn show_hud_window(&mut self) -> Task<Message> {
+        if self.hud_visible {
+            return Task::none();
+        }
+        if let Some(id) = self.hud_window {
+            self.hud_visible = true;
             self.hud_presence = 0.0;
-            task.map(Message::WindowOpened)
+            self.hud_last_activity = Instant::now();
+            self.hud_position = load_hud_placement(&self.home).point();
+            return window::set_mode(id, window::Mode::Windowed);
+        }
+        let (id, task) = open_hud_window(&self.home, true);
+        self.hud_window = Some(id);
+        self.hud_visible = true;
+        self.hud_position = load_hud_placement(&self.home).point();
+        self.hud_presence = 0.0;
+        self.hud_last_activity = Instant::now();
+        task.map(Message::WindowOpened)
+    }
+
+    fn hide_hud_window(&mut self) -> Task<Message> {
+        self.persist_hud_position();
+        if !self.hud_visible {
+            return Task::none();
+        }
+        self.hud_visible = false;
+        if let Some(id) = self.hud_window {
+            return window::set_mode(id, window::Mode::Hidden);
+        }
+        Task::none()
+    }
+
+    /// Opens the Floating HUD at its persisted position when it is not already
+    /// visible, returning any window-open task to the runtime.
+    fn ensure_hud_open(&mut self) -> Task<Message> {
+        self.show_hud_window()
+    }
+
+    /// Speaks a randomized wake-word acknowledgement and arms follow-up
+    /// listening once playback finishes.
+    fn greet_wake(&mut self) {
+        let reply = self.wake_greeter.next_reply();
+        self.hud_status_text = truncate_label(reply, 22);
+        self.push_log(format!("J.A.R.V.I.S.: {reply}"));
+        if let Some(worker) = &self.voice_worker {
+            worker.send(VoiceCommand::Speak(reply.to_owned()));
+            worker.send(VoiceCommand::TurnFinished {
+                expect_reply: true,
+            });
+        }
+    }
+
+    fn persist_hud_position(&self) {
+        if let Some(pos) = self.hud_position {
+            let _ = save_hud_placement(
+                &self.home,
+                HudPlacement {
+                    x: Some(pos.x),
+                    y: Some(pos.y),
+                },
+            );
         }
     }
 
@@ -2289,29 +2351,60 @@ impl JarvisGuiApp {
         }
     }
 
-    fn poll_voice_events(&mut self) {
+    fn poll_voice_events(&mut self) -> Task<Message> {
         let events = match &self.voice_worker {
             Some(worker) => worker.drain_events(),
-            None => return,
+            None => return Task::none(),
         };
+        let mut tasks = Vec::new();
         for event in events {
             match event {
                 VoiceEvent::Status(msg) => self.push_log(msg),
                 VoiceEvent::Warning(msg) => self.push_log(format!("WARN: {msg}")),
                 VoiceEvent::Wake { label, score_pct } => {
                     self.reactor_phase = ReactorPhase::Listening;
+                    self.hud_last_activity = Instant::now();
                     self.push_log(format!("Wake: {label} ({score_pct}%)"));
+                    tasks.push(self.ensure_hud_open());
+                }
+                VoiceEvent::WakePrompt => {
+                    self.hud_last_activity = Instant::now();
+                    tasks.push(self.ensure_hud_open());
+                    self.greet_wake();
                 }
                 VoiceEvent::BargeIn { label } => {
                     self.reactor_phase = ReactorPhase::Listening;
+                    self.hud_last_activity = Instant::now();
                     self.speech_chunker = SentenceChunker::new(48);
                     self.streaming_reply_idx = None;
+                    self.turn_reply_text.clear();
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
                     self.push_log(format!("Barge-in: {label}"));
+                    tasks.push(self.ensure_hud_open());
                 }
                 VoiceEvent::Utterance(text) => {
+                    self.hud_last_activity = Instant::now();
+                    if is_sleep_phrase(&text) {
+                        self.push_log(format!("Sleep word detected: {text}"));
+                        self.speech_chunker = SentenceChunker::new(48);
+                        self.streaming_reply_idx = None;
+                        self.turn_reply_text.clear();
+                        self.pending_ask = None;
+                        if let Some(agent) = &self.agent_bridge {
+                            agent.send(AgentCommand::StopTurn);
+                        }
+                        if let Some(worker) = &self.voice_worker {
+                            worker.send(VoiceCommand::StopSpeaking);
+                        }
+                        if !self.emergency_stop {
+                            self.reactor_phase = ReactorPhase::Standby;
+                            self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                        }
+                        tasks.push(self.hide_hud_window());
+                        continue;
+                    }
                     if self.pending_ask.is_some()
                         && let Some(allow) = parse_voice_approval(&text)
                     {
@@ -2325,21 +2418,41 @@ impl JarvisGuiApp {
                     self.submit_user_message(text);
                 }
                 VoiceEvent::Speaking(speaking) => {
+                    self.hud_last_activity = Instant::now();
                     if !self.emergency_stop {
                         self.reactor_phase = if speaking {
                             ReactorPhase::Speaking
                         } else {
                             ReactorPhase::Standby
                         };
+                        self.hud_status_text = if speaking {
+                            "Speaking...".to_owned()
+                        } else {
+                            "Say \"Hey Jarvis\"".to_owned()
+                        };
                     }
+                }
+                VoiceEvent::Listening(listening) => {
+                    if !self.emergency_stop {
+                        if listening {
+                            self.reactor_phase = ReactorPhase::Listening;
+                            self.hud_status_text = "Listening...".to_owned();
+                        } else if self.reactor_phase == ReactorPhase::Listening {
+                            self.reactor_phase = ReactorPhase::Standby;
+                            self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                        }
+                    }
+                    self.hud_last_activity = Instant::now();
                 }
             }
         }
+        Task::batch(tasks)
     }
 
     fn submit_user_message(&mut self, text: String) {
         self.transcript.push(("You".to_owned(), text.clone()));
         self.streaming_reply_idx = None;
+        self.turn_reply_text.clear();
         self.speech_chunker = SentenceChunker::new(48);
         if let Some(agent) = &self.agent_bridge {
             self.reactor_phase = ReactorPhase::Thinking;
@@ -2367,6 +2480,7 @@ impl JarvisGuiApp {
                 }
                 AgentEvent::Status(msg) => self.push_log(msg),
                 AgentEvent::TextDelta(delta) => {
+                    self.turn_reply_text.push_str(&delta);
                     if let Some(idx) = self.streaming_reply_idx
                         && let Some((_, buf)) = self.transcript.get_mut(idx)
                     {
@@ -2384,13 +2498,15 @@ impl JarvisGuiApp {
                     }
                 }
                 AgentEvent::TurnFinished => {
+                    let expect_reply = reply_expects_follow_up(&self.turn_reply_text);
+                    self.turn_reply_text.clear();
                     if let Some(tail) = self.speech_chunker.flush()
                         && let Some(worker) = &self.voice_worker
                     {
                         worker.send(VoiceCommand::Speak(tail));
                     }
                     if let Some(worker) = &self.voice_worker {
-                        worker.send(VoiceCommand::TurnFinished);
+                        worker.send(VoiceCommand::TurnFinished { expect_reply });
                     }
                     if !self.emergency_stop {
                         self.reactor_phase = ReactorPhase::Standby;
@@ -2402,7 +2518,9 @@ impl JarvisGuiApp {
                         worker.send(VoiceCommand::Speak(format!(
                             "{title}. Say yes to allow or no to deny."
                         )));
-                        worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                        worker.send(VoiceCommand::TurnFinished {
+                            expect_reply: true,
+                        });
                     }
                 }
                 AgentEvent::AskCleared => {
@@ -2411,6 +2529,10 @@ impl JarvisGuiApp {
                 AgentEvent::Error(err) => {
                     self.push_log(format!("AGENT ERROR: {err}"));
                     self.llm_error = Some(err.clone());
+                    if !self.emergency_stop {
+                        self.reactor_phase = ReactorPhase::Error;
+                        self.hud_status_text = truncate_label(&err, 22);
+                    }
                     self.status_banner = Some((false, err));
                 }
             }
@@ -2449,19 +2571,10 @@ fn open_control_window() -> (window::Id, Task<window::Id>) {
     })
 }
 
-fn open_hud_window(home: &PortableHome) -> (window::Id, Task<window::Id>) {
+fn open_hud_window(home: &PortableHome, visible: bool) -> (window::Id, Task<window::Id>) {
     let saved = load_hud_placement(home);
     let position = saved.point().map_or(Position::Centered, Position::Specific);
-    window::open(window::Settings {
-        size: Size::new(ORB_VIEWPORT_WIDTH, ORB_VIEWPORT_HEIGHT),
-        position,
-        decorations: false,
-        transparent: true,
-        resizable: false,
-        level: Level::AlwaysOnTop,
-        exit_on_close_request: false,
-        ..window::Settings::default()
-    })
+    window::open(hud_window_settings(position, visible))
 }
 
 fn truncate_label(input: &str, max_chars: usize) -> String {

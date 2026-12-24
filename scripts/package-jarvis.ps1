@@ -186,6 +186,9 @@ url_denylist = []
 
 [jarvis_persona]
 voice_concise = true
+
+[jarvis_hud]
+auto_hide_seconds = 10
 "@
     Set-Content -Path $SettingsPath -Value $DefaultSettings -Encoding UTF8
 }

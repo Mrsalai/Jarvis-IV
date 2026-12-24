@@ -4,14 +4,13 @@
 //! breathing speaking scale, draggable frameless viewport, persisted
 //! `hud_state.toml` placement, hover quick-actions) on Iced 0.14.
 
-use std::f32::consts::{PI, TAU};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use iced::widget::canvas::{self, Frame, Geometry, Path, Program, Stroke};
-use iced::widget::{Space, button, column, container, mouse_area, row, text};
+use iced::widget::canvas::{self, Frame, Geometry, Program};
+use iced::widget::mouse_area;
 use iced::window::{self, Level, Position};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, mouse, time};
+use iced::{Color, Element, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, mouse, time};
 use jarvis_desktop::desktop_control;
 use jarvis_voice::worker::spawn_voice_worker;
 use jarvis_voice::{
@@ -21,20 +20,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 use crate::arc_reactor::ReactorPhase;
+use crate::floating_orb::{OrbAnimState, draw_floating_orb, warm_up as warm_up_orb};
+use crate::follow_up::reply_expects_follow_up;
 use crate::settings_io::{JarvisGuiConfig, PortableHome, load_gui_config};
-use crate::theme::{CYAN_CORE, GREEN_OK, RED_DANGER, TEXT_MUTED, TEXT_PRIMARY, badge_style, danger_button, ghost_button, primary_button};
+use crate::theme::TEXT_PRIMARY;
+use crate::wake_reply::{WakeGreeter, is_sleep_phrase};
 
-/// Compact frameless viewport width (logical px).
-pub const ORB_VIEWPORT_WIDTH: f32 = 210.0;
-/// Compact frameless viewport height (logical px) leaving room for hover controls.
-pub const ORB_VIEWPORT_HEIGHT: f32 = 248.0;
+/// Compact frameless viewport width (logical px), matching the original floating orb.
+pub const ORB_VIEWPORT_WIDTH: f32 = 180.0;
+/// Compact frameless viewport height (logical px), matching the original floating orb.
+pub const ORB_VIEWPORT_HEIGHT: f32 = 180.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
-pub const ORB_RADIUS_FRACTION: f32 = 0.34;
+pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 
 /// Uniform 360-degree radial scale factor while listening or speaking.
+/// Every phase rests at the same baseline size (1.0) so the orb never changes
+/// size merely from switching states; sound then expands it more strongly.
 pub fn speaking_scale_factor(phase: ReactorPhase, voice_level: f32) -> f32 {
     if matches!(phase, ReactorPhase::Speaking | ReactorPhase::Listening) {
-        0.82 + 0.36 * voice_level.clamp(0.0, 1.0)
+        1.0 + 0.30 * voice_level.clamp(0.0, 1.0)
     } else {
         1.0
     }
@@ -108,10 +112,70 @@ pub fn save_hud_placement(home: &PortableHome, placement: HudPlacement) -> Resul
         .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
+/// Builds the frameless, transparent, taskbar-free floating HUD window settings.
+pub fn hud_window_settings(position: Position, visible: bool) -> window::Settings {
+    let mut settings = window::Settings {
+        size: Size::new(ORB_VIEWPORT_WIDTH, ORB_VIEWPORT_HEIGHT),
+        position,
+        visible,
+        decorations: false,
+        transparent: true,
+        resizable: false,
+        level: Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        settings.platform_specific = window::settings::PlatformSpecific {
+            drag_and_drop: false,
+            skip_taskbar: true,
+            undecorated_shadow: false,
+            corner_preference: window::settings::platform::CornerPreference::DoNotRound,
+        };
+    }
+    settings
+}
+
+/// Hides the HUD from the Windows taskbar and Alt+Tab switcher.
+pub(crate) fn configure_hud_window_native(raw_id: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
+        };
+        let hwnd = raw_id as HWND;
+        // SAFETY: `raw_id` is the live HWND reported by the Iced/winit window.
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_style = (ex_style & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw_id;
+    }
+}
+
 /// Messages driving the floating HUD viewport.
 #[derive(Debug, Clone)]
 pub enum HudMessage {
     Tick,
+    WindowOpened(window::Id),
+    ConfigureWindow(u64),
     StartDrag,
     ListenNow,
     ToggleMute,
@@ -133,15 +197,20 @@ pub struct FloatingHudApp {
     agent_bridge: Option<AgentHandle>,
     pending_ask: Option<String>,
     speech_chunker: SentenceChunker,
+    turn_reply_text: String,
     phase: ReactorPhase,
-    angle: f32,
-    pulse: f32,
+    anim: OrbAnimState,
+    time: f32,
+    last_frame: Instant,
     presence: f32,
-    voice_level: f32,
+    visible: bool,
+    last_activity: Instant,
     hovered: bool,
     controls_pinned: bool,
     emergency_stop: bool,
     status_text: String,
+    wake_greeter: WakeGreeter,
+    last_position: Option<Point>,
 }
 
 impl FloatingHudApp {
@@ -159,6 +228,8 @@ impl FloatingHudApp {
             };
 
         let agent_bridge = spawn_agent_bridge(home.clone()).ok();
+        let last_position = load_hud_placement(&home).point();
+        warm_up_orb();
 
         let app = Self {
             home,
@@ -167,15 +238,20 @@ impl FloatingHudApp {
             agent_bridge,
             pending_ask: None,
             speech_chunker: SentenceChunker::new(48),
+            turn_reply_text: String::new(),
             phase: ReactorPhase::Standby,
-            angle: 0.0,
-            pulse: 0.0,
+            anim: OrbAnimState::new(ReactorPhase::Standby),
+            time: 0.0,
+            last_frame: Instant::now(),
             presence: 0.0,
-            voice_level: 0.25,
+            visible: true,
+            last_activity: Instant::now(),
             hovered: false,
             controls_pinned: false,
             emergency_stop: desktop_control::emergency_stop_requested(),
             status_text,
+            wake_greeter: WakeGreeter::new(),
+            last_position,
         };
         (app, Task::none())
     }
@@ -190,28 +266,69 @@ impl FloatingHudApp {
             window::Event::Moved(pos) => Some(HudMessage::Moved(pos)),
             _ => None,
         });
-        Subscription::batch([tick, moves])
+        let opened = window::open_events().map(HudMessage::WindowOpened);
+        Subscription::batch([tick, moves, opened])
     }
 
     pub fn update(&mut self, message: HudMessage) -> Task<HudMessage> {
         match message {
             HudMessage::Tick => {
-                let dt = 0.016f32;
-                self.presence = (self.presence + dt * 2.4).min(1.0);
-                self.angle = (self.angle + dt * self.phase.rotation_speed()) % TAU;
-                self.pulse = (self.pulse + dt * 3.0) % TAU;
-                // Smooth synthetic breathing level while speaking/listening.
-                let target_level = match self.phase {
-                    ReactorPhase::Speaking => 0.48 + 0.32 * (self.pulse * 2.3).sin().abs(),
-                    ReactorPhase::Listening => 0.35 + 0.22 * (self.pulse * 1.7).sin().abs(),
-                    _ => 0.0,
-                };
-                self.voice_level += (target_level - self.voice_level) * 0.16;
-                self.poll_voice_events();
+                let now = Instant::now();
+                let dt = now
+                    .duration_since(self.last_frame)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.1);
+                self.last_frame = now;
+                self.time += dt;
+                self.presence = (self.presence + dt / 0.26).min(1.0);
+                let in_level = self
+                    .voice_worker
+                    .as_ref()
+                    .map_or(0.0, VoiceHandle::input_level);
+                let out_level = self
+                    .voice_worker
+                    .as_ref()
+                    .map_or(0.0, VoiceHandle::output_level);
+                self.anim.update(dt, self.phase, in_level, out_level);
+                let mut tasks = vec![self.poll_voice_events()];
                 self.poll_agent_events();
+                let active = matches!(
+                    self.phase,
+                    ReactorPhase::Listening | ReactorPhase::Thinking | ReactorPhase::Speaking
+                ) || self.emergency_stop
+                    || self.pending_ask.is_some()
+                    || self
+                        .voice_worker
+                        .as_ref()
+                        .is_some_and(VoiceHandle::is_speaking);
+                if active {
+                    self.last_activity = now;
+                }
+                if self.visible
+                    && self.config.hud.auto_hide_seconds > 0
+                    && !active
+                    && now.duration_since(self.last_activity)
+                        >= Duration::from_secs(self.config.hud.auto_hide_seconds)
+                {
+                    self.visible = false;
+                    tasks.push(window::oldest().and_then(|id| {
+                        window::set_mode(id, window::Mode::Hidden)
+                    }));
+                }
+                return Task::batch(tasks);
             }
-            HudMessage::StartDrag => return window::oldest().and_then(window::drag),
+            HudMessage::WindowOpened(id) => {
+                return window::raw_id::<HudMessage>(id).map(HudMessage::ConfigureWindow);
+            }
+            HudMessage::ConfigureWindow(raw_id) => {
+                configure_hud_window_native(raw_id);
+            }
+            HudMessage::StartDrag => {
+                self.last_activity = Instant::now();
+                return window::oldest().and_then(window::drag);
+            }
             HudMessage::ListenNow => {
+                self.last_activity = Instant::now();
                 if let Some(worker) = &self.voice_worker {
                     worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
                     self.phase = ReactorPhase::Listening;
@@ -277,6 +394,7 @@ impl FloatingHudApp {
                 self.hovered = hovered;
             }
             HudMessage::Moved(pos) => {
+                self.last_position = Some(pos);
                 let _ = save_hud_placement(
                     &self.home,
                     HudPlacement {
@@ -286,6 +404,15 @@ impl FloatingHudApp {
                 );
             }
             HudMessage::Close => {
+                if let Some(pos) = self.last_position {
+                    let _ = save_hud_placement(
+                        &self.home,
+                        HudPlacement {
+                            x: Some(pos.x),
+                            y: Some(pos.y),
+                        },
+                    );
+                }
                 if let Some(mut agent) = self.agent_bridge.take() {
                     agent.shutdown();
                 }
@@ -300,144 +427,94 @@ impl FloatingHudApp {
 
     pub fn view(&self) -> Element<'_, HudMessage> {
         let orb = canvas::Canvas::new(FloatingOrbCanvas {
-            phase: self.phase,
-            angle: self.angle,
-            pulse: self.pulse,
+            anim: self.anim,
+            time: self.time,
             presence: self.presence,
-            voice_level: self.voice_level,
+            appearing: true,
         })
         .width(ORB_VIEWPORT_WIDTH)
-        .height(176.0);
+        .height(ORB_VIEWPORT_HEIGHT);
 
-        let interactive_orb = mouse_area(orb)
+        mouse_area(orb)
             .on_press(HudMessage::StartDrag)
             .on_double_click(HudMessage::ListenNow)
-            .on_right_press(HudMessage::ToggleControls);
-
-        let accent = self.phase.accent_color();
-        let show_controls = self.hovered || self.controls_pinned || self.emergency_stop;
-
-        let pill: Element<'_, HudMessage> = container(
-            text(&self.status_text).size(11).color(if self.emergency_stop {
-                RED_DANGER
-            } else {
-                accent
-            }),
-        )
-        .padding([3, 10])
-        .style(badge_style(if self.emergency_stop {
-            RED_DANGER
-        } else {
-            accent
-        }))
-        .into();
-
-        let footer: Element<'_, HudMessage> = if let Some(ask_title) = &self.pending_ask {
-            column![
-                container(text(truncate_pill(ask_title, 26)).size(10).color(TEXT_PRIMARY))
-                    .padding([3, 8])
-                    .style(badge_style(crate::theme::AMBER)),
-                row![
-                    button(text("Allow").size(10))
-                        .on_press(HudMessage::AnswerAsk(true))
-                        .padding([3, 10])
-                        .style(primary_button),
-                    button(text("Deny").size(10))
-                        .on_press(HudMessage::AnswerAsk(false))
-                        .padding([3, 10])
-                        .style(danger_button),
-                ]
-                .spacing(6),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-        } else if show_controls {
-            let muted = self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted);
-            column![
-                pill,
-                container(
-                    row![
-                        button(text("Mic").size(10))
-                            .on_press(HudMessage::ListenNow)
-                            .padding([3, 7])
-                            .style(primary_button),
-                        button(text(if muted { "Unm" } else { "Mute" }).size(10))
-                            .on_press(HudMessage::ToggleMute)
-                            .padding([3, 7])
-                            .style(ghost_button),
-                        button(text("Stop").size(10))
-                            .on_press(HudMessage::StopSpeaking)
-                            .padding([3, 7])
-                            .style(ghost_button),
-                        button(text("!").size(10))
-                            .on_press(HudMessage::ToggleEmergencyStop)
-                            .padding([3, 7])
-                            .style(danger_button),
-                        button(text("x").size(10))
-                            .on_press(HudMessage::Close)
-                            .padding([3, 7])
-                            .style(ghost_button),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 6])
-                .style(|_theme: &Theme| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.03, 0.05, 0.09, 0.78))),
-                    border: Border {
-                        color: Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.35),
-                        width: 1.0,
-                        radius: 999.0.into(),
-                    },
-                    text_color: Some(TEXT_PRIMARY),
-                    ..container::Style::default()
-                }),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            column![Space::new().height(4), pill]
-                .align_x(Alignment::Center)
-                .into()
-        };
-
-        let root = column![interactive_orb, footer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center);
-
-        mouse_area(root)
-            .on_enter(HudMessage::HoverChanged(true))
-            .on_exit(HudMessage::HoverChanged(false))
             .into()
     }
 
-    fn poll_voice_events(&mut self) {
+    fn poll_voice_events(&mut self) -> Task<HudMessage> {
         let events = match &self.voice_worker {
             Some(worker) => worker.drain_events(),
-            None => return,
+            None => return Task::none(),
         };
+        let mut tasks = Vec::new();
         for event in events {
             match event {
                 VoiceEvent::Status(_) => {}
                 VoiceEvent::Warning(msg) => {
                     self.status_text = truncate_pill(&msg, 24);
                 }
-                VoiceEvent::Wake { label, .. } => {
+                VoiceEvent::Wake { .. } => {
                     self.phase = ReactorPhase::Listening;
-                    self.status_text = format!("Wake: {label}");
+                    self.last_activity = Instant::now();
+                    if !self.visible {
+                        self.visible = true;
+                        self.presence = 0.0;
+                        tasks.push(window::oldest().and_then(|id| {
+                            window::set_mode(id, window::Mode::Windowed)
+                        }));
+                    }
+                }
+                VoiceEvent::WakePrompt => {
+                    self.phase = ReactorPhase::Listening;
+                    self.last_activity = Instant::now();
+                    if !self.visible {
+                        self.visible = true;
+                        self.presence = 0.0;
+                        tasks.push(window::oldest().and_then(|id| {
+                            window::set_mode(id, window::Mode::Windowed)
+                        }));
+                    }
+                    self.greet_wake();
                 }
                 VoiceEvent::BargeIn { .. } => {
                     self.phase = ReactorPhase::Listening;
+                    self.last_activity = Instant::now();
+                    if !self.visible {
+                        self.visible = true;
+                        self.presence = 0.0;
+                        tasks.push(window::oldest().and_then(|id| {
+                            window::set_mode(id, window::Mode::Windowed)
+                        }));
+                    }
                     self.speech_chunker = SentenceChunker::new(48);
+                    self.turn_reply_text.clear();
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
-                    self.status_text = "Listening...".to_owned();
                 }
                 VoiceEvent::Utterance(heard) => {
+                    if is_sleep_phrase(&heard) {
+                        self.speech_chunker = SentenceChunker::new(48);
+                        self.turn_reply_text.clear();
+                        self.pending_ask = None;
+                        if let Some(agent) = &self.agent_bridge {
+                            agent.send(AgentCommand::StopTurn);
+                        }
+                        if let Some(worker) = &self.voice_worker {
+                            worker.send(VoiceCommand::StopSpeaking);
+                        }
+                        if !self.emergency_stop {
+                            self.phase = ReactorPhase::Standby;
+                        }
+                        self.last_activity = Instant::now();
+                        if self.visible {
+                            self.visible = false;
+                            tasks.push(window::oldest().and_then(|id| {
+                                window::set_mode(id, window::Mode::Hidden)
+                            }));
+                        }
+                        continue;
+                    }
                     if self.pending_ask.is_some()
                         && let Some(allow) = parse_voice_approval(&heard)
                     {
@@ -450,6 +527,7 @@ impl FloatingHudApp {
                     }
                     self.phase = ReactorPhase::Thinking;
                     self.speech_chunker = SentenceChunker::new(48);
+                    self.turn_reply_text.clear();
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::SendMessage(heard.clone()));
                     }
@@ -469,9 +547,36 @@ impl FloatingHudApp {
                         };
                     }
                 }
+                VoiceEvent::Listening(listening) => {
+                    if !self.emergency_stop {
+                        if listening {
+                            self.phase = ReactorPhase::Listening;
+                            self.status_text = "Listening...".to_owned();
+                        } else if self.phase == ReactorPhase::Listening {
+                            self.phase = ReactorPhase::Standby;
+                            self.status_text = "Say \"Hey Jarvis\"".to_owned();
+                        }
+                    }
+                    self.last_activity = Instant::now();
+                }
             }
         }
+        Task::batch(tasks)
     }
+
+    /// Speaks a randomized acknowledgement after the wake word and arms
+    /// follow-up listening once the line finishes playing.
+    fn greet_wake(&mut self) {
+        let reply = self.wake_greeter.next_reply();
+        self.status_text = truncate_pill(reply, 24);
+        if let Some(worker) = &self.voice_worker {
+            worker.send(VoiceCommand::Speak(reply.to_owned()));
+            worker.send(VoiceCommand::TurnFinished {
+                expect_reply: true,
+            });
+        }
+    }
+
     fn poll_agent_events(&mut self) {
         let events = match &self.agent_bridge {
             Some(agent) => agent.drain_events(),
@@ -484,6 +589,7 @@ impl FloatingHudApp {
                 }
                 AgentEvent::Status(_) => {}
                 AgentEvent::TextDelta(delta) => {
+                    self.turn_reply_text.push_str(&delta);
                     if let Some(worker) = &self.voice_worker {
                         for sentence in self.speech_chunker.push(&delta) {
                             worker.send(VoiceCommand::Speak(sentence));
@@ -491,13 +597,15 @@ impl FloatingHudApp {
                     }
                 }
                 AgentEvent::TurnFinished => {
+                    let expect_reply = reply_expects_follow_up(&self.turn_reply_text);
+                    self.turn_reply_text.clear();
                     if let Some(tail) = self.speech_chunker.flush()
                         && let Some(worker) = &self.voice_worker
                     {
                         worker.send(VoiceCommand::Speak(tail));
                     }
                     if let Some(worker) = &self.voice_worker {
-                        worker.send(VoiceCommand::TurnFinished);
+                        worker.send(VoiceCommand::TurnFinished { expect_reply });
                     }
                     if !self.emergency_stop {
                         self.phase = ReactorPhase::Standby;
@@ -509,7 +617,9 @@ impl FloatingHudApp {
                         worker.send(VoiceCommand::Speak(format!(
                             "{title}. Say yes to allow or no to deny."
                         )));
-                        worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                        worker.send(VoiceCommand::TurnFinished {
+                            expect_reply: true,
+                        });
                     }
                 }
                 AgentEvent::AskCleared => {
@@ -534,12 +644,12 @@ fn truncate_pill(input: &str, max_chars: usize) -> String {
 }
 
 /// Transparent canvas rendering the floating holographic J.A.R.V.I.S. orb.
+#[derive(Clone, Copy)]
 pub struct FloatingOrbCanvas {
-    pub phase: ReactorPhase,
-    pub angle: f32,
-    pub pulse: f32,
+    pub anim: OrbAnimState,
+    pub time: f32,
     pub presence: f32,
-    pub voice_level: f32,
+    pub appearing: bool,
 }
 
 impl<Message> Program<Message> for FloatingOrbCanvas {
@@ -551,141 +661,22 @@ impl<Message> Program<Message> for FloatingOrbCanvas {
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let center = frame.center();
-        let alpha = orb_reveal_alpha(self.presence);
-        let bloom = orb_presence_radius_factor(self.presence, true);
-        let speak_scale = speaking_scale_factor(self.phase, self.voice_level);
-        let base_r = bounds.width.min(bounds.height) * ORB_RADIUS_FRACTION;
-        let r = (base_r * bloom * speak_scale).max(8.0);
-        let accent = self.phase.accent_color();
-        let pulse_wave = (self.pulse.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-
-        // Volumetric radial halo fading to alpha 0 well before the viewport edge.
-        for ring in (1..=6).rev() {
-            let t = ring as f32 / 6.0;
-            let halo_r = r * (1.0 + t * 0.52);
-            let halo_a = (1.0 - t) * (0.14 + pulse_wave * 0.08) * alpha;
-            frame.fill(
-                &Path::circle(center, halo_r),
-                Color::from_rgba(accent.r, accent.g, accent.b, halo_a),
-            );
-        }
-
-        // Translucent dark-glass backing circle so the cyan rings pop over light wallpapers.
-        frame.fill(
-            &Path::circle(center, r * 0.96),
-            Color::from_rgba(0.02, 0.05, 0.10, 0.62 * alpha),
+        let hovered = cursor.is_over(bounds);
+        draw_floating_orb(
+            &mut frame,
+            bounds,
+            &self.anim,
+            self.time,
+            self.presence,
+            self.appearing,
+            hovered,
         );
-
-        // Outer fine reticle ring.
-        frame.stroke(
-            &Path::circle(center, r * 1.06),
-            Stroke::default()
-                .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.36 * alpha))
-                .with_width(1.2),
-        );
-
-        // Rotating 6-segment Stark outer ring.
-        let outer_segments = 6;
-        for i in 0..outer_segments {
-            let start = self.angle + (i as f32) * (TAU / outer_segments as f32);
-            let end = start + (TAU / outer_segments as f32) * 0.56;
-            draw_arc_polyline(
-                &mut frame,
-                center,
-                r * 0.88,
-                start,
-                end,
-                16,
-                Stroke::default()
-                    .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.90 * alpha))
-                    .with_width(3.4),
-            );
-        }
-
-        // 10 radial coils.
-        let coils = 10;
-        let inner_coil = r * 0.54;
-        let outer_coil = r * 0.76;
-        for i in 0..coils {
-            let a = self.angle * 0.45 + (i as f32) * (TAU / coils as f32);
-            let p1 = Point::new(center.x + a.cos() * inner_coil, center.y + a.sin() * inner_coil);
-            let p2 = Point::new(center.x + a.cos() * outer_coil, center.y + a.sin() * outer_coil);
-            frame.stroke(
-                &Path::line(p1, p2),
-                Stroke::default()
-                    .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.82 * alpha))
-                    .with_width(4.2),
-            );
-        }
-
-        // Counter-rotating inner dashed ring.
-        let inner_segments = 12;
-        for i in 0..inner_segments {
-            let start = -self.angle * 1.55 + (i as f32) * (TAU / inner_segments as f32);
-            let end = start + (PI / inner_segments as f32) * 1.08;
-            draw_arc_polyline(
-                &mut frame,
-                center,
-                r * 0.44,
-                start,
-                end,
-                6,
-                Stroke::default()
-                    .with_color(Color::from_rgba(accent.r, accent.g, accent.b, 0.75 * alpha))
-                    .with_width(1.8),
-            );
-        }
-
-        // Pulsing inner core.
-        frame.fill(
-            &Path::circle(center, r * (0.31 + pulse_wave * 0.05)),
-            Color::from_rgba(accent.r, accent.g, accent.b, 0.42 * alpha),
-        );
-        frame.fill(
-            &Path::circle(center, r * 0.22),
-            Color::from_rgba(accent.r, accent.g, accent.b, 0.94 * alpha),
-        );
-        frame.fill(
-            &Path::circle(center, r * 0.12),
-            Color::from_rgba(0.96, 0.99, 1.0, 0.96 * alpha),
-        );
-
         vec![frame.into_geometry()]
     }
 }
-
-fn draw_arc_polyline(
-    frame: &mut Frame,
-    center: Point,
-    radius: f32,
-    start: f32,
-    end: f32,
-    steps: usize,
-    stroke: Stroke<'_>,
-) {
-    let steps = steps.max(2);
-    let path = Path::new(|builder| {
-        for idx in 0..=steps {
-            let t = idx as f32 / steps as f32;
-            let angle = start + (end - start) * t;
-            let pt = Point::new(
-                center.x + angle.cos() * radius,
-                center.y + angle.sin() * radius,
-            );
-            if idx == 0 {
-                builder.move_to(pt);
-            } else {
-                builder.line_to(pt);
-            }
-        }
-    });
-    frame.stroke(&path, stroke);
-}
-
 /// Launches the frameless, transparent, always-on-top floating J.A.R.V.I.S. orb HUD.
 pub fn run_floating_hud(home: PortableHome) -> iced::Result {
     home.ensure_dirs();
@@ -694,9 +685,6 @@ pub fn run_floating_hud(home: PortableHome) -> iced::Result {
     let position = saved
         .point()
         .map_or(Position::Centered, Position::Specific);
-
-    // Keep unused warning away for `TEXT_MUTED` / `GREEN_OK` theme imports.
-    let _ = (TEXT_MUTED, GREEN_OK);
 
     iced::application(
         move || FloatingHudApp::new(home.clone()),
@@ -710,14 +698,6 @@ pub fn run_floating_hud(home: PortableHome) -> iced::Result {
         background_color: Color::TRANSPARENT,
         text_color: TEXT_PRIMARY,
     })
-    .window(window::Settings {
-        size: Size::new(ORB_VIEWPORT_WIDTH, ORB_VIEWPORT_HEIGHT),
-        position,
-        decorations: false,
-        transparent: true,
-        resizable: false,
-        level: Level::AlwaysOnTop,
-        ..window::Settings::default()
-    })
+    .window(hud_window_settings(position, true))
     .run()
 }
