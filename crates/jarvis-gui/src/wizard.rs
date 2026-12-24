@@ -169,6 +169,8 @@ pub struct LlmWizardView<'a> {
     pub show_api_key: bool,
     pub connected_model: Option<&'a str>,
     pub error: Option<&'a str>,
+    pub fetched_models: &'a [String],
+    pub fetching_models: bool,
 }
 
 /// Renders the complete Setup Wizard view.
@@ -377,9 +379,25 @@ fn view_welcome<'a>(
             .width(Length::Fill),
             column![
                 text("Model").size(11).color(TEXT_MUTED),
-                text_input(model_placeholder, llm.model)
-                    .on_input(Message::LlmModelChanged)
-                    .padding(8),
+                row![
+                    text_input(model_placeholder, llm.model)
+                        .on_input(Message::LlmModelChanged)
+                        .padding(8)
+                        .width(Length::Fill),
+                    button(
+                        text(if llm.fetching_models {
+                            "Fetching..."
+                        } else {
+                            "Fetch"
+                        })
+                        .size(12)
+                    )
+                    .on_press(Message::FetchModels)
+                    .padding([8, 12])
+                    .style(ghost_button),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -388,6 +406,19 @@ fn view_welcome<'a>(
         auth_row,
     ]
     .spacing(10);
+
+    if !llm.fetched_models.is_empty() {
+        let selected = llm
+            .fetched_models
+            .iter()
+            .find(|m| m.as_str() == llm.model.trim())
+            .cloned();
+        llm_card = llm_card.push(
+            pick_list(llm.fetched_models, selected, Message::LlmModelChanged)
+                .placeholder(format!("Pick from {} fetched model(s)...", llm.fetched_models.len()))
+                .width(Length::Fill),
+        );
+    }
 
     if let Some(err) = llm.error {
         llm_card = llm_card.push(text(err).size(11).color(RED_DANGER));

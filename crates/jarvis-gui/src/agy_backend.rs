@@ -133,6 +133,55 @@ pub fn parse_agy_stream_line(line: &str) -> Option<AgyStreamEvent> {
     }
 }
 
+/// Parses tab-separated model lines emitted by `agy models`.
+pub fn parse_agy_models_output(stdout: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((id, _label)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let id = id.trim();
+        if !id.is_empty() && !models.iter().any(|existing: &String| existing == id) {
+            models.push(id.to_owned());
+        }
+    }
+    models
+}
+
+/// Runs `agy models` and returns the available model IDs for the signed-in account.
+pub fn fetch_agy_models(custom_path: &str) -> Result<Vec<String>, String> {
+    let exe = resolve_agy_executable(custom_path).ok_or_else(|| {
+        "Antigravity CLI (`agy`) not found. Install it or set the path to agy.exe in Base URL."
+            .to_owned()
+    })?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("Failed to run `agy models`: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let models = parse_agy_models_output(&stdout);
+    if !models.is_empty() {
+        return Ok(models);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let msg = stderr.trim();
+    if msg.is_empty() {
+        Err("`agy models` returned no models. Run `agy login` if needed.".to_owned())
+    } else {
+        Err(format!("`agy models` failed: {msg}"))
+    }
+}
+
 /// Manages multi-turn conversations against the local `agy` CLI.
 pub struct AgyBackend {
     exe: PathBuf,

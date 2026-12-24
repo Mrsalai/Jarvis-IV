@@ -151,6 +151,8 @@ pub enum Message {
     LlmBaseUrlChanged(String),
     ToggleShowApiKey,
     ConnectLlmProvider,
+    FetchModels,
+    FetchedModels(Result<Vec<String>, String>),
     OpenFolder(PathBuf),
     ClearLogs,
     WizardNext,
@@ -283,6 +285,8 @@ pub struct JarvisGuiApp {
     llm_base_url_text: String,
     show_api_key: bool,
     llm_error: Option<String>,
+    fetched_models: Vec<String>,
+    fetching_models: bool,
     pending_ask: Option<(String, String)>,
     speech_chunker: SentenceChunker,
     streaming_reply_idx: Option<usize>,
@@ -430,6 +434,8 @@ impl JarvisGuiApp {
             llm_base_url_text,
             show_api_key: false,
             llm_error: None,
+            fetched_models: Vec::new(),
+            fetching_models: false,
             pending_ask: None,
             speech_chunker: SentenceChunker::new(48),
             streaming_reply_idx: None,
@@ -645,6 +651,38 @@ impl JarvisGuiApp {
                     self.llm_base_url_text = preset.default_base_url.to_owned();
                 }
                 self.llm_error = None;
+                self.fetched_models.clear();
+                self.fetching_models = false;
+            }
+            Message::FetchModels => {
+                if !self.fetching_models {
+                    self.fetching_models = true;
+                    self.llm_error = None;
+                    let provider = self.llm_provider.clone();
+                    let api_key = self.llm_api_key_text.clone();
+                    let base_url = self.llm_base_url_text.clone();
+                    return Task::perform(
+                        crate::agent_bridge::fetch_provider_models(provider, api_key, base_url),
+                        Message::FetchedModels,
+                    );
+                }
+            }
+            Message::FetchedModels(result) => {
+                self.fetching_models = false;
+                match result {
+                    Ok(models) => {
+                        self.push_log(format!(
+                            "Fetched {} model(s) for {}.",
+                            models.len(),
+                            self.llm_provider
+                        ));
+                        self.fetched_models = models;
+                    }
+                    Err(err) => {
+                        self.llm_error = Some(err.clone());
+                        self.push_log(format!("Fetch models failed: {err}"));
+                    }
+                }
             }
             Message::LlmModelChanged(val) => {
                 self.llm_model_text = val;
@@ -1316,6 +1354,8 @@ impl JarvisGuiApp {
                     show_api_key: self.show_api_key,
                     connected_model: self.connected_model.as_deref(),
                     error: self.llm_error.as_deref(),
+                    fetched_models: &self.fetched_models,
+                    fetching_models: self.fetching_models,
                 },
                 &self.input_devices,
                 &self.output_devices,
@@ -2085,9 +2125,25 @@ impl JarvisGuiApp {
                 .width(Length::Fill),
                 column![
                     text("Model ID").size(12).color(TEXT_MUTED),
-                    text_input(model_placeholder, &self.llm_model_text)
-                        .on_input(Message::LlmModelChanged)
-                        .padding(9),
+                    row![
+                        text_input(model_placeholder, &self.llm_model_text)
+                            .on_input(Message::LlmModelChanged)
+                            .padding(9)
+                            .width(Length::Fill),
+                        button(
+                            text(if self.fetching_models {
+                                "Fetching..."
+                            } else {
+                                "Fetch Models"
+                            })
+                            .size(12)
+                        )
+                        .on_press(Message::FetchModels)
+                        .padding([9, 14])
+                        .style(ghost_button),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(6)
                 .width(Length::Fill),
@@ -2095,6 +2151,26 @@ impl JarvisGuiApp {
             .spacing(14),
         ]
         .spacing(14);
+
+        if !self.fetched_models.is_empty() {
+            let selected = self
+                .fetched_models
+                .iter()
+                .find(|m| m.as_str() == self.llm_model_text.trim())
+                .cloned();
+            card = card.push(
+                pick_list(
+                    self.fetched_models.as_slice(),
+                    selected,
+                    Message::LlmModelChanged,
+                )
+                .placeholder(format!(
+                    "Available models ({})...",
+                    self.fetched_models.len()
+                ))
+                .width(Length::Fill),
+            );
+        }
 
         if !preset.sample_models.is_empty() {
             card = card.push(

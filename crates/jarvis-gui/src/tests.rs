@@ -421,6 +421,57 @@ fn agy_provider_preset_and_effective_model_ref() {
     };
     assert_eq!(
         cfg.effective_model_ref().as_deref(),
-        Some("agy/gemini-4-hydrogen-medium")
+        Some("agy/gemini-helium-low")
+    );
+}
+
+#[test]
+fn opencode_presets_and_effective_model_refs() {
+    let zen = provider_preset("opencode");
+    assert_eq!(zen.id, "opencode");
+    assert_eq!(zen.env_var, "OPENCODE_API_KEY");
+
+    let go = provider_preset("opencode-go");
+    assert_eq!(go.id, "opencode-go");
+    assert_eq!(go.env_var, "OPENCODE_API_KEY");
+
+    let zen_cfg = LlmProviderConfig {
+        provider: "opencode".to_owned(),
+        model: String::new(),
+        api_key: String::new(),
+        base_url: String::new(),
+    };
+    assert_eq!(
+        zen_cfg.effective_model_ref().as_deref(),
+        Some("opencode/deepseek-v4.1-flash-free")
+    );
+
+    let go_cfg = LlmProviderConfig {
+        provider: "opencode-go".to_owned(),
+        model: String::new(),
+        api_key: String::new(),
+        base_url: String::new(),
+    };
+    assert_eq!(
+        go_cfg.effective_model_ref().as_deref(),
+        Some("opencode-go/claude-haiku-5-5")
+    );
+}
+
+#[test]
+fn agy_models_output_parser_extracts_model_ids() {
+    use crate::agy_backend::parse_agy_models_output;
+
+    let sample = "Fetching available models...\n\
+gemini-helium-low\tGemini Helium (Low)\n\
+gemini-4-neon-medium\tGemini Neon (Medium)\n\
+gemini-helium-low\tGemini Helium (Low)\n";
+    let parsed = parse_agy_models_output(sample);
+    assert_eq!(
+        parsed,
+        vec![
+            "gemini-helium-low".to_owned(),
+            "gemini-4-neon-medium".to_owned()
+        ]
     );
 }

@@ -184,12 +184,39 @@ pub const LLM_PROVIDERS: &[ProviderPreset] = &[
         id: "agy",
         label: "Antigravity CLI (Subscription)",
         env_var: "",
-        default_model: "gemini-4-hydrogen-medium",
+        default_model: "gemini-helium-low",
         sample_models: &[
+            "gemini-helium-low",
             "gemini-4-hydrogen-medium",
             "gemini-4-neon-medium",
             "gemini-4-carbon-medium",
             "claude-sonnet-5-5-medium",
+        ],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "opencode",
+        label: "OpenCode Zen",
+        env_var: "OPENCODE_API_KEY",
+        default_model: "deepseek-v4.1-flash-free",
+        sample_models: &[
+            "deepseek-v4.1-flash-free",
+            "beam-free",
+            "claude-opus-4-6",
+            "big-pickle",
+        ],
+        default_base_url: "",
+    },
+    ProviderPreset {
+        id: "opencode-go",
+        label: "OpenCode Go",
+        env_var: "OPENCODE_API_KEY",
+        default_model: "claude-haiku-5-5",
+        sample_models: &[
+            "claude-haiku-5-5",
+            "gpt-5.6-luna",
+            "deepseek-v4.1-flash",
+            "glm-5.3-flash",
         ],
         default_base_url: "",
     },
@@ -218,7 +245,7 @@ pub fn provider_preset(id: &str) -> &'static ProviderPreset {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmProviderConfig {
-    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`).
+    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`, `"opencode"`, `"opencode-go"`).
     pub provider: String,
     /// Model identifier (for example `"gpt-4o"`, `"gemini-2.5-flash"`, or `"openai/gpt-4o"`).
     pub model: String,
@@ -634,6 +661,7 @@ pub fn detected_provider_env_keys() -> Vec<(&'static str, bool)> {
         "GEMINI_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
         "OLLAMA_API_BASE_URL",
     ]
     .into_iter()
@@ -651,6 +679,7 @@ pub fn auto_detect_model() -> Option<&'static str> {
         ("GEMINI_API_KEY", "gemini/gemini-2.5-flash"),
         ("ANTHROPIC_API_KEY", "anthropic/claude-sonnet-4-20250514"),
         ("OPENROUTER_API_KEY", "openrouter/openai/gpt-4o"),
+        ("OPENCODE_API_KEY", "opencode/deepseek-v4.1-flash-free"),
         ("OLLAMA_API_BASE_URL", "ollama/llama3.2"),
     ];
     CANDIDATES

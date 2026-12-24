@@ -345,7 +345,6 @@ fn apply_llm_config(
     let base_url = llm.base_url.trim();
     if let Some(vendor_name) = vendor.as_deref()
         && (!api_key.is_empty() || !base_url.is_empty())
-        && let Some(vendor_id) = ProviderId::catalog(vendor_name)
     {
         let mut opts = ConnectOptions::new();
         if !api_key.is_empty() {
@@ -354,8 +353,15 @@ fn apply_llm_config(
         if !base_url.is_empty() {
             opts = opts.base_url(base_url.to_owned());
         }
+        let selections: Vec<ProviderId> = ProviderId::vendor_selections(vendor_name).collect();
         if let Some(mut models) = world.get_resource_mut::<Models>() {
-            models.0.provide(vendor_id, opts);
+            if !selections.is_empty() {
+                for vendor_id in selections {
+                    models.0.provide(vendor_id, opts.clone());
+                }
+            } else if let Some(vendor_id) = ProviderId::catalog(vendor_name) {
+                models.0.provide(vendor_id, opts);
+            }
         }
     }
 
@@ -641,5 +647,162 @@ fn observe_agent_state(
             let _ = channels.evt_tx.send(AgentEvent::TurnFinished);
         }
         state.was_active = is_active;
+    }
+}
+
+/// Fetches available model IDs from the currently selected provider.
+pub async fn fetch_provider_models(
+    provider: String,
+    api_key: String,
+    base_url: String,
+) -> Result<Vec<String>, String> {
+    let mut normalized = provider.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "auto" {
+        if let Some(detected) = auto_detect_model()
+            && let Some((vendor, _)) = detected.split_once('/')
+        {
+            normalized = vendor.to_ascii_lowercase();
+        } else {
+            return Err("Select a specific provider first to fetch its models.".to_owned());
+        }
+    }
+
+    let trimmed_base = base_url.trim().to_owned();
+    let resolve_key = |env_var: &str| -> Result<String, String> {
+        let k = api_key.trim();
+        if !k.is_empty() {
+            return Ok(k.to_owned());
+        }
+        if !env_var.is_empty()
+            && let Ok(val) = std::env::var(env_var)
+            && !val.trim().is_empty()
+        {
+            return Ok(val.trim().to_owned());
+        }
+        Err(format!(
+            "API key required for `{normalized}` (paste it above or set {env_var})."
+        ))
+    };
+
+    if normalized == "agy" {
+        return crate::agy_backend::fetch_agy_models(&trimmed_base);
+    }
+
+    let mut ids: Vec<String> = match normalized.as_str() {
+        "openai" => {
+            let key = resolve_key("OPENAI_API_KEY")?;
+            let mut cfg = rig_core::providers::openai::OpenAIConfig::new(key);
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch OpenAI models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        "gemini" => {
+            let key = resolve_key("GEMINI_API_KEY")?;
+            let mut cfg = rig_core::providers::gemini::GeminiConfig::new(key);
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch Gemini models: {err}"))?;
+            list.data
+                .into_iter()
+                .map(|m| m.id.strip_prefix("models/").unwrap_or(&m.id).to_owned())
+                .collect()
+        }
+        "anthropic" => {
+            let key = resolve_key("ANTHROPIC_API_KEY")?;
+            let mut cfg = rig_core::providers::anthropic::AnthropicConfig::new(key);
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch Anthropic models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        "openrouter" => {
+            let key = resolve_key("OPENROUTER_API_KEY")?;
+            let mut cfg = rig_core::providers::openai::OpenAIConfig::with_key(
+                &rig_core::providers::openai::wire::OPENROUTER,
+                key,
+            );
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch OpenRouter models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        "opencode" => {
+            let key = resolve_key("OPENCODE_API_KEY")?;
+            let mut cfg = rig_core::providers::openai::OpenAIConfig::with_key(
+                &rig_core::providers::openai::wire::OPENCODE,
+                key,
+            );
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch OpenCode Zen models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        "opencode-go" => {
+            let key = resolve_key("OPENCODE_API_KEY")?;
+            let mut cfg = rig_core::providers::openai::OpenAIConfig::with_key(
+                &rig_core::providers::openai::wire::OPENCODE_GO,
+                key,
+            );
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch OpenCode Go models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        "ollama" => {
+            let mut cfg = rig_core::providers::ollama::OllamaConfig::new();
+            if !trimmed_base.is_empty() {
+                let root = trimmed_base
+                    .trim_end_matches('/')
+                    .strip_suffix("/v1")
+                    .unwrap_or(trimmed_base.trim_end_matches('/'));
+                cfg = cfg.with_base_url(root);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch Ollama models: {err}"))?;
+            list.data.into_iter().map(|m| m.id).collect()
+        }
+        other => return Err(format!("Model fetching is not supported for provider `{other}`.")),
+    };
+
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        Err("Provider returned no models.".to_owned())
+    } else {
+        Ok(ids)
     }
 }
