@@ -3,7 +3,7 @@ name = "rig-ecs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "MIT"
 description = "Vendored Rig Bevy ECS agent kernel for standalone J.A.R.V.I.S."
 
 [lints]

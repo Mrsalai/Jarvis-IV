@@ -94,4 +94,6 @@ All runtime files live beside `jarvis.exe` (or under `JARVIS_HOME` if set):
 
 ## License
 
-MIT
+J.A.R.V.I.S. IV is licensed under the [Apache License, Version 2.0](LICENSE).
+
+This repository also vendors third-party MIT-licensed components — including **Rig** (`vendor/rig-*`) and a patched **iced_wgpu** (`vendor/iced_wgpu`). See [NOTICE](NOTICE) for full attribution and license notices.

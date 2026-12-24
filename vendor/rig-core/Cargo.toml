@@ -3,7 +3,7 @@ name = "rig-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "MIT"
 description = "Vendored Rig core provider/tool abstractions for standalone J.A.R.V.I.S."
 
 [lints]
