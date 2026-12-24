@@ -14,6 +14,7 @@
 
 pub mod config;
 pub mod desktop_control;
+pub mod system_tools;
 pub mod tools;
 pub mod ui_automation;
 

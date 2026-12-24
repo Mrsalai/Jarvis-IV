@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::canvas::{self, Frame, Geometry, Program};
-use iced::widget::{Space, column, container, mouse_area, row, text};
+use iced::widget::{Space, button, column, container, mouse_area, row, text};
 use iced::window::{self, Level, Position};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size,
@@ -35,8 +35,8 @@ pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Full frameless transparent HUD window width (orb centered above floating caption).
 pub const HUD_WINDOW_WIDTH: f32 = 380.0;
-/// Full frameless transparent HUD window height (orb + floating caption area below).
-pub const HUD_WINDOW_HEIGHT: f32 = 270.0;
+/// Full frameless transparent HUD window height (orb + tool pill + approvals + caption area).
+pub const HUD_WINDOW_HEIGHT: f32 = 310.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 
@@ -57,12 +57,17 @@ pub fn format_hud_caption_tail(input: &str, max_chars: usize) -> String {
     out
 }
 
-/// Shared transparent floating orb + live caption layout used by both the main
-/// Control Center HUD window and the standalone `--hud` mode.
+/// Shared transparent floating orb + live tool pill + inline approval bar +
+/// live caption layout used by both the main Control Center HUD window and the
+/// standalone `--hud` mode.
 pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     orb_canvas: FloatingOrbCanvas,
     user_text: &'a str,
     ai_text: &'a str,
+    active_tool: Option<&'a str>,
+    approval_label: Option<&'a str>,
+    on_allow: Option<M>,
+    on_deny: Option<M>,
     on_drag: M,
     on_double_click: M,
 ) -> Element<'a, M> {
@@ -79,6 +84,109 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
+
+    if let Some(tool) = active_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        let tool_pill = container(
+            row![
+                text("ACTION")
+                    .size(9)
+                    .color(Color::from_rgba(0.18, 0.90, 1.0, 0.95 * alpha)),
+                text(format!("Running {tool}..."))
+                    .size(11)
+                    .color(Color::from_rgba(0.90, 0.97, 1.0, 0.96 * alpha)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 12])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.02,
+                0.10,
+                0.18,
+                0.78 * alpha,
+            ))),
+            border: Border {
+                color: Color::from_rgba(0.18, 0.88, 1.0, 0.55 * alpha),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..container::Style::default()
+        });
+        content = content.push(tool_pill);
+    }
+
+    if let Some(label) = approval_label.map(str::trim).filter(|s| !s.is_empty())
+        && let (Some(allow_msg), Some(deny_msg)) = (on_allow, on_deny)
+    {
+        let allow_btn = button(
+            text("Allow")
+                .size(11)
+                .color(Color::from_rgba(0.02, 0.08, 0.12, alpha)),
+        )
+        .on_press(allow_msg)
+        .padding([4, 12])
+        .style(move |_theme: &Theme, _status| button::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.22,
+                0.86,
+                1.0,
+                0.92 * alpha,
+            ))),
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+        let deny_btn = button(
+            text("Deny")
+                .size(11)
+                .color(Color::from_rgba(1.0, 0.90, 0.90, alpha)),
+        )
+        .on_press(deny_msg)
+        .padding([4, 12])
+        .style(move |_theme: &Theme, _status| button::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.75,
+                0.18,
+                0.22,
+                0.88 * alpha,
+            ))),
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        });
+        let approval_bar = container(
+            column![
+                text(format_hud_caption_tail(label, 52))
+                    .size(11)
+                    .color(Color::from_rgba(1.0, 0.82, 0.36, alpha)),
+                row![allow_btn, deny_btn].spacing(8),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding([8, 12])
+        .max_width(HUD_WINDOW_WIDTH - 20.0)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.12,
+                0.08,
+                0.02,
+                0.82 * alpha,
+            ))),
+            border: Border {
+                color: Color::from_rgba(1.0, 0.72, 0.18, 0.65 * alpha),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        });
+        content = content.push(approval_bar);
+    }
 
     let user_trimmed = user_text.trim();
     let ai_trimmed = ai_text.trim();
@@ -442,7 +550,7 @@ impl FloatingHudApp {
                     .as_secs_f32()
                     .clamp(0.001, 0.1);
                 self.last_frame = now;
-                self.time += dt;
+                self.time = (self.time + dt) % (std::f32::consts::TAU * 1000.0);
                 self.presence = (self.presence + dt / 0.26).min(1.0);
                 let in_level = self
                     .voice_worker
@@ -598,6 +706,10 @@ impl FloatingHudApp {
             },
             &self.last_user_text,
             &self.last_ai_text,
+            None,
+            self.pending_ask.as_deref(),
+            Some(HudMessage::AnswerAsk(true)),
+            Some(HudMessage::AnswerAsk(false)),
             HudMessage::StartDrag,
             HudMessage::ListenNow,
         )

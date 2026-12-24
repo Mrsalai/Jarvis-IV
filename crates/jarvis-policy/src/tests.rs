@@ -249,3 +249,26 @@ fn desktop_actions_batch_propagates_risk_and_denylist() {
     );
     assert!(app_list_refusal("desktop_actions", &denied_batch, &settings).is_some());
 }
+
+#[test]
+fn new_system_tools_have_expected_safety_tiers() {
+    let settings = JarvisPolicySettings::default();
+    let empty = Map::new();
+    for safe in [
+        "get_system_status",
+        "list_monitors",
+        "find_files",
+        "list_timers",
+        "get_clipboard",
+    ] {
+        assert_eq!(
+            classify_tool_call(safe, &empty, &settings).0,
+            ActionTier::Safe,
+            "{safe} should be Safe"
+        );
+    }
+    assert_eq!(
+        classify_tool_call("system_power", &empty, &settings).0,
+        ActionTier::Risky
+    );
+}

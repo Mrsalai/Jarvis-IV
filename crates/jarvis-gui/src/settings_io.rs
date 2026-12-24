@@ -360,6 +360,14 @@ pub fn describe_cloud_tool_context(tool_name: &str) -> Option<(&'static str, &'s
             "Desktop UI search",
             "Inspects and sends matching UI element labels and text from your desktop to the cloud LLM.",
         )),
+        "get_clipboard" => Some((
+            "Clipboard text",
+            "Reads your current clipboard text and sends it to the cloud LLM.",
+        )),
+        "find_files" => Some((
+            "Local file search",
+            "Searches Desktop, Documents, and Downloads and sends matching file paths to the cloud LLM.",
+        )),
         _ => None,
     }
 }
@@ -762,6 +770,77 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
         .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
 
     Ok(path)
+}
+
+/// Lists discovered skill names in `skills_dir` (`*.md` except `README.md`,
+/// and `<subdir>/SKILL.md`), sorted alphabetically.
+pub fn list_skill_names(skills_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(skills_dir) else {
+        return Vec::new();
+    };
+
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.eq_ignore_ascii_case("README.md") {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file_name)
+                    .to_owned();
+                names.push(name);
+            }
+        } else if path.is_dir() && path.join("SKILL.md").is_file() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("skill")
+                .to_owned();
+            names.push(name);
+        }
+    }
+
+    names.sort();
+    names
+}
+
+/// Path to the persistent Control Center chat history JSON file.
+pub fn chat_history_path(home: &PortableHome) -> PathBuf {
+    home.logs_dir().join("chat_history.json")
+}
+
+/// Loads up to the latest 100 chat entries from `logs/chat_history.json`.
+pub fn load_chat_history(home: &PortableHome) -> Vec<(String, String)> {
+    let path = chat_history_path(home);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
+        return Vec::new();
+    };
+    let skip = entries.len().saturating_sub(100);
+    entries.into_iter().skip(skip).collect()
+}
+
+/// Saves up to the latest 100 chat entries to `logs/chat_history.json`.
+pub fn save_chat_history(home: &PortableHome, history: &[(String, String)]) {
+    let _ = std::fs::create_dir_all(home.logs_dir());
+    let skip = history.len().saturating_sub(100);
+    let trimmed: Vec<&(String, String)> = history.iter().skip(skip).collect();
+    if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
+        let _ = std::fs::write(chat_history_path(home), json);
+    }
 }
 
 /// Loads all non-empty skill Markdown files from `skills_dir` (`*.md` except

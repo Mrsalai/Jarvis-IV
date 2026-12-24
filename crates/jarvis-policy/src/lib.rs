@@ -146,6 +146,11 @@ pub fn classify_tool_call(
             | "list_elements"
             | "find_element"
             | "capture_screen"
+            | "get_system_status"
+            | "list_monitors"
+            | "find_files"
+            | "list_timers"
+            | "get_clipboard"
             | "read"
             | "list"
             | "search"
@@ -180,6 +185,10 @@ pub fn classify_tool_call(
         "delete" => (
             ActionTier::Risky,
             Some("Delete a file from disk.".to_owned()),
+        ),
+        "system_power" => (
+            ActionTier::Risky,
+            Some("Perform a system power action (lock screen or turn off display).".to_owned()),
         ),
         "keyboard_press" => {
             if let Some(chord) = dangerous_key_chord(args) {
@@ -246,11 +255,19 @@ pub fn app_list_refusal(
             | "resize_window"
             | "move_window_to_monitor"
             | "hide_other_windows"
+            | "list_elements"
+            | "find_element"
+            | "click_element"
+            | "set_text"
+            | "select_menu_item"
     ) {
         return None;
     }
     let target = targeted_app(args)?;
     let lower = target.to_ascii_lowercase();
+    if name == "launch_app" && (lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
 
     if let Some(blocked) = settings
         .app_denylist
@@ -365,6 +382,12 @@ fn dangerous_key_chord(args: &Map<String, Value>) -> Option<String> {
     }
     if has("win") && has("l") {
         return Some("win+l".to_owned());
+    }
+    if has("win") && has("r") {
+        return Some("win+r".to_owned());
+    }
+    if has("win") && has("x") {
+        return Some("win+x".to_owned());
     }
     if has("shift") && has("del") {
         return Some("shift+del".to_owned());

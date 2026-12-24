@@ -20,6 +20,7 @@ pub enum TrayEvent {
     ToggleMute,
     ToggleLaunchOnStartup,
     ToggleEmergencyStop,
+    HotkeySummon,
     Quit,
 }
 
@@ -102,6 +103,9 @@ mod win32_tray {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
@@ -112,7 +116,8 @@ mod win32_tray {
         PostMessageW, PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
+        WM_LBUTTONDBLCLK,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
@@ -120,6 +125,7 @@ mod win32_tray {
 
     const WM_TRAYICON: u32 = WM_APP + 42;
     const TRAY_ICON_ID: u32 = 1;
+    const HOTKEY_SUMMON_ID: i32 = 1;
 
     const CMD_OPEN_GUI: usize = 1001;
     const CMD_OPEN_SETTINGS: usize = 1002;
@@ -316,12 +322,26 @@ mod win32_tray {
                 }
                 0
             }
+            WM_HOTKEY => {
+                if wparam as i32 == HOTKEY_SUMMON_ID {
+                    TRAY_CTX.with(|cell| {
+                        if let Some(ctx) = cell.borrow().as_ref() {
+                            let _ = ctx.tx.send(TrayEvent::HotkeySummon);
+                        }
+                    });
+                }
+                0
+            }
             WM_CLOSE => {
                 // SAFETY: Triggers WM_DESTROY to clean up the tray icon and exit the loop.
                 unsafe { let _ = DestroyWindow(hwnd); };
                 0
             }
             WM_DESTROY => {
+                // SAFETY: Unregisters our global summon hotkey before destroying the window.
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_SUMMON_ID);
+                }
                 TRAY_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().take() {
                         // SAFETY: Removes the registered tray icon and releases any custom HICON.
@@ -400,6 +420,8 @@ mod win32_tray {
                 let _ = DestroyWindow(hwnd);
                 return;
             }
+            // Register global Alt+J summon hotkey (best effort; ignore if already bound).
+            let _ = RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, b'J' as u32);
 
             let custom_icon = create_reactor_icon();
             let hicon = if custom_icon != 0 {

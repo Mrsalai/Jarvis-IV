@@ -590,3 +590,57 @@ fn safety_presets_apply_and_detect_round_trip() {
         "custom mixed combination should not falsely match a preset"
     );
 }
+
+#[test]
+fn cloud_context_describes_clipboard_and_find_files() {
+    assert!(crate::settings_io::describe_cloud_tool_context("get_clipboard").is_some());
+    assert!(crate::settings_io::describe_cloud_tool_context("find_files").is_some());
+}
+
+#[test]
+fn system_status_and_timer_crud_work() {
+    let status = jarvis_desktop::system_tools::get_system_status_summary();
+    assert!(!status.is_empty());
+
+    let timer_res = jarvis_desktop::system_tools::set_timer("tea-unit-test", 120);
+    assert!(timer_res.is_ok(), "set_timer should succeed");
+    if let Ok(timer) = timer_res {
+        let listed = jarvis_desktop::system_tools::list_timers();
+        assert!(listed.iter().any(|(id, label, _)| *id == timer.id && label == "tea-unit-test"));
+        let cancelled = jarvis_desktop::system_tools::cancel_timer("tea-unit-test");
+        assert!(cancelled >= 1);
+    }
+}
+
+#[test]
+fn chat_history_round_trip_and_caps_at_100() {
+    let dir = std::env::temp_dir().join("jarvis_chat_history_cap_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = PortableHome::at(dir.clone());
+    home.ensure_dirs();
+
+    let entries: Vec<(String, String)> = (0..120)
+        .map(|i| ("You".to_owned(), format!("msg-{i}")))
+        .collect();
+    crate::settings_io::save_chat_history(&home, &entries);
+    let loaded = crate::settings_io::load_chat_history(&home);
+    assert_eq!(loaded.len(), 100);
+    assert_eq!(loaded.first().map(|(_, m)| m.as_str()), Some("msg-20"));
+    assert_eq!(loaded.last().map(|(_, m)| m.as_str()), Some("msg-119"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_skill_names_finds_top_level_and_nested_skills() {
+    let dir = std::env::temp_dir().join("jarvis_skill_names_list_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let nested = dir.join("beta");
+    let _ = std::fs::create_dir_all(&nested);
+    let _ = std::fs::write(dir.join("README.md"), "# ignore me");
+    let _ = std::fs::write(dir.join("alpha.md"), "alpha skill");
+    let _ = std::fs::write(nested.join("SKILL.md"), "beta skill");
+
+    let names = crate::settings_io::list_skill_names(&dir);
+    assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

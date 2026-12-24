@@ -39,6 +39,11 @@ pub struct ScreenRect {
 pub enum SnapEdge {
     Left,
     Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Center,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,23 +298,59 @@ fn risky_action_allowed(name: &str, cfg: &crate::config::DesktopControlConfig) -
     }
 }
 
-/// Computes the half-screen rectangle for snapping within a monitor work area.
+/// Computes the target rectangle for snapping within a monitor work area.
 pub fn snap_rect(work_area: ScreenRect, edge: SnapEdge) -> ScreenRect {
     let width = work_area.width.max(0);
-    let half = width / 2;
+    let height = work_area.height.max(0);
+    let half_w = width / 2;
+    let half_h = height / 2;
     match edge {
         SnapEdge::Left => ScreenRect {
             x: work_area.x,
             y: work_area.y,
-            width: half,
-            height: work_area.height.max(0),
+            width: half_w,
+            height,
         },
         SnapEdge::Right => ScreenRect {
-            x: work_area.x + half,
+            x: work_area.x + half_w,
             y: work_area.y,
-            width: width - half,
-            height: work_area.height.max(0),
+            width: width - half_w,
+            height,
         },
+        SnapEdge::TopLeft => ScreenRect {
+            x: work_area.x,
+            y: work_area.y,
+            width: half_w,
+            height: half_h,
+        },
+        SnapEdge::TopRight => ScreenRect {
+            x: work_area.x + half_w,
+            y: work_area.y,
+            width: width - half_w,
+            height: half_h,
+        },
+        SnapEdge::BottomLeft => ScreenRect {
+            x: work_area.x,
+            y: work_area.y + half_h,
+            width: half_w,
+            height: height - half_h,
+        },
+        SnapEdge::BottomRight => ScreenRect {
+            x: work_area.x + half_w,
+            y: work_area.y + half_h,
+            width: width - half_w,
+            height: height - half_h,
+        },
+        SnapEdge::Center => {
+            let cw = (width as f64 * 0.72).round() as i32;
+            let ch = (height as f64 * 0.78).round() as i32;
+            ScreenRect {
+                x: work_area.x + (width - cw) / 2,
+                y: work_area.y + (height - ch) / 2,
+                width: cw,
+                height: ch,
+            }
+        }
     }
 }
 
@@ -1610,10 +1651,15 @@ pub fn snap_window(query: &str, edge: SnapEdge) -> Result<String> {
         bail!("SetWindowPos failed while snapping '{}'", matched.title);
     }
     let side = match edge {
-        SnapEdge::Left => "left",
-        SnapEdge::Right => "right",
+        SnapEdge::Left => "left half",
+        SnapEdge::Right => "right half",
+        SnapEdge::TopLeft => "top-left quarter",
+        SnapEdge::TopRight => "top-right quarter",
+        SnapEdge::BottomLeft => "bottom-left quarter",
+        SnapEdge::BottomRight => "bottom-right quarter",
+        SnapEdge::Center => "center",
     };
-    Ok(format!("Snapped '{}' to the {side} half of its monitor.", matched.title))
+    Ok(format!("Snapped '{}' to the {side} of its monitor.", matched.title))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3142,14 +3188,18 @@ fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "capture_screen",
-            description: "Capture a JPEG screenshot of the primary desktop monitor so you can see what is currently on screen. Returns the screenshot image plus exact full-screen dimensions. Always use the returned screen_w x screen_h coordinate space for mouse actions.",
+            description: "Capture a JPEG screenshot of the primary desktop monitor (or an optional x/y/width/height region) so you can see what is currently on screen. Returns the screenshot image plus exact full-screen dimensions. Always use the returned screen_w x screen_h coordinate space for mouse actions.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "max_width": {
                         "type": "integer",
                         "description": "Optional maximum image width in pixels (default 1024). Coordinates for mouse tools still use full screen pixels."
-                    }
+                    },
+                    "x": { "type": "integer", "description": "Optional left edge of a capture region in screen pixels." },
+                    "y": { "type": "integer", "description": "Optional top edge of a capture region in screen pixels." },
+                    "width": { "type": "integer", "description": "Optional width of a capture region in screen pixels." },
+                    "height": { "type": "integer", "description": "Optional height of a capture region in screen pixels." }
                 },
                 "required": []
             }),
@@ -3459,6 +3509,120 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "required": []
             }),
         },
+        ToolSpec {
+            name: "get_system_status",
+            description: "Return live Windows system vitals: RAM usage, battery/AC power status, C:\\ disk space, uptime, and local time.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "get_clipboard",
+            description: "Read the current plain-text contents of the Windows clipboard (capped at 8000 characters).",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "set_clipboard",
+            description: "Write plain text to the Windows clipboard (capped at 8000 characters).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to copy into the clipboard." }
+                },
+                "required": ["text"]
+            }),
+        },
+        ToolSpec {
+            name: "list_monitors",
+            description: "List all connected monitors with their bounds and work areas.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "system_media_control",
+            description: "Send Windows media or volume keys: play_pause, next, previous, mute, volume_up, or volume_down.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["play_pause", "next", "previous", "mute", "volume_up", "volume_down"]
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "description": "Optional number of volume key presses (1..=20, default 1)."
+                    }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolSpec {
+            name: "find_files",
+            description: "Search the user's Desktop, Documents, and Downloads folders (up to depth 4) for files or folders matching a query.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Case-insensitive filename substring to match." },
+                    "max_results": { "type": "integer", "description": "Optional max matches (1..=30, default 30)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "set_timer",
+            description: "Schedule an in-process countdown timer that chimes and speaks when due.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "Short label to announce when the timer finishes." },
+                    "seconds": { "type": "integer", "description": "Duration in seconds (1..=86400)." }
+                },
+                "required": ["label", "seconds"]
+            }),
+        },
+        ToolSpec {
+            name: "list_timers",
+            description: "List all active countdown timers and their remaining seconds.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+        },
+        ToolSpec {
+            name: "cancel_timer",
+            description: "Cancel active timer(s) by numeric id or label substring.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Timer id or label substring to cancel." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: "system_power",
+            description: "Perform a Windows power action: lock (LockWorkStation) or display_off (turn monitor off).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["lock", "display_off"]
+                    }
+                },
+                "required": ["action"]
+            }),
+        },
     ]
 }
 
@@ -3618,6 +3782,22 @@ fn execute_tool_inner(
                 (None, c) if c > 0 => c,
                 (None, _) => 1024,
             };
+            let rx = opt_i32(args, "x");
+            let ry = opt_i32(args, "y");
+            let rw = opt_i32(args, "width");
+            let rh = opt_i32(args, "height");
+            if let (Some(x), Some(y), Some(w), Some(h)) = (rx, ry, rw, rh) {
+                let region = ScreenRect { x, y, width: w, height: h };
+                let (jpeg, img_w, img_h) = capture_region_jpeg(region, max_width)?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                return Ok(ToolExecutionOutput {
+                    text: format!(
+                        "Captured region ({x},{y} {w}x{h}; image resized to {img_w}x{img_h})."
+                    ),
+                    image_base64: Some(b64),
+                    image_mime: Some("image/jpeg"),
+                });
+            }
             let (jpeg, img_w, img_h, screen_w, screen_h) = capture_screen_jpeg(max_width)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             Ok(ToolExecutionOutput {
@@ -3848,7 +4028,12 @@ fn execute_tool_inner(
             let edge = match req_str(args, "edge")?.trim().to_ascii_lowercase().as_str() {
                 "left" => SnapEdge::Left,
                 "right" => SnapEdge::Right,
-                other => bail!("invalid snap edge '{other}'; use 'left' or 'right'"),
+                "top_left" | "topleft" => SnapEdge::TopLeft,
+                "top_right" | "topright" => SnapEdge::TopRight,
+                "bottom_left" | "bottomleft" => SnapEdge::BottomLeft,
+                "bottom_right" | "bottomright" => SnapEdge::BottomRight,
+                "center" | "centre" => SnapEdge::Center,
+                other => bail!("invalid snap edge '{other}'; use left, right, top_left, top_right, bottom_left, bottom_right, or center"),
             };
             let text = snap_window(query, edge)?;
             Ok(ToolExecutionOutput {
@@ -3936,6 +4121,194 @@ fn execute_tool_inner(
             keyboard_press("Ctrl+Z")?;
             Ok(ToolExecutionOutput {
                 text: format!("Sent Ctrl+Z to undo the last text action ({}).", last.tool),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "get_system_status" => Ok(ToolExecutionOutput {
+            text: crate::system_tools::get_system_status_summary(),
+            image_base64: None,
+            image_mime: None,
+        }),
+        "get_clipboard" => {
+            let text = crate::system_tools::get_clipboard_text()?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "set_clipboard" => {
+            let content = req_str(args, "text")?;
+            let count = crate::system_tools::set_clipboard_text(content)?;
+            Ok(ToolExecutionOutput {
+                text: format!("Copied {count} character(s) to the clipboard."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "list_monitors" => {
+            #[cfg(target_os = "windows")]
+            {
+                let monitors = enumerate_monitors();
+                let mut lines = Vec::with_capacity(monitors.len());
+                for (idx, hm) in monitors.iter().enumerate() {
+                    let mut info: windows_sys::Win32::Graphics::Gdi::MONITORINFO =
+                        unsafe { std::mem::zeroed() };
+                    info.cbSize =
+                        std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>()
+                            as u32;
+                    if unsafe {
+                        windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(*hm, &mut info)
+                    } != 0
+                    {
+                        let r = info.rcMonitor;
+                        let w = info.rcWork;
+                        let primary = if (info.dwFlags & 1) != 0 { " (primary)" } else { "" };
+                        lines.push(format!(
+                            "Monitor {}{primary}: bounds=({},{} {}x{}), work=({},{} {}x{})",
+                            idx + 1,
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            w.left,
+                            w.top,
+                            w.right - w.left,
+                            w.bottom - w.top
+                        ));
+                    }
+                }
+                let text = if lines.is_empty() {
+                    "No monitors detected.".to_owned()
+                } else {
+                    lines.join("\n")
+                };
+                Ok(ToolExecutionOutput {
+                    text,
+                    image_base64: None,
+                    image_mime: None,
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                bail!("list_monitors is only supported on Windows")
+            }
+        }
+        "system_media_control" => {
+            let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+            let steps = opt_i32(args, "steps").unwrap_or(1).clamp(1, 20);
+            #[cfg(target_os = "windows")]
+            {
+                let (vk, label, repeatable) = match action.as_str() {
+                    "play_pause" => (0xB3u16, "play/pause", false),
+                    "next" => (0xB0u16, "next track", false),
+                    "previous" => (0xB1u16, "previous track", false),
+                    "mute" => (0xADu16, "mute toggle", false),
+                    "volume_up" => (0xAFu16, "volume up", true),
+                    "volume_down" => (0xAEu16, "volume down", true),
+                    other => bail!("unsupported media action '{other}'"),
+                };
+                let count = if repeatable { steps } else { 1 };
+                for _ in 0..count {
+                    unsafe {
+                        let mut inputs: [windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT; 2] =
+                            std::mem::zeroed();
+                        inputs[0].r#type =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD;
+                        inputs[0].Anonymous.ki.wVk = vk;
+                        inputs[1].r#type =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD;
+                        inputs[1].Anonymous.ki.wVk = vk;
+                        inputs[1].Anonymous.ki.dwFlags =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput(
+                            2,
+                            inputs.as_ptr(),
+                            std::mem::size_of::<
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT,
+                            >() as i32,
+                        );
+                    }
+                }
+                Ok(ToolExecutionOutput {
+                    text: format!("Sent media command: {label} (x{count})."),
+                    image_base64: None,
+                    image_mime: None,
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (action, steps);
+                bail!("system_media_control is only supported on Windows")
+            }
+        }
+        "find_files" => {
+            let query = req_str(args, "query")?;
+            let max_results = opt_i32(args, "max_results").map(|v| v.max(1) as usize);
+            let found = crate::system_tools::find_user_files(query, max_results);
+            let text = if found.is_empty() {
+                format!("No files found matching '{query}'.")
+            } else {
+                found
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "set_timer" => {
+            let label = req_str(args, "label")?;
+            let seconds = args
+                .get("seconds")
+                .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(1) as u64)))
+                .ok_or_else(|| anyhow!("missing or invalid integer argument 'seconds'"))?;
+            let timer = crate::system_tools::set_timer(label, seconds)?;
+            Ok(ToolExecutionOutput {
+                text: format!(
+                    "Timer #{} '{}' set for {} seconds.",
+                    timer.id, timer.label, timer.total_seconds
+                ),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "list_timers" => {
+            let timers = crate::system_tools::list_timers();
+            let text = if timers.is_empty() {
+                "No active timers.".to_owned()
+            } else {
+                timers
+                    .iter()
+                    .map(|(id, label, rem)| format!("#{id}: {label} ({rem}s remaining)"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "cancel_timer" => {
+            let query = req_str(args, "query")?;
+            let count = crate::system_tools::cancel_timer(query);
+            Ok(ToolExecutionOutput {
+                text: format!("Cancelled {count} timer(s) matching '{query}'."),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "system_power" => {
+            let action = req_str(args, "action")?;
+            let text = crate::system_tools::system_power_action(action)?;
+            Ok(ToolExecutionOutput {
+                text,
                 image_base64: None,
                 image_mime: None,
             })

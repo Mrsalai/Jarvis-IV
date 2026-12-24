@@ -30,8 +30,9 @@ use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
 use crate::follow_up::reply_expects_follow_up;
 use crate::settings_io::{
     JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, format_csv_list,
-    is_jarvis_configured, is_launch_on_startup_enabled, load_gui_config, parse_csv_list,
-    provider_preset, save_gui_config, set_launch_on_startup,
+    is_jarvis_configured, is_launch_on_startup_enabled, list_skill_names, load_chat_history,
+    load_gui_config, load_skills_prompt, parse_csv_list, provider_preset, save_chat_history,
+    save_gui_config, set_launch_on_startup,
 };
 use crate::theme::{
     AMBER, BG_DEEP, CYAN_CORE, GREEN_OK, RED_DANGER, TEXT_MUTED, TEXT_PRIMARY, alert_banner_style,
@@ -126,6 +127,96 @@ impl SettingsSection {
     }
 }
 
+/// Filter categories for the Activity Logs panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    /// Show all log entries.
+    All,
+    /// Show voice, wake, user, AI, sleep, and barge-in entries.
+    Voice,
+    /// Show tool, timer, and skill entries.
+    Tools,
+    /// Show cloud escalation boundary entries.
+    Cloud,
+    /// Show emergency stop, error, and approval/denial entries.
+    Alerts,
+}
+
+impl LogFilter {
+    const ALL: &'static [LogFilter] = &[
+        LogFilter::All,
+        LogFilter::Voice,
+        LogFilter::Tools,
+        LogFilter::Cloud,
+        LogFilter::Alerts,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LogFilter::All => "All",
+            LogFilter::Voice => "Voice",
+            LogFilter::Tools => "Tools",
+            LogFilter::Cloud => "Cloud",
+            LogFilter::Alerts => "Alerts",
+        }
+    }
+
+    fn matches(self, line: &str) -> bool {
+        let lower = line.to_ascii_lowercase();
+        match self {
+            LogFilter::All => true,
+            LogFilter::Voice => {
+                line.contains("[VOICE]")
+                    || line.contains("[WAKE]")
+                    || line.contains("[USER]")
+                    || line.contains("[AI]")
+                    || line.contains("[BOT]")
+                    || line.contains("[PROMPT")
+                    || line.contains("[SLEEP]")
+                    || line.contains("[BARGE-IN]")
+            }
+            LogFilter::Tools => {
+                line.contains("[TOOL")
+                    || line.contains("[TIMER]")
+                    || line.contains("[SKILLS]")
+            }
+            LogFilter::Cloud => line.contains("[CLOUD]"),
+            LogFilter::Alerts => {
+                line.contains("[STOP]")
+                    || line.contains("[ERROR]")
+                    || line.contains("[APPROVAL]")
+                    || line.contains("[DENIED]")
+                    || lower.contains("failed")
+                    || lower.contains("error")
+            }
+        }
+    }
+}
+
+fn log_line_color(line: &str) -> iced::Color {
+    let lower = line.to_ascii_lowercase();
+    if line.contains("[STOP]")
+        || line.contains("[ERROR]")
+        || lower.contains("error")
+        || lower.contains("denied")
+    {
+        RED_DANGER
+    } else if line.contains("[CLOUD]") || line.contains("[APPROVAL]") {
+        AMBER
+    } else if line.contains("[TOOL") || line.contains("[TIMER]") || line.contains("[SKILLS]") {
+        CYAN_CORE
+    } else if line.contains("[USER]")
+        || line.contains("[AI]")
+        || line.contains("[BOT]")
+        || line.contains("[VOICE]")
+        || line.contains("[WAKE]")
+    {
+        GREEN_OK
+    } else {
+        TEXT_MUTED
+    }
+}
+
 /// Messages driving the Iced Elm architecture loop.
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -158,6 +249,11 @@ pub enum Message {
     FetchedModels(Result<Vec<String>, String>),
     OpenFolder(PathBuf),
     ClearLogs,
+    ClearChat,
+    UseStarterPrompt(String),
+    LogSearchChanged(String),
+    LogFilterSelected(LogFilter),
+    ReloadSkills,
     WizardNext,
     WizardPrev,
     WizardGoTo(WizardStep),
@@ -278,6 +374,8 @@ pub struct JarvisGuiApp {
     hud_status_text: String,
     hud_user_text: String,
     hud_ai_text: String,
+    hud_active_tool: Option<String>,
+    hud_position_dirty: Option<Instant>,
     reactor_phase: ReactorPhase,
     reactor_angle: f32,
     reactor_pulse: f32,
@@ -306,6 +404,12 @@ pub struct JarvisGuiApp {
     transcript: Vec<(String, String)>,
     prompt_input: String,
     logs: Vec<String>,
+    log_search: String,
+    log_filter: LogFilter,
+    system_vitals: String,
+    last_vitals_refresh: Instant,
+    mic_vu_level: f32,
+    loaded_skills: Vec<String>,
     emergency_stop: bool,
     status_banner: Option<(bool, String)>,
     models_dir_text: String,
@@ -409,6 +513,18 @@ impl JarvisGuiApp {
         let hud_position = load_hud_placement(&home).point();
 
         let confirm_cloud_uploads = config.llm.confirm_cloud_uploads;
+        let initial_transcript = {
+            let loaded = load_chat_history(&home);
+            if loaded.is_empty() {
+                vec![(
+                    "J.A.R.V.I.S.".to_owned(),
+                    "Good evening, sir. All local interface systems are standing by.".to_owned(),
+                )]
+            } else {
+                loaded
+            }
+        };
+        let initial_skills = list_skill_names(&home.skills_dir());
         let mut app = Self {
             home,
             config,
@@ -433,6 +549,8 @@ impl JarvisGuiApp {
             hud_status_text: "Say \"Hey Jarvis\"".to_owned(),
             hud_user_text: String::new(),
             hud_ai_text: String::new(),
+            hud_active_tool: None,
+            hud_position_dirty: None,
             reactor_phase: ReactorPhase::Standby,
             reactor_angle: 0.0,
             reactor_pulse: 0.0,
@@ -458,12 +576,15 @@ impl JarvisGuiApp {
             output_devices,
             open_windows,
             audit_entries,
-            transcript: vec![(
-                "J.A.R.V.I.S.".to_owned(),
-                "Good evening, sir. All local interface systems are standing by.".to_owned(),
-            )],
+            transcript: initial_transcript,
             prompt_input: String::new(),
             logs,
+            log_search: String::new(),
+            log_filter: LogFilter::All,
+            system_vitals: jarvis_desktop::system_tools::get_system_status_summary(),
+            last_vitals_refresh: Instant::now(),
+            mic_vu_level: 0.0,
+            loaded_skills: initial_skills,
             emergency_stop: desktop_control::emergency_stop_requested(),
             status_banner: None,
             models_dir_text,
@@ -500,7 +621,14 @@ impl JarvisGuiApp {
 
     /// Periodic tick driving animations, polling background events, and handling window events.
     pub fn subscription(&self) -> Subscription<Message> {
-        let tick = time::every(Duration::from_millis(16)).map(|_| Message::Tick);
+        let animating = self.hud_visible
+            || (self.control_window.is_some() && self.active_tab == Tab::Dashboard);
+        let interval = if animating {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(150)
+        };
+        let tick = time::every(interval).map(|_| Message::Tick);
         let closes = window::close_requests().map(Message::WindowCloseRequested);
         let win_events = window::events().filter_map(|(id, event)| match event {
             window::Event::Moved(pos) => Some(Message::WindowMoved(id, pos)),
@@ -525,8 +653,8 @@ impl JarvisGuiApp {
                 self.reactor_pulse = (self.reactor_pulse + dt * 2.6) % std::f32::consts::TAU;
                 if self.hud_visible {
                     self.hud_presence = (self.hud_presence + dt / 0.26).min(1.0);
+                    self.orb_time = (self.orb_time + dt) % (std::f32::consts::TAU * 1000.0);
                 }
-                self.orb_time += dt;
                 let in_level = self
                     .voice_worker
                     .as_ref()
@@ -537,11 +665,37 @@ impl JarvisGuiApp {
                     .map_or(0.0, VoiceHandle::output_level);
                 self.orb_anim
                     .update(dt, self.reactor_phase, in_level, out_level);
+                self.mic_vu_level =
+                    (self.mic_vu_level * 0.72).max((in_level * 3.5).clamp(0.0, 1.0));
+                if self.control_window.is_some()
+                    && self.active_tab == Tab::Dashboard
+                    && now.duration_since(self.last_vitals_refresh) >= Duration::from_secs(5)
+                {
+                    self.system_vitals = jarvis_desktop::system_tools::get_system_status_summary();
+                    self.last_vitals_refresh = now;
+                }
                 let voice_task = self.poll_voice_events();
                 self.poll_agent_events();
                 self.poll_model_transfer_events();
                 let tray_task = self.poll_tray_events();
                 let mut tasks = vec![voice_task, tray_task];
+                for due in jarvis_desktop::system_tools::take_due_timers() {
+                    let msg = format!("Timer finished: {}.", due.label);
+                    self.status_banner = Some((true, msg.clone()));
+                    self.push_log(format!("[TIMER] {msg}"));
+                    self.hud_ai_text = msg.clone();
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Approval));
+                        worker.send(VoiceCommand::Speak(msg));
+                    }
+                    tasks.push(self.show_hud_window());
+                }
+                if let Some(dirty_at) = self.hud_position_dirty
+                    && now.duration_since(dirty_at) >= Duration::from_millis(400)
+                {
+                    self.hud_position_dirty = None;
+                    self.persist_hud_position();
+                }
                 if self.hud_visible && self.config.hud.auto_hide_seconds > 0 {
                     let active = matches!(
                         self.reactor_phase,
@@ -622,13 +776,7 @@ impl JarvisGuiApp {
                 if self.hud_window == Some(id) {
                     self.hud_last_activity = Instant::now();
                     self.hud_position = Some(pos);
-                    let _ = save_hud_placement(
-                        &self.home,
-                        HudPlacement {
-                            x: Some(pos.x),
-                            y: Some(pos.y),
-                        },
-                    );
+                    self.hud_position_dirty = Some(Instant::now());
                 }
             }
             Message::WindowClosed(id) => {
@@ -661,9 +809,7 @@ impl JarvisGuiApp {
                 } else if preset.id == "auto" {
                     self.llm_model_text.clear();
                 }
-                if preset.id == "ollama" && self.llm_base_url_text.trim().is_empty() {
-                    self.llm_base_url_text = preset.default_base_url.to_owned();
-                }
+                self.llm_base_url_text = preset.default_base_url.to_owned();
                 self.llm_error = None;
                 self.cloud_prompt_session_approved = false;
                 self.pending_cloud_prompt = None;
@@ -807,6 +953,35 @@ impl JarvisGuiApp {
             }
             Message::ClearLogs => {
                 self.logs.clear();
+            }
+            Message::ClearChat => {
+                self.transcript.clear();
+                self.streaming_reply_idx = None;
+                self.turn_reply_text.clear();
+                save_chat_history(&self.home, &self.transcript);
+                self.status_banner = Some((true, "Conversation history cleared.".to_owned()));
+            }
+            Message::UseStarterPrompt(prompt) => {
+                self.prompt_input.clear();
+                self.submit_user_message(prompt, "typed");
+            }
+            Message::LogSearchChanged(val) => {
+                self.log_search = val;
+            }
+            Message::LogFilterSelected(filter) => {
+                self.log_filter = filter;
+            }
+            Message::ReloadSkills => {
+                let skills_dir = self.home.skills_dir();
+                self.loaded_skills = list_skill_names(&skills_dir);
+                let prompt = load_skills_prompt(&skills_dir);
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::ReloadSkills(prompt));
+                }
+                let count = self.loaded_skills.len();
+                let msg = format!("Reloaded {count} skill(s).");
+                self.push_log(format!("[SKILLS] {msg}"));
+                self.status_banner = Some((true, msg));
             }
             Message::WizardNext => self.wizard_step = self.wizard_step.next(),
             Message::WizardPrev => self.wizard_step = self.wizard_step.prev(),
@@ -994,9 +1169,15 @@ impl JarvisGuiApp {
             }
             Message::TtsSpeedChanged(speed) => {
                 self.config.voice.tts.speed = speed;
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::SetTtsSpeed(speed));
+                }
             }
             Message::TtsVolumeChanged(vol) => {
                 self.config.voice.tts.volume = vol;
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::SetTtsVolume(vol));
+                }
             }
             Message::DesktopEnabledToggled(enabled) => {
                 self.config.desktop.enabled = enabled;
@@ -1150,7 +1331,9 @@ impl JarvisGuiApp {
                     }
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::StopSpeaking);
+                        worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::EmergencyStop));
                     }
+                    self.hud_active_tool = None;
                     self.reactor_phase = ReactorPhase::EmergencyStop;
                     self.push_log("[EMERGENCY STOP] ENGAGED — active turn cancelled, speech stopped, desktop actions blocked.");
                     self.status_banner = Some((
@@ -1228,6 +1411,28 @@ impl JarvisGuiApp {
     }
 
     fn view_hud(&self) -> Element<'_, Message> {
+        let (approval_label, on_allow, on_deny) = if let Some((title, _)) = &self.pending_ask {
+            (
+                Some(title.as_str()),
+                Some(Message::AnswerAsk(true)),
+                Some(Message::AnswerAsk(false)),
+            )
+        } else if let Some((_, dest, _)) = &self.pending_cloud_prompt {
+            let _ = dest;
+            (
+                Some("Send request to cloud?"),
+                Some(Message::ConfirmCloudPrompt {
+                    allow: true,
+                    remember_session: false,
+                }),
+                Some(Message::ConfirmCloudPrompt {
+                    allow: false,
+                    remember_session: false,
+                }),
+            )
+        } else {
+            (None, None, None)
+        };
         crate::floating_hud::view_hud_with_caption(
             FloatingOrbCanvas {
                 anim: self.orb_anim,
@@ -1237,6 +1442,10 @@ impl JarvisGuiApp {
             },
             &self.hud_user_text,
             &self.hud_ai_text,
+            self.hud_active_tool.as_deref(),
+            approval_label,
+            on_allow,
+            on_deny,
             Message::HudStartDrag,
             Message::OpenControlCenter,
         )
@@ -1627,6 +1836,43 @@ impl JarvisGuiApp {
                 ]
                 .spacing(8)
                 .width(Length::Fill),
+                if self.voice_worker.is_some() {
+                    let filled = (self.mic_vu_level * 100.0).round().clamp(0.0, 100.0) as u16;
+                    let remaining = 100u16.saturating_sub(filled);
+                    let bar_color = if filled >= 75 { AMBER } else { CYAN_CORE };
+                    let mut bar_row = row![].width(Length::Fill).height(Length::Fixed(8.0));
+                    if filled > 0 {
+                        bar_row = bar_row.push(
+                            container(Space::new().height(8))
+                                .width(Length::FillPortion(filled))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(bar_color)),
+                                    border: iced::Border {
+                                        radius: 4.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                        );
+                    }
+                    if remaining > 0 {
+                        bar_row = bar_row.push(Space::new().width(Length::FillPortion(remaining)));
+                    }
+                    Element::from(
+                        row![
+                            text("Mic").size(11).color(TEXT_MUTED),
+                            container(bar_row)
+                                .width(Length::Fill)
+                                .height(Length::Fixed(8.0))
+                                .style(subtle_panel_style),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                    )
+                } else {
+                    Element::from(Space::new().height(0))
+                },
             ]
             .spacing(10)
             .align_x(Alignment::Center),
@@ -1661,6 +1907,22 @@ impl JarvisGuiApp {
                     self.open_windows.len().to_string(),
                     TEXT_PRIMARY,
                 ),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
+                stat_chip(
+                    "Skills Loaded",
+                    self.loaded_skills.len().to_string(),
+                    CYAN_CORE,
+                ),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
+                column![
+                    text("System Vitals").size(11).color(TEXT_MUTED),
+                    text(&self.system_vitals).size(11).color(CYAN_CORE),
+                ]
+                .spacing(3),
             ]
             .spacing(8),
         )
@@ -1673,43 +1935,35 @@ impl JarvisGuiApp {
             .width(Length::FillPortion(5));
 
         let transcript_area: Element<'_, Message> = if self.transcript.is_empty() {
-            container(
-                column![
-                    text("No conversation yet").size(15).color(TEXT_PRIMARY),
-                    text("Try saying one of these, or type a message below:")
-                        .size(12)
-                        .color(TEXT_MUTED),
-                    Space::new().height(6),
-                    container(
-                        text("\"Jarvis, open Notepad\"")
-                            .size(13)
-                            .color(CYAN_CORE),
-                    )
-                    .padding([8, 14])
-                    .style(subtle_panel_style),
-                    container(
-                        text("\"What windows are open right now?\"")
-                            .size(13)
-                            .color(CYAN_CORE),
-                    )
-                    .padding([8, 14])
-                    .style(subtle_panel_style),
-                    container(
-                        text("Say \"goodbye\" or \"thank you\" to dismiss the orb")
-                            .size(12)
-                            .color(TEXT_MUTED),
-                    )
-                    .padding([8, 14])
-                    .style(subtle_panel_style),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
+            let starters = [
+                "Check my system status",
+                "What windows are open right now?",
+                "Take a look at my screen",
+                "Set a 5-minute timer for tea",
+            ];
+            let mut starter_col = column![
+                text("No conversation yet").size(15).color(TEXT_PRIMARY),
+                text("Click a starter below, speak, or type a message:")
+                    .size(12)
+                    .color(TEXT_MUTED),
+                Space::new().height(6),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center);
+            for prompt in starters {
+                starter_col = starter_col.push(
+                    button(text(format!("\"{prompt}\"")).size(13).color(CYAN_CORE))
+                        .on_press(Message::UseStarterPrompt(prompt.to_owned()))
+                        .padding([8, 14])
+                        .style(ghost_button),
+                );
+            }
+            container(starter_col)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
         } else {
             let mut transcript_col = column![].spacing(10);
             for (role, line) in &self.transcript {
@@ -1733,18 +1987,35 @@ impl JarvisGuiApp {
                     .style(bubble),
                 );
             }
-            scrollable(transcript_col).height(Length::Fill).into()
+            scrollable(transcript_col)
+                .anchor_bottom()
+                .height(Length::Fill)
+                .into()
         };
 
         let conversation_card = container(
             column![
-                column![
-                    text("Conversation").size(16).color(TEXT_PRIMARY),
-                    text("Speak to J.A.R.V.I.S. or type a message below.")
-                        .size(12)
-                        .color(TEXT_MUTED),
+                row![
+                    column![
+                        text("Conversation").size(16).color(TEXT_PRIMARY),
+                        text("Speak to J.A.R.V.I.S. or type a message below.")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                    Space::new().width(Length::Fill),
+                    if !self.transcript.is_empty() {
+                        Element::from(
+                            button(text("Clear").size(12))
+                                .on_press(Message::ClearChat)
+                                .padding([6, 12])
+                                .style(ghost_button),
+                        )
+                    } else {
+                        Element::from(Space::new().width(0))
+                    },
                 ]
-                .spacing(2),
+                .align_y(Alignment::Center),
                 container(Space::new().height(1))
                     .width(Length::Fill)
                     .style(divider_style),
@@ -2461,13 +2732,31 @@ impl JarvisGuiApp {
                             text("Drop *.md or <name>/SKILL.md files here to extend J.A.R.V.I.S.")
                                 .size(11)
                                 .color(TEXT_MUTED),
+                            text(if self.loaded_skills.is_empty() {
+                                "No custom skills loaded yet.".to_owned()
+                            } else {
+                                format!(
+                                    "Loaded skills ({}): {}",
+                                    self.loaded_skills.len(),
+                                    self.loaded_skills.join(", ")
+                                )
+                            })
+                            .size(11)
+                            .color(GREEN_OK),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
-                        button(text("Open Skills Folder").size(12))
-                            .on_press(Message::OpenFolder(self.home.skills_dir()))
-                            .padding([8, 14])
-                            .style(ghost_button),
+                        row![
+                            button(text("Reload Skills").size(12))
+                                .on_press(Message::ReloadSkills)
+                                .padding([8, 14])
+                                .style(ghost_button),
+                            button(text("Open Skills Folder").size(12))
+                                .on_press(Message::OpenFolder(self.home.skills_dir()))
+                                .padding([8, 14])
+                                .style(ghost_button),
+                        ]
+                        .spacing(8),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -2582,15 +2871,42 @@ impl JarvisGuiApp {
     }
 
     fn view_settings_logs(&self) -> Element<'_, Message> {
-        let body: Element<'_, Message> = if self.logs.is_empty() {
-            text("No activity logs yet.")
-                .size(12)
-                .color(TEXT_MUTED)
-                .into()
+        let needle = self.log_search.trim().to_ascii_lowercase();
+        let filtered: Vec<&String> = self
+            .logs
+            .iter()
+            .rev()
+            .filter(|line| {
+                self.log_filter.matches(line)
+                    && (needle.is_empty() || line.to_ascii_lowercase().contains(&needle))
+            })
+            .take(150)
+            .collect();
+
+        let mut filter_pills = row![].spacing(6);
+        for &filter in LogFilter::ALL {
+            let active = self.log_filter == filter;
+            filter_pills = filter_pills.push(
+                button(text(filter.label()).size(12))
+                    .on_press(Message::LogFilterSelected(filter))
+                    .padding([6, 12])
+                    .style(pill_tab_button(active)),
+            );
+        }
+
+        let body: Element<'_, Message> = if filtered.is_empty() {
+            text(if self.logs.is_empty() {
+                "No activity logs yet."
+            } else {
+                "No log entries match your current filter."
+            })
+            .size(12)
+            .color(TEXT_MUTED)
+            .into()
         } else {
             let mut logs_col = column![].spacing(4);
-            for line in self.logs.iter().rev().take(80) {
-                logs_col = logs_col.push(text(line).size(12).color(TEXT_MUTED));
+            for line in filtered {
+                logs_col = logs_col.push(text(line).size(12).color(log_line_color(line)));
             }
             scrollable(logs_col).height(340).into()
         };
@@ -2600,7 +2916,7 @@ impl JarvisGuiApp {
                 row![
                     column![
                         text("Activity Logs").size(20).color(TEXT_PRIMARY),
-                        text("Recent voice, wake word, and system events.")
+                        text("Recent voice, wake word, tool, cloud, and system events.")
                             .size(12)
                             .color(TEXT_MUTED),
                     ]
@@ -2611,6 +2927,15 @@ impl JarvisGuiApp {
                         .padding([7, 14])
                         .style(ghost_button),
                 ]
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Filter logs...", &self.log_search)
+                        .on_input(Message::LogSearchChanged)
+                        .padding(8)
+                        .width(Length::Fill),
+                    filter_pills,
+                ]
+                .spacing(10)
                 .align_y(Alignment::Center),
                 body,
             ]
@@ -2760,6 +3085,24 @@ impl JarvisGuiApp {
                 }
                 TrayEvent::ToggleEmergencyStop => {
                     tasks.push(self.update(Message::ToggleEmergencyStop));
+                }
+                TrayEvent::HotkeySummon => {
+                    if self.emergency_stop {
+                        self.push_log("[HOTKEY] Alt+J ignored while Emergency Stop is active.");
+                    } else {
+                        self.push_log("[HOTKEY] Alt+J summon triggered.");
+                        if let Some(worker) = &self.voice_worker {
+                            if worker.is_speaking() {
+                                worker.send(VoiceCommand::StopSpeaking);
+                            }
+                            worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Wake));
+                            worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                        }
+                        self.reactor_phase = ReactorPhase::Listening;
+                        self.hud_status_text = "Listening...".to_owned();
+                        self.hud_last_activity = Instant::now();
+                        tasks.push(self.ensure_hud_open());
+                    }
                 }
                 TrayEvent::Quit => {
                     tasks.push(self.update(Message::QuitApp));
@@ -2968,18 +3311,35 @@ impl JarvisGuiApp {
                         self.speech_chunker = SentenceChunker::new(48);
                         self.streaming_reply_idx = None;
                         self.turn_reply_text.clear();
+                        self.hud_user_text.clear();
+                        self.hud_ai_text.clear();
+                        self.hud_active_tool = None;
                         self.pending_ask = None;
                         if let Some(agent) = &self.agent_bridge {
                             agent.send(AgentCommand::StopTurn);
                         }
                         if let Some(worker) = &self.voice_worker {
                             worker.send(VoiceCommand::StopSpeaking);
+                            worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Sleep));
                         }
                         if !self.emergency_stop {
                             self.reactor_phase = ReactorPhase::Standby;
                             self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
                         }
                         tasks.push(self.hide_hud_window());
+                        continue;
+                    }
+                    if self.pending_cloud_prompt.is_some()
+                        && let Some(allow) = parse_voice_approval(&text)
+                    {
+                        self.push_log(format!(
+                            "[CLOUD GUARD] User {} cloud upload by voice (\"{text}\").",
+                            if allow { "ALLOWED" } else { "CANCELLED" }
+                        ));
+                        let _ = self.update(Message::ConfirmCloudPrompt {
+                            allow,
+                            remember_session: false,
+                        });
                         continue;
                     }
                     if self.pending_ask.is_some()
@@ -3051,6 +3411,15 @@ impl JarvisGuiApp {
                 "[CLOUD GUARD] Paused {source} prompt for approval -> {destination}: \"{preview}\""
             ));
             self.pending_cloud_prompt = Some((text, destination, context_summary));
+            if source == "voice"
+                && let Some(worker) = &self.voice_worker
+            {
+                worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Approval));
+                worker.send(VoiceCommand::Speak(
+                    "This request goes to the cloud. Say yes to send or no to cancel.".to_owned(),
+                ));
+                worker.send(VoiceCommand::TurnFinished { expect_reply: true });
+            }
             return;
         }
         self.dispatch_user_message(text, source);
@@ -3061,6 +3430,7 @@ impl JarvisGuiApp {
         self.hud_user_text = text.clone();
         self.hud_ai_text.clear();
         self.transcript.push(("You".to_owned(), text.clone()));
+        save_chat_history(&self.home, &self.transcript);
         self.streaming_reply_idx = None;
         self.turn_reply_text.clear();
         self.speech_chunker = SentenceChunker::new(48);
@@ -3109,6 +3479,7 @@ impl JarvisGuiApp {
                     }
                 }
                 AgentEvent::ToolStarted { name, args } => {
+                    self.hud_active_tool = Some(name.clone());
                     if args.is_empty() {
                         self.push_log(format!("[TOOL CALL] {name}"));
                     } else {
@@ -3116,11 +3487,13 @@ impl JarvisGuiApp {
                     }
                 }
                 AgentEvent::ToolFinished { name, ok, summary } => {
+                    self.hud_active_tool = None;
                     let tag = if ok { "TOOL OK" } else { "TOOL BLOCKED/ERR" };
                     self.push_log(format!("[{tag}] {name} -> {summary}"));
                     self.audit_entries = desktop_control::recent_desktop_audit(20);
                 }
                 AgentEvent::TurnFinished => {
+                    self.hud_active_tool = None;
                     let reply_trimmed = self.turn_reply_text.trim();
                     if !reply_trimmed.is_empty() {
                         let preview: String = reply_trimmed.chars().take(240).collect();
@@ -3128,15 +3501,24 @@ impl JarvisGuiApp {
                     }
                     let expect_reply = reply_expects_follow_up(&self.turn_reply_text);
                     self.turn_reply_text.clear();
+                    self.streaming_reply_idx = None;
+                    save_chat_history(&self.home, &self.transcript);
+                    let mut queued_tail = false;
                     if let Some(tail) = self.speech_chunker.flush()
                         && let Some(worker) = &self.voice_worker
                     {
                         worker.send(VoiceCommand::Speak(tail));
+                        queued_tail = true;
                     }
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::TurnFinished { expect_reply });
                     }
-                    if !self.emergency_stop {
+                    let still_speaking = queued_tail
+                        || self
+                            .voice_worker
+                            .as_ref()
+                            .is_some_and(VoiceHandle::is_speaking);
+                    if !self.emergency_stop && !still_speaking {
                         self.reactor_phase = ReactorPhase::Standby;
                     }
                 }
@@ -3144,6 +3526,7 @@ impl JarvisGuiApp {
                     self.push_log(format!("[APPROVAL REQUESTED] {title}: {body}"));
                     self.pending_ask = Some((title.clone(), body));
                     if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Approval));
                         worker.send(VoiceCommand::Speak(format!(
                             "{title}. Say yes to allow or no to deny."
                         )));

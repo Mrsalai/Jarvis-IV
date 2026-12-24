@@ -194,19 +194,37 @@ pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec
     let step_num = src_rate as u64 / g;
     let step_den = (dst_rate as u64 / g).max(1);
 
-    // Precompute one 24-tap kernel per fractional phase. Typical audio rates reduce to a few
-    // hundred phases; extremely odd rate pairs fall back to on-the-fly kernel evaluation.
-    let mut phase_table: Vec<f64> = Vec::new();
-    if step_den <= MAX_TABLE_PHASES {
-        phase_table.reserve((step_den as usize) * TAPS);
-        for phase in 0..step_den {
-            let frac = phase as f64 / step_den as f64;
-            for tap in 0..TAPS {
-                let offset = FIRST_OFFSET + tap as isize;
-                phase_table.push(sinc_blackman_tap(frac - offset as f64, fc));
+    // Precompute and cache one 24-tap kernel per fractional phase per (src_rate, dst_rate).
+    // Typical audio rates reduce to a few hundred phases; extremely odd rate pairs fall back
+    // to on-the-fly kernel evaluation.
+    static SINC_TABLE_CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<(u32, u32), Arc<Vec<f64>>>>,
+    > = std::sync::OnceLock::new();
+    let cached_table: Option<Arc<Vec<f64>>> = if step_den <= MAX_TABLE_PHASES {
+        let cache = SINC_TABLE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(existing) = guard.get(&(src_rate, dst_rate))
+        {
+            Some(Arc::clone(existing))
+        } else {
+            let mut table = Vec::with_capacity((step_den as usize) * TAPS);
+            for phase in 0..step_den {
+                let frac = phase as f64 / step_den as f64;
+                for tap in 0..TAPS {
+                    let offset = FIRST_OFFSET + tap as isize;
+                    table.push(sinc_blackman_tap(frac - offset as f64, fc));
+                }
             }
+            let arc = Arc::new(table);
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert((src_rate, dst_rate), Arc::clone(&arc));
+            }
+            Some(arc)
         }
-    }
+    } else {
+        None
+    };
+    let phase_table: &[f64] = cached_table.as_deref().map_or(&[], Vec::as_slice);
 
     let src_len = samples.len() as isize;
     let mut out = Vec::with_capacity(out_len);

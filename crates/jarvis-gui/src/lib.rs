@@ -8,6 +8,7 @@ pub mod arc_reactor;
 pub mod floating_hud;
 pub mod floating_orb;
 pub mod follow_up;
+pub mod mcp_desktop;
 pub mod settings_io;
 pub mod theme;
 pub mod tray;

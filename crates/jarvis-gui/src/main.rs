@@ -11,6 +11,12 @@ fn main() -> iced::Result {
             "--gui" => mode = LaunchMode::ControlCenter,
             "--setup" => mode = LaunchMode::SetupWizard,
             "--hud" => mode = LaunchMode::HudOnly,
+            "--mcp-desktop" => {
+                if let Err(err) = jarvis_gui::mcp_desktop::run_stdio_mcp_server() {
+                    eprintln!("jarvis mcp-desktop error: {err}");
+                }
+                return Ok(());
+            }
             _ => {}
         }
     }

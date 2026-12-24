@@ -542,8 +542,16 @@ impl SentenceChunker {
                 continue;
             }
             if matches!(ch, '.' | '!' | '?') {
+                let mut check_idx = end_idx;
+                while let Some(&b) = bytes.get(check_idx) {
+                    if matches!(b, b'"' | b'\'' | b')' | b']') {
+                        check_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let followed_by_ws = bytes
-                    .get(end_idx)
+                    .get(check_idx)
                     .is_some_and(|b| matches!(b, b' ' | b'\n' | b'\r'));
                 if !followed_by_ws {
                     continue;
@@ -551,7 +559,7 @@ impl SentenceChunker {
                 if ch == '.' && is_abbreviation(&self.buf[..=i]) {
                     continue;
                 }
-                return Some(end_idx);
+                return Some(check_idx);
             }
         }
         None

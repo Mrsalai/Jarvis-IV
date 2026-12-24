@@ -9,6 +9,7 @@
 
 pub mod aec;
 pub mod capture;
+pub mod chimes;
 pub mod device_watch;
 pub mod loopback;
 pub mod playback;

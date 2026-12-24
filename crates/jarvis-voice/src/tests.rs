@@ -536,3 +536,23 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
         );
     }
 }
+
+#[test]
+fn chimes_render_non_empty_finite_samples() {
+    use crate::audio::chimes::{ChimeKind, render_chime};
+
+    for kind in [
+        ChimeKind::Wake,
+        ChimeKind::Captured,
+        ChimeKind::Sleep,
+        ChimeKind::Approval,
+        ChimeKind::EmergencyStop,
+    ] {
+        let pcm = render_chime(kind);
+        assert!(!pcm.is_empty(), "{kind:?} chime must not be empty");
+        assert!(
+            pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "{kind:?} chime samples must stay finite within [-1.0, 1.0]"
+        );
+    }
+}

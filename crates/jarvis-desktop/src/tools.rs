@@ -15,7 +15,7 @@ use crate::config::DesktopControlConfig;
 use crate::desktop_control;
 
 /// Number of desktop tools registered when enabled.
-pub const DESKTOP_TOOL_COUNT: usize = 24;
+pub const DESKTOP_TOOL_COUNT: usize = 34;
 
 /// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`.
 ///
@@ -81,9 +81,15 @@ pub fn register_desktop_tools(
 
 fn tool_footprint(name: &str) -> Touches {
     match name {
-        "list_windows" | "list_elements" | "find_element" | "capture_screen" => {
-            Touches::Independent
-        }
+        "list_windows"
+        | "list_elements"
+        | "find_element"
+        | "capture_screen"
+        | "get_system_status"
+        | "list_monitors"
+        | "find_files"
+        | "list_timers"
+        | "get_clipboard" => Touches::Independent,
         _ => Touches::Writes(Scope::Anything),
     }
 }
@@ -136,12 +142,15 @@ async fn run_desktop_tool(
     std::thread::Builder::new()
         .name("jarvis-desktop-tool".to_owned())
         .spawn(move || {
-            let mut effective_cfg = (*cfg).clone();
-            // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
-            // When a call reaches execution, it was already allowed or explicitly approved.
-            effective_cfg.allow_risky_actions = true;
-            let outcome = desktop_control::execute_tool_with_config(&name, &args, &effective_cfg)
-                .map_err(|err| ToolExecutionError::other(format!("{err:#}")));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut effective_cfg = (*cfg).clone();
+                // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
+                // When a call reaches execution, it was already allowed or explicitly approved.
+                effective_cfg.allow_risky_actions = true;
+                desktop_control::execute_tool_with_config(&name, &args, &effective_cfg)
+                    .map_err(|err| ToolExecutionError::other(format!("{err:#}")))
+            }))
+            .unwrap_or_else(|_| Err(ToolExecutionError::other("desktop tool thread panicked")));
             if let Ok(mut guard) = tx.lock() {
                 guard.value = Some(outcome);
                 if let Some(waker) = guard.waker.take() {

@@ -1,0 +1,163 @@
+//! Minimal stdio JSON-RPC 2.0 MCP server exposing `jarvis-desktop` tools.
+//!
+//! Invoked via `jarvis.exe --mcp-desktop` so external MCP clients (such as `agy`)
+//! can call JARVIS native Windows tools gated by `jarvis-policy`.
+
+use std::io::{BufRead, Write};
+
+use jarvis_desktop::config::DesktopControlConfig;
+use jarvis_desktop::desktop_control;
+use jarvis_policy::{ActionTier, JarvisPolicySettings, app_list_refusal, classify_tool_call};
+use serde_json::{Map, Value, json};
+
+/// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.
+pub fn run_stdio_mcp_server() -> std::io::Result<()> {
+    desktop_control::ensure_dpi_aware();
+    let cfg = DesktopControlConfig::default();
+    let policy = JarvisPolicySettings::default();
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let Ok(raw) = line else {
+            break;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error" }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let Some(id_val) = id else {
+            // Notification (e.g. notifications/initialized); no response required.
+            continue;
+        };
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "jarvis-desktop",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "tools": desktop_control::tool_definitions_mcp()
+                }
+            }),
+            "tools/call" => handle_tools_call(id_val, &params, &cfg, &policy),
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {method}")
+                }
+            }),
+        };
+
+        writeln!(out, "{response}")?;
+        out.flush()?;
+    }
+
+    Ok(())
+}
+
+fn handle_tools_call(
+    id: Value,
+    params: &Value,
+    cfg: &DesktopControlConfig,
+    policy: &JarvisPolicySettings,
+) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32602, "message": "Missing tool name" }
+        });
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let args_map: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
+
+    if let Some(refusal) = app_list_refusal(name, &args_map, policy) {
+        return tool_error_result(id, refusal);
+    }
+
+    let (tier, reason) = classify_tool_call(name, &args_map, policy);
+    if tier == ActionTier::Risky && !policy.allow_risky_actions {
+        let msg = reason.unwrap_or_else(|| format!("Tool `{name}` requires approval."));
+        return tool_error_result(
+            id,
+            format!("Blocked by jarvis-policy (Risky action): {msg}"),
+        );
+    }
+
+    match desktop_control::execute_tool_with_config(name, &args, cfg) {
+        Ok(output) => {
+            let mut content = vec![json!({
+                "type": "text",
+                "text": output.text
+            })];
+            if let Some(b64) = output.image_base64 {
+                content.push(json!({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": output.image_mime.unwrap_or("image/jpeg")
+                }));
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": content,
+                    "isError": false
+                }
+            })
+        }
+        Err(err) => tool_error_result(id, format!("{err:#}")),
+    }
+}
+
+fn tool_error_result(id: Value, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        }
+    })
+}

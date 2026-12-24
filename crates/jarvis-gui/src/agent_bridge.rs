@@ -43,6 +43,8 @@ pub enum AgentCommand {
     ConfigureProvider(LlmProviderConfig),
     /// Update safety policy settings live without restarting.
     UpdatePolicy(JarvisPolicySettings),
+    /// Reload custom skills Markdown prompt live without restarting.
+    ReloadSkills(String),
     /// Stop the agent thread cleanly.
     Shutdown,
 }
@@ -174,7 +176,7 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
 
     let cfg = load_gui_config(&home);
     let skills_prompt = load_skills_prompt(&home.skills_dir());
-    let persona_prompt = {
+    let mut persona_prompt = {
         let base = select_prompt(&cfg.persona, VoiceMode(true));
         if skills_prompt.is_empty() {
             base.to_owned()
@@ -262,7 +264,7 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
                 &emergency_stop,
                 &evt_tx,
                 &mut agy_backend,
-                &persona_prompt,
+                &mut persona_prompt,
             ) {
                 return;
             }
@@ -276,7 +278,16 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
 
         app.update();
 
-        match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+        let idle_timeout = app
+            .world()
+            .get_resource::<BridgeState>()
+            .is_some_and(|s| !s.was_active && s.pending_approvals.is_empty());
+        let wait = if idle_timeout {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(25)
+        };
+        match cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
                 if !handle_command(
                     cmd,
@@ -285,7 +296,7 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
                     &emergency_stop,
                     &evt_tx,
                     &mut agy_backend,
-                    &persona_prompt,
+                    &mut persona_prompt,
                 ) {
                     return;
                 }
@@ -449,7 +460,7 @@ fn handle_command(
     emergency_stop: &EmergencyStop,
     evt_tx: &Sender<AgentEvent>,
     agy_backend: &mut Option<AgyBackend>,
-    persona_prompt: &str,
+    persona_prompt: &mut String,
 ) -> bool {
     match cmd {
         AgentCommand::Shutdown => {
@@ -510,6 +521,21 @@ fn handle_command(
             if let Some(mut res) = world.get_resource_mut::<PolicyConfig>() {
                 res.0 = policy;
             }
+            true
+        }
+        AgentCommand::ReloadSkills(skills_prompt) => {
+            if let Some(mut res) = world.get_resource_mut::<SkillsPrompt>() {
+                res.0 = skills_prompt.clone();
+            }
+            if let Some(persona) = world.get_resource::<PersonaPromptConfig>() {
+                let base = select_prompt(&persona.settings, persona.voice_mode);
+                *persona_prompt = if skills_prompt.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!("{base}\n\n{skills_prompt}")
+                };
+            }
+            let _ = evt_tx.send(AgentEvent::Status("Skills reloaded.".to_owned()));
             true
         }
     }

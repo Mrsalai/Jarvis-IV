@@ -113,6 +113,8 @@ impl EchoCanceller {
         self.ratio_baseline = 0.0;
         self.double_talk_hold = 0;
         self.reference_run = 0;
+        self.norm = 0.0;
+        self.norm_recalc_counter = 0;
     }
 
     /// Returns true once the canceller has accumulated enough reference audio to have
@@ -230,7 +232,7 @@ impl EchoCanceller {
                 let gain = step * *sample;
                 if gain.is_finite() {
                     for (w, tap) in weights.iter_mut().zip(window.iter()) {
-                        *w = (*w + gain * *tap).clamp(-4.0, 4.0);
+                        *w += gain * *tap;
                     }
                 }
                 if *reference_run > DTD_WARMUP_SAMPLES && *mic_ema > DTD_FLOOR {

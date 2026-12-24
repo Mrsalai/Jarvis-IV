@@ -23,6 +23,8 @@ pub mod vad;
 pub mod wakeword;
 pub mod worker;
 
+pub use audio::chimes::ChimeKind;
+
 #[cfg(feature = "harness")]
 use bevy_app::OnAppExitSystems;
 #[cfg(feature = "harness")]

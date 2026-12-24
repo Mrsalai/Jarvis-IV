@@ -45,6 +45,9 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.release.package.jarvis-voice]
+opt-level = 3
+
 [workspace.dependencies]
 anyhow = "1"
 async-channel = "2.3"

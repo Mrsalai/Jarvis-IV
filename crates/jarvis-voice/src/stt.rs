@@ -782,12 +782,20 @@ impl WhisperStt {
         let transcribe_token = token_id(TRANSCRIBE_TOKEN)?;
         let no_timestamps_token = token_id(NO_TIMESTAMPS_TOKEN)?;
 
-        let language_token = if config.vocab_size >= 51865 {
-            tokenizer.token_to_id(&format!("<|{language}|>"))
+        let norm_lang = {
+            let lowered = language.trim().to_ascii_lowercase();
+            let base = lowered.split(['-', '_']).next().unwrap_or("");
+            match base {
+                "english" => "en".to_owned(),
+                other => other.to_owned(),
+            }
+        };
+        let language_token = if config.vocab_size >= 51865 && !norm_lang.is_empty() {
+            tokenizer.token_to_id(&format!("<|{norm_lang}|>"))
         } else {
             None
         };
-        let prompt_enabled = language.trim().to_ascii_lowercase().starts_with("en");
+        let prompt_enabled = norm_lang.starts_with("en");
         let prompt_tokens = if prompt_enabled {
             let mut tokens = build_decoder_prompt_tokens(&tokenizer, &build_prompt_text(&[]));
             tokens.truncate(MAX_PROMPT_TOKENS);

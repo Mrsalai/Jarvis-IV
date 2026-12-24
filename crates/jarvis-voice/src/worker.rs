@@ -41,6 +41,12 @@ pub enum VoiceCommand {
     SetMuted(bool),
     /// Switch TTS backend between Piper and Kokoro voice identifiers.
     SetVoice(String),
+    /// Update TTS speaking speed live (`0.6..=1.8`).
+    SetTtsSpeed(f32),
+    /// Update TTS output volume live (`0.0..=1.5`).
+    SetTtsVolume(f32),
+    /// Play a short procedural Stark-style earcon immediately.
+    PlayChime(crate::audio::chimes::ChimeKind),
     /// Shut down worker threads and close audio streams.
     Shutdown,
 }
@@ -103,6 +109,15 @@ impl VoiceHandle {
             }
             VoiceCommand::SetVoice(voice) => {
                 let _ = self.tts_tx.send(TtsJob::SwitchVoice(voice.clone()));
+            }
+            VoiceCommand::SetTtsSpeed(speed) => {
+                let _ = self.tts_tx.send(TtsJob::SetSpeed(*speed));
+            }
+            VoiceCommand::SetTtsVolume(vol) => {
+                let _ = self.tts_tx.send(TtsJob::SetVolume(*vol));
+            }
+            VoiceCommand::PlayChime(kind) => {
+                let _ = self.tts_tx.send(TtsJob::PlayChime(*kind));
             }
             VoiceCommand::Shutdown => {
                 self.tts_generation.fetch_add(1, Ordering::AcqRel);
@@ -177,6 +192,9 @@ impl Drop for VoiceHandle {
 enum TtsJob {
     Speak { text: String, generation: u64 },
     SwitchVoice(String),
+    SetSpeed(f32),
+    SetVolume(f32),
+    PlayChime(crate::audio::chimes::ChimeKind),
     Shutdown,
 }
 
@@ -450,11 +468,25 @@ fn run_tts_loop(
         None
     };
 
-    let speed = settings.tts.speed;
+    let mut speed = settings.tts.speed;
 
     while let Ok(job) = rx.recv() {
         match job {
             TtsJob::Shutdown => break,
+            TtsJob::SetSpeed(s) => {
+                if s.is_finite() {
+                    speed = s.clamp(0.6, 1.8);
+                }
+            }
+            TtsJob::SetVolume(v) => {
+                if v.is_finite() {
+                    player.set_volume(v.clamp(0.0, 1.5));
+                }
+            }
+            TtsJob::PlayChime(kind) => {
+                let pcm = crate::audio::chimes::render_chime(kind);
+                player.play_samples_immediate(pcm, crate::audio::chimes::CHIME_SAMPLE_RATE);
+            }
             TtsJob::SwitchVoice(voice) => match load_tts_engine(&settings, &models_root, &voice) {
                 Ok(tts) => {
                     engine = Some(tts);
@@ -780,7 +812,11 @@ fn run_audio_loop(
                         arm_follow_up_after_speech = false;
                     }
                 }
-                VoiceCommand::Speak(_) | VoiceCommand::SetVoice(_) => {}
+                VoiceCommand::Speak(_)
+                | VoiceCommand::SetVoice(_)
+                | VoiceCommand::SetTtsSpeed(_)
+                | VoiceCommand::SetTtsVolume(_)
+                | VoiceCommand::PlayChime(_) => {}
             }
         }
 
@@ -882,6 +918,9 @@ fn run_audio_loop(
                 if is_speaking {
                     tts_generation.fetch_add(1, Ordering::AcqRel);
                     player.stop();
+                    echo_reader.clear();
+                    aec.reset_history();
+                    wake_buf.clear();
                     emit(
                         &evt_tx,
                         &wake,
@@ -890,6 +929,10 @@ fn run_audio_loop(
                         },
                     );
                 } else {
+                    let pcm = crate::audio::chimes::render_chime(
+                        crate::audio::chimes::ChimeKind::Wake,
+                    );
+                    player.play_samples_immediate(pcm, crate::audio::chimes::CHIME_SAMPLE_RATE);
                     emit(
                         &evt_tx,
                         &wake,
@@ -921,7 +964,10 @@ fn run_audio_loop(
         }
 
         if state == ListenState::Standby {
-            if settings.wake_word.enabled && stt.is_some() {
+            let needs_whisper_fallback = !wake_detector
+                .as_ref()
+                .is_some_and(WakeWordDetector::has_alias);
+            if settings.wake_word.enabled && needs_whisper_fallback && stt.is_some() {
                 vad_buf.extend(samples.iter().copied());
                 while vad_buf.len() >= VAD_CHUNK_SAMPLES {
                     for (dst, src) in vad_chunk.iter_mut().zip(vad_buf.drain(..VAD_CHUNK_SAMPLES)) {
