@@ -203,39 +203,83 @@ fn url_host(url: &str) -> String {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
-    without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.trim().to_ascii_lowercase()
+}
+
+fn url_rule_matches(host: &str, rule: &str) -> bool {
+    let rule = rule
+        .trim()
         .to_ascii_lowercase()
+        .trim_start_matches('.')
+        .to_string();
+    if rule.is_empty() {
+        return false;
+    }
+    let host = host.trim().to_ascii_lowercase();
+    host == rule || host.ends_with(&format!(".{rule}"))
 }
 
 pub fn check_url_policy(url: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
     let host = url_host(url);
     let target = if host.is_empty() { url } else { &host };
-    check_named_rules("URL host", target, &cfg.url_allowlist, &cfg.url_denylist)
+    if cfg.url_denylist.iter().any(|r| url_rule_matches(target, r)) {
+        bail!("URL host '{target}' is blocked by the desktop safety deny list");
+    }
+    let allow: Vec<&String> = cfg
+        .url_allowlist
+        .iter()
+        .filter(|r| !r.trim().is_empty())
+        .collect();
+    if !allow.is_empty() && !allow.iter().any(|r| url_rule_matches(target, r)) {
+        bail!("URL host '{target}' is not on the desktop safety allow list");
+    }
+    Ok(())
 }
 
 pub fn check_window_policy(query: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
     check_named_rules("Window", query, &cfg.app_allowlist, &cfg.app_denylist)
 }
 
+fn canonical_key_alias(part: &str) -> &str {
+    match part {
+        "control" | "ctrl" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => "ctrl",
+        "alt" | "lalt" | "ralt" | "menu" => "alt",
+        "shift" | "lshift" | "rshift" => "shift",
+        "win" | "lwin" | "rwin" | "meta" | "cmd" | "super" => "win",
+        "delete" | "del" => "del",
+        "escape" | "esc" => "esc",
+        other => other,
+    }
+}
+
 /// Normalizes shortcut tokens and detects shortcuts that can close apps/sessions or lock the PC.
 pub fn is_destructive_key_combo(combo: &str) -> bool {
-    let tokens: Vec<String> = combo
-        .split('+')
+    let lowered: Vec<String> = combo
+        .split(|c: char| c == '+' || c.is_whitespace())
         .map(|part| part.trim().to_ascii_lowercase())
         .filter(|part| !part.is_empty())
         .collect();
-    let has = |name: &str| tokens.iter().any(|t| t == name);
+    let has = |name: &str| {
+        lowered
+            .iter()
+            .any(|t| canonical_key_alias(t.as_str()) == name)
+    };
     (has("alt") && has("f4"))
         || (has("ctrl") && has("w"))
         || (has("ctrl") && has("f4"))
         || (has("win") && has("l"))
         || (has("ctrl") && has("alt") && has("del"))
-        || (has("ctrl") && has("alt") && has("delete"))
         || (has("ctrl") && has("shift") && has("esc"))
-        || (has("shift") && has("delete"))
         || (has("shift") && has("del"))
 }
 
@@ -986,14 +1030,20 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     thread::sleep(Duration::from_millis(12));
 
     let steps = 10;
+    let dx = f64::from(x2) - f64::from(x1);
+    let dy = f64::from(y2) - f64::from(y1);
+    let mut move_res = Ok(());
     for step in 1..=steps {
         let t = step as f64 / steps as f64;
-        let ix = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
-        let iy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+        let ix = (f64::from(x1) + dx * t).round() as i32;
+        let iy = (f64::from(y1) + dy * t).round() as i32;
         if separate {
             ai_cursor::show_at(ix, iy);
         }
-        set_real_cursor(ix, iy)?;
+        if let Err(err) = set_real_cursor(ix, iy) {
+            move_res = Err(err);
+            break;
+        }
         thread::sleep(Duration::from_millis(4));
     }
 
@@ -1005,7 +1055,7 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
         let _ = set_real_cursor(sx, sy);
     }
 
-    up_res
+    move_res.and(up_res)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1849,7 +1899,10 @@ pub fn clean_app_target(target: &str) -> String {
     } else {
         tokens.join(" ")
     };
-    if cleaned.len() > 4 && cleaned[cleaned.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if cleaned.len() > 4
+        && let Some(tail) = cleaned.as_bytes().last_chunk::<4>()
+        && tail.eq_ignore_ascii_case(b".exe")
+    {
         cleaned.truncate(cleaned.len() - 4);
     }
     cleaned
@@ -2394,11 +2447,24 @@ fn valve_value_after_key(line: &str, key: &str) -> Option<String> {
     let rest = rest.trim_start();
     let chars = rest.strip_prefix('\"')?.chars();
     let mut value = String::new();
+    let mut escaped = false;
     for ch in chars {
-        if ch == '"' {
-            return Some(unescape_valve_value(&value));
+        if escaped {
+            match ch {
+                '\\' | '"' => value.push(ch),
+                other => {
+                    value.push('\\');
+                    value.push(other);
+                }
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(value);
+        } else {
+            value.push(ch);
         }
-        value.push(ch);
     }
     None
 }
@@ -3522,9 +3588,7 @@ pub fn execute_tool_with_config(
                 risky_action_allowed(&format!("keyboard_press '{combo}'"), cfg)?;
             }
         }
-        "keyboard_type" | "set_text"
-            if crate::ui_automation::focused_element_is_password() =>
-        {
+        "keyboard_type" if crate::ui_automation::focused_element_is_password() => {
             bail!("Refusing to write into a password/sensitive field.");
         }
         _ => {}
@@ -3545,7 +3609,15 @@ fn execute_tool_inner(
 ) -> Result<ToolExecutionOutput> {
     match name {
         "capture_screen" => {
-            let max_width = opt_i32(args, "max_width").unwrap_or(1024).max(0) as u32;
+            let cfg_max = cfg.screenshot_max_width;
+            let req = opt_i32(args, "max_width").map(|v| v.max(0) as u32);
+            let max_width = match (req, cfg_max) {
+                (Some(0), c) if c > 0 => c,
+                (Some(r), c) if c > 0 => r.min(c),
+                (Some(r), _) => r,
+                (None, c) if c > 0 => c,
+                (None, _) => 1024,
+            };
             let (jpeg, img_w, img_h, screen_w, screen_h) = capture_screen_jpeg(max_width)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             Ok(ToolExecutionOutput {

@@ -66,8 +66,8 @@ impl TrayHandle {
     pub fn shutdown(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            let raw = self.hwnd.swap(0, Ordering::SeqCst);
-            if raw != 0 {
+            let raw = self.hwnd.swap(-1, Ordering::SeqCst);
+            if raw > 0 {
                 // SAFETY: `raw` is a valid HWND created by this handle's tray thread until destroyed.
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -107,7 +107,7 @@ mod win32_tray {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
         IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
         PostMessageW, PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
@@ -316,7 +316,12 @@ mod win32_tray {
                 }
                 0
             }
-            WM_CLOSE | WM_DESTROY => {
+            WM_CLOSE => {
+                // SAFETY: Triggers WM_DESTROY to clean up the tray icon and exit the loop.
+                unsafe { let _ = DestroyWindow(hwnd); };
+                0
+            }
+            WM_DESTROY => {
                 TRAY_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().take() {
                         // SAFETY: Removes the registered tray icon and releases any custom HICON.
@@ -388,7 +393,13 @@ mod win32_tray {
             if hwnd == 0 {
                 return;
             }
-            hwnd_out.store(hwnd, Ordering::SeqCst);
+            if hwnd_out
+                .compare_exchange(0, hwnd, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
 
             let custom_icon = create_reactor_icon();
             let hicon = if custom_icon != 0 {

@@ -28,7 +28,7 @@ use rig_harness::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[cfg(all(test, feature = "harness"))]
+#[cfg(test)]
 mod tests;
 
 /// Plugin identifier recorded in gate decisions and approval reasons.
@@ -191,6 +191,23 @@ pub fn classify_tool_call(
                 (ActionTier::Reversible, None)
             }
         }
+        "desktop_actions" => {
+            if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+                for step in steps {
+                    let Some(step_obj) = step.as_object() else {
+                        continue;
+                    };
+                    let Some(action) = step_obj.get("action").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let (tier, reason) = classify_tool_call(action, step_obj, settings);
+                    if tier == ActionTier::Risky {
+                        return (ActionTier::Risky, reason);
+                    }
+                }
+            }
+            (ActionTier::Reversible, None)
+        }
         _ => (ActionTier::Reversible, None),
     }
 }
@@ -201,7 +218,35 @@ pub fn app_list_refusal(
     args: &Map<String, Value>,
     settings: &JarvisPolicySettings,
 ) -> Option<String> {
-    if !matches!(name, "launch_app" | "focus_window" | "close_window") {
+    if name == "desktop_actions" {
+        if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                let Some(step_obj) = step.as_object() else {
+                    continue;
+                };
+                let Some(action) = step_obj.get("action").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(refusal) = app_list_refusal(action, step_obj, settings) {
+                    return Some(refusal);
+                }
+            }
+        }
+        return None;
+    }
+
+    if !matches!(
+        name,
+        "launch_app"
+            | "focus_window"
+            | "close_window"
+            | "snap_window"
+            | "maximize_window"
+            | "minimize_window"
+            | "resize_window"
+            | "move_window_to_monitor"
+            | "hide_other_windows"
+    ) {
         return None;
     }
     let target = targeted_app(args)?;
@@ -217,7 +262,11 @@ pub fn app_list_refusal(
         ));
     }
 
-    if !settings.app_allowlist.is_empty()
+    let has_allowlist_entries = settings
+        .app_allowlist
+        .iter()
+        .any(|item| !item.trim().is_empty());
+    if has_allowlist_entries
         && !settings
             .app_allowlist
             .iter()
@@ -232,7 +281,17 @@ pub fn app_list_refusal(
 }
 
 fn targeted_app(args: &Map<String, Value>) -> Option<&str> {
-    for key in ["app", "application", "name", "title", "window", "command"] {
+    for key in [
+        "target",
+        "title_query",
+        "query",
+        "app",
+        "application",
+        "name",
+        "title",
+        "window",
+        "command",
+    ] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
@@ -250,36 +309,65 @@ fn describe_target(action: &str, args: &Map<String, Value>) -> String {
     }
 }
 
+fn canonical_key_token(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "control" | "ctrl" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => "ctrl".to_owned(),
+        "alt" | "lalt" | "ralt" | "menu" => "alt".to_owned(),
+        "shift" | "lshift" | "rshift" => "shift".to_owned(),
+        "win" | "lwin" | "rwin" | "meta" | "cmd" | "super" => "win".to_owned(),
+        "delete" | "del" => "del".to_owned(),
+        "escape" | "esc" => "esc".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 fn dangerous_key_chord(args: &Map<String, Value>) -> Option<String> {
     let raw = args
-        .get("keys")
+        .get("combo")
+        .or_else(|| args.get("keys"))
         .or_else(|| args.get("key"))
         .or_else(|| args.get("chord"))?;
 
-    let normalized = match raw {
-        Value::String(s) => s.to_ascii_lowercase().replace(' ', ""),
+    let mut tokens: Vec<String> = match raw {
+        Value::String(s) => s
+            .split(|c: char| c == '+' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(canonical_key_token)
+            .collect(),
         Value::Array(items) => items
             .iter()
             .filter_map(Value::as_str)
-            .map(|item| item.trim().to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join("+"),
+            .flat_map(|item| item.split(|c: char| c == '+' || c.is_whitespace()))
+            .filter(|part| !part.is_empty())
+            .map(canonical_key_token)
+            .collect(),
         _ => return None,
     };
+    tokens.sort();
+    tokens.dedup();
 
-    const DANGEROUS: &[&str] = &[
-        "alt+f4",
-        "win+l",
-        "super+l",
-        "ctrl+alt+delete",
-        "ctrl+alt+del",
-        "shift+delete",
-        "shift+del",
-    ];
-    for chord in DANGEROUS {
-        if normalized.contains(chord) {
-            return Some((*chord).to_owned());
-        }
+    let has = |k: &str| tokens.iter().any(|t| t == k);
+
+    if has("ctrl") && has("alt") && has("del") {
+        return Some("ctrl+alt+del".to_owned());
+    }
+    if has("ctrl") && has("shift") && has("esc") {
+        return Some("ctrl+shift+esc".to_owned());
+    }
+    if has("alt") && has("f4") {
+        return Some("alt+f4".to_owned());
+    }
+    if has("ctrl") && has("w") {
+        return Some("ctrl+w".to_owned());
+    }
+    if has("ctrl") && has("f4") {
+        return Some("ctrl+f4".to_owned());
+    }
+    if has("win") && has("l") {
+        return Some("win+l".to_owned());
+    }
+    if has("shift") && has("del") {
+        return Some("shift+del".to_owned());
     }
     None
 }

@@ -493,7 +493,14 @@ impl AudioPlayer {
                         if let Ok(mut g) = active_device_name_t.lock() {
                             *g = None;
                         }
+                        if pending_plays_t.load(Ordering::Acquire) == 0 {
+                            is_speaking_t.store(false, Ordering::Release);
+                            active_until = None;
+                            envelope.clear();
+                            store_f32_atomic(&output_level_t, 0.0);
+                        }
                         next_open_attempt = Instant::now();
+                        continue;
                     }
 
                     let is_idle = match player.as_ref() {

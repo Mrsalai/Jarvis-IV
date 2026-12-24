@@ -116,18 +116,23 @@ pub fn average_channels(channels: &[f32]) -> f32 {
     channels.iter().sum::<f32>() / channels.len() as f32
 }
 
-/// Decodes interleaved PCM bytes into mono `f32` samples by averaging channels per frame.
-pub fn downmix_frames_mono(bytes: &[u8], format: SampleFormat, channels: usize) -> Vec<f32> {
+/// Decodes interleaved PCM bytes into mono `f32` samples appended to `out`.
+pub fn downmix_frames_mono_into(
+    bytes: &[u8],
+    format: SampleFormat,
+    channels: usize,
+    out: &mut Vec<f32>,
+) {
     if channels == 0 {
-        return Vec::new();
+        return;
     }
     let bps = format.bytes_per_sample();
     let frame_bytes = bps * channels;
     if frame_bytes == 0 || bytes.len() < frame_bytes {
-        return Vec::new();
+        return;
     }
     let frames = bytes.len() / frame_bytes;
-    let mut out = Vec::with_capacity(frames);
+    out.reserve(frames);
     let mut frame = [0.0f32; 32];
     for frame_bytes_slice in bytes.chunks_exact(frame_bytes) {
         if channels <= frame.len() {
@@ -143,6 +148,12 @@ pub fn downmix_frames_mono(bytes: &[u8], format: SampleFormat, channels: usize) 
             out.push(sum / channels as f32);
         }
     }
+}
+
+/// Decodes interleaved PCM bytes into mono `f32` samples by averaging channels per frame.
+pub fn downmix_frames_mono(bytes: &[u8], format: SampleFormat, channels: usize) -> Vec<f32> {
+    let mut out = Vec::new();
+    downmix_frames_mono_into(bytes, format, channels, &mut out);
     out
 }
 
@@ -345,11 +356,12 @@ fn capture_system_audio_on_thread(
                         Ok((frames_read, _info)) => {
                             let used = frames_read as usize * block_align;
                             if used > 0 {
-                                mono.extend(downmix_frames_mono(
+                                downmix_frames_mono_into(
                                     &packet[..used],
                                     sample_format,
                                     channels,
-                                ));
+                                    &mut mono,
+                                );
                             }
                         }
                         Err(err) => {

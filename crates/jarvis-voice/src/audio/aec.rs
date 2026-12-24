@@ -58,6 +58,8 @@ pub struct EchoCanceller {
     ratio_baseline: f32,
     double_talk_hold: usize,
     reference_run: usize,
+    norm: f32,
+    norm_recalc_counter: u32,
 }
 
 impl Default for EchoCanceller {
@@ -79,6 +81,8 @@ impl EchoCanceller {
             ratio_baseline: 0.0,
             double_talk_hold: 0,
             reference_run: 0,
+            norm: 0.0,
+            norm_recalc_counter: 0,
         }
     }
 
@@ -93,6 +97,8 @@ impl EchoCanceller {
         self.ratio_baseline = 0.0;
         self.double_talk_hold = 0;
         self.reference_run = 0;
+        self.norm = 0.0;
+        self.norm_recalc_counter = 0;
     }
 
     /// Clears adaptation state but keeps learned filter weights. Called when the user
@@ -147,6 +153,8 @@ impl EchoCanceller {
             ratio_baseline,
             double_talk_hold,
             reference_run,
+            norm,
+            norm_recalc_counter,
             ..
         } = self;
         for (idx, sample) in mic.iter_mut().enumerate() {
@@ -155,16 +163,28 @@ impl EchoCanceller {
             // Move backwards through the mirrored ring so history[*pos..*pos + LEN] is
             // [x[n], x[n-1], x[n-2], ...].
             *pos = (*pos + FILTER_LEN - 1) & (FILTER_LEN - 1);
+            let old_x = history[*pos];
             history[*pos] = x;
             history[*pos + FILTER_LEN] = x;
 
             let window = &history[*pos..*pos + FILTER_LEN];
+            *norm_recalc_counter = norm_recalc_counter.wrapping_add(1);
             let mut predicted = 0.0f32;
-            let mut norm = 0.0f32;
-            for (w, tap) in weights.iter().zip(window.iter()) {
-                predicted += *w * *tap;
-                norm += *tap * *tap;
+            if *norm_recalc_counter >= FILTER_LEN as u32 {
+                *norm_recalc_counter = 0;
+                let mut exact_norm = 0.0f32;
+                for (w, tap) in weights.iter().zip(window.iter()) {
+                    predicted += *w * *tap;
+                    exact_norm += *tap * *tap;
+                }
+                *norm = exact_norm;
+            } else {
+                for (w, tap) in weights.iter().zip(window.iter()) {
+                    predicted += *w * *tap;
+                }
+                *norm = (*norm + x * x - old_x * old_x).max(0.0);
             }
+            let norm = *norm;
             let residual = *sample - predicted;
             if residual.is_finite() {
                 *sample = residual.clamp(-2.0, 2.0);
@@ -265,19 +285,16 @@ impl EchoReferenceReader {
         out.clear();
         out.reserve(len);
         if let Some(rx) = self.block_rx.as_ref() {
-            while out.len() < len {
-                while self.pending.len() < len - out.len() {
-                    match rx.try_recv() {
-                        Ok(block) => self.pending.extend(block),
-                        Err(_) => break,
-                    }
-                }
-                if self.pending.is_empty() {
-                    break;
-                }
-                let take = (len - out.len()).min(self.pending.len());
-                out.extend(self.pending.drain(..take));
+            while let Ok(block) = rx.try_recv() {
+                self.pending.extend(block);
             }
+            let max_pending = FILTER_LEN.max(len * 2);
+            if self.pending.len() > max_pending {
+                let excess = self.pending.len() - max_pending;
+                self.pending.drain(..excess);
+            }
+            let take = len.min(self.pending.len());
+            out.extend(self.pending.drain(..take));
         }
         if out.len() < len {
             out.resize(len, 0.0);

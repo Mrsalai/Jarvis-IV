@@ -89,7 +89,7 @@ pub fn default_home() -> PortableHome {
 
 /// `[jarvis_hud]` section controlling floating HUD behavior in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct HudConfig {
     /// Seconds of inactivity before the floating HUD hides itself. `0` disables auto-hide.
     pub auto_hide_seconds: u64,
@@ -489,7 +489,9 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
         && let Some(default_ref) = &cfg.default_model
     {
         if let Some((vendor, rest)) = default_ref.split_once('/') {
-            if cfg.llm.provider.trim().is_empty() {
+            if cfg.llm.provider.trim().is_empty()
+                || cfg.llm.provider.trim().eq_ignore_ascii_case("auto")
+            {
                 cfg.llm.provider = vendor.to_ascii_lowercase();
             }
             cfg.llm.model = rest.to_owned();

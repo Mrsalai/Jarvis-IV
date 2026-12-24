@@ -467,3 +467,43 @@ fn sanitize_for_speech_never_causes_uccharan_to_say_dot() {
     assert_eq!(tts::sanitize_for_speech("First.Second"), "First. Second.");
     assert_eq!(tts::sanitize_for_speech("Done . "), "Done.");
 }
+
+#[test]
+fn sentence_chunker_handles_fenced_code_blocks_and_crlf() {
+    let mut chunker = SentenceChunker::new(8);
+    let mut emitted = Vec::new();
+    emitted.extend(chunker.push("Here is a snippet. ```rust\nfn main() { println!(\"hi\"); }\n\nlet x = 1. "));
+    emitted.extend(chunker.push("``` All done.\r\n\r\nNext line."));
+    if let Some(tail) = chunker.flush() {
+        emitted.push(tail);
+    }
+    assert!(emitted.iter().any(|s| s == "I have placed the code on screen."));
+    assert!(
+        !emitted.iter().any(|s| s.contains("fn main")),
+        "code block contents must not be emitted verbatim: {emitted:?}"
+    );
+    assert!(emitted.iter().any(|s| s.contains("All done.")));
+    assert!(emitted.iter().any(|s| s.contains("Next line.")));
+}
+
+#[test]
+fn model_paths_resolve_ignores_empty_repo_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "jarvis-model-paths-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let whisper_root = dir.join("whisper");
+    let _ = std::fs::create_dir_all(&whisper_root);
+
+    let mut settings = JarvisVoiceSettings::default();
+    settings.stt.repo_id = "   ".to_owned();
+    let paths = ModelPaths::resolve(&dir, &settings);
+    assert_ne!(
+        paths.whisper_dir, whisper_root,
+        "empty repo_id must not resolve to the whisper root directory"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

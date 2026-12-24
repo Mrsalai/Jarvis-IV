@@ -79,37 +79,48 @@ fn run_windows_watcher(
     callback: Arc<dyn Fn(AudioDeviceChangeKind) + Send + Sync>,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    use wasapi::{DeviceEnumerator, Direction, initialize_mta};
-    use wasapi::DeviceEventCallbacks;
+    use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, deinitialize, initialize_mta};
 
     initialize_mta()
         .ok()
         .map_err(|e| anyhow::anyhow!("failed to initialize COM MTA: {e:?}"))?;
-    let enumerator = DeviceEnumerator::new()
-        .map_err(|e| anyhow::anyhow!("failed to create audio device enumerator: {e:?}"))?;
 
-    let mut callbacks = DeviceEventCallbacks::new();
-    let cb_default = Arc::clone(&callback);
-    callbacks.set_default_device_callback(move |direction, _role, _id| {
-        let kind = match direction {
-            Direction::Capture => AudioDeviceChangeKind::Input,
-            Direction::Render => AudioDeviceChangeKind::Output,
-        };
-        cb_default(kind);
-    });
-    let cb_added = Arc::clone(&callback);
-    callbacks.set_device_added_callback(move |_id: String| cb_added(AudioDeviceChangeKind::Any));
-    let cb_removed = Arc::clone(&callback);
-    callbacks
-        .set_device_removed_callback(move |_id: String| cb_removed(AudioDeviceChangeKind::Any));
-    callbacks.set_device_state_callback(move |_id, _state| callback(AudioDeviceChangeKind::Any));
-    let _registration = enumerator
-        .register_notification_callback(callbacks)
-        .map_err(|e| anyhow::anyhow!("failed to register audio device notifications: {e:?}"))?;
+    let result = (|| -> anyhow::Result<()> {
+        let enumerator = DeviceEnumerator::new()
+            .map_err(|e| anyhow::anyhow!("failed to create audio device enumerator: {e:?}"))?;
 
-    tracing::info!("subscribed to Windows audio endpoint notifications");
-    while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(100));
+        let mut callbacks = DeviceEventCallbacks::new();
+        let cb_default = Arc::clone(&callback);
+        callbacks.set_default_device_callback(move |direction, _role, _id| {
+            let kind = match direction {
+                Direction::Capture => AudioDeviceChangeKind::Input,
+                Direction::Render => AudioDeviceChangeKind::Output,
+            };
+            cb_default(kind);
+        });
+        let cb_added = Arc::clone(&callback);
+        callbacks
+            .set_device_added_callback(move |_id: String| cb_added(AudioDeviceChangeKind::Any));
+        let cb_removed = Arc::clone(&callback);
+        callbacks
+            .set_device_removed_callback(move |_id: String| cb_removed(AudioDeviceChangeKind::Any));
+        callbacks
+            .set_device_state_callback(move |_id, _state| callback(AudioDeviceChangeKind::Any));
+        let _registration = enumerator
+            .register_notification_callback(callbacks)
+            .map_err(|e| {
+                anyhow::anyhow!("failed to register audio device notifications: {e:?}")
+            })?;
+
+        tracing::info!("subscribed to Windows audio endpoint notifications");
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    })();
+
+    unsafe {
+        deinitialize();
     }
-    Ok(())
+    result
 }

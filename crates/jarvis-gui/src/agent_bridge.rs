@@ -108,7 +108,7 @@ struct BridgeChannels {
 struct BridgeState {
     last_model: Option<String>,
     was_active: bool,
-    pending_approval: Option<(Entity, Entity)>,
+    pending_approvals: std::collections::VecDeque<(Entity, Entity, String, String)>,
 }
 
 #[derive(Resource)]
@@ -342,6 +342,7 @@ fn handle_command(
             true
         }
         AgentCommand::StopTurn => {
+            clear_pending_approvals(world, evt_tx);
             world.trigger(StopTurn::new(agent));
             true
         }
@@ -353,6 +354,7 @@ fn handle_command(
             if active {
                 emergency_stop.trigger();
                 desktop_control::request_emergency_stop();
+                clear_pending_approvals(world, evt_tx);
                 world.trigger(StopTurn::new(agent));
             } else {
                 emergency_stop.clear();
@@ -367,9 +369,29 @@ fn handle_command(
     }
 }
 
+fn clear_pending_approvals(world: &mut World, evt_tx: &Sender<AgentEvent>) {
+    let drained: Vec<_> = world
+        .resource_mut::<BridgeState>()
+        .pending_approvals
+        .drain(..)
+        .collect();
+    if drained.is_empty() {
+        return;
+    }
+    for (_, hold_entity, _, _) in drained {
+        if world.get_entity(hold_entity).is_ok() {
+            world.despawn(hold_entity);
+        }
+    }
+    let _ = evt_tx.send(AgentEvent::AskCleared);
+}
+
 fn answer_open_ask(world: &mut World, allow: bool) {
-    let pending = world.resource_mut::<BridgeState>().pending_approval.take();
-    let Some((tool_entity, hold_entity)) = pending else {
+    let pending = world
+        .resource_mut::<BridgeState>()
+        .pending_approvals
+        .pop_front();
+    let Some((tool_entity, hold_entity, _, _)) = pending else {
         return;
     };
 
@@ -387,10 +409,17 @@ fn answer_open_ask(world: &mut World, allow: bool) {
         world.despawn(hold_entity);
     }
 
-    let _ = world
-        .resource::<BridgeChannels>()
-        .evt_tx
-        .send(AgentEvent::AskCleared);
+    let next_prompt = world
+        .resource::<BridgeState>()
+        .pending_approvals
+        .front()
+        .map(|(_, _, title, body)| (title.clone(), body.clone()));
+    let evt_tx = &world.resource::<BridgeChannels>().evt_tx;
+    if let Some((title, body)) = next_prompt {
+        let _ = evt_tx.send(AgentEvent::AskPrompt { title, body });
+    } else {
+        let _ = evt_tx.send(AgentEvent::AskCleared);
+    }
 }
 
 fn apply_jarvis_persona(
@@ -398,6 +427,9 @@ fn apply_jarvis_persona(
     persona: Res<PersonaPromptConfig>,
     skills: Res<SkillsPrompt>,
 ) {
+    if calls.is_empty() {
+        return;
+    }
     let base = select_prompt(&persona.settings, persona.voice_mode);
     let combined = if skills.0.is_empty() {
         base.to_owned()
@@ -449,19 +481,22 @@ fn gate_tool_calls(
         }
 
         if tier == ActionTier::Risky && !policy.0.allow_risky_actions {
-            if state.pending_approval.is_some_and(|(held, _)| held == call) {
+            if state
+                .pending_approvals
+                .iter()
+                .any(|(held, ..)| *held == call)
+            {
                 continue;
             }
-            if state.pending_approval.is_some() {
-                continue;
-            }
+            let title = format!("Confirm {name}");
             let body = reason.unwrap_or_else(|| format!("Approve `{name}`?"));
             let hold = commands.spawn((HoldOf(call), ApprovalHold)).id();
-            state.pending_approval = Some((call, hold));
-            let _ = channels.evt_tx.send(AgentEvent::AskPrompt {
-                title: format!("Confirm {name}"),
-                body,
-            });
+            state
+                .pending_approvals
+                .push_back((call, hold, title.clone(), body.clone()));
+            if state.pending_approvals.len() == 1 {
+                let _ = channels.evt_tx.send(AgentEvent::AskPrompt { title, body });
+            }
         }
     }
 }
@@ -495,7 +530,7 @@ fn observe_agent_state(
 ) {
     if let Some(agent_entity) = roots.iter().next() {
         if let Ok(conn) = models.get(agent_entity) {
-            let label = conn.spec.id.to_string();
+            let label = conn.spec.reference();
             if state.last_model.as_deref() != Some(label.as_str()) {
                 state.last_model = Some(label.clone());
                 let _ = channels.evt_tx.send(AgentEvent::Connected(label));

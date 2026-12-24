@@ -956,10 +956,8 @@ impl WhisperStt {
             match loaded {
                 Ok((encoder, encoder_device, decoder, decoder_device)) => {
                     let decoder_past = decoder_past_path.and_then(|path| {
-                        let loaded = match encoder_device {
-                            ExecutionDevice::DirectMlGpu => {
-                                build_gpu_session(path, &[]).map(|(s, _)| (s, ExecutionDevice::DirectMlGpu))
-                            }
+                        let loaded = match decoder_device {
+                            ExecutionDevice::DirectMlGpu => build_gpu_session(path, &[]),
                             ExecutionDevice::Cpu => {
                                 build_cpu_session(path, Some(cpu_threads))
                                     .map(|s| (s, ExecutionDevice::Cpu))

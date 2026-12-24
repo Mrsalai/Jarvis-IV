@@ -1,9 +1,12 @@
+#[cfg(feature = "harness")]
 use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+#[cfg(feature = "harness")]
 use rig_harness::prelude::*;
 use serde_json::json;
 
 use super::*;
 
+#[cfg(feature = "harness")]
 #[test]
 fn stages_are_ordered() {
     rig_defaults_test_support::assert_stages_ordered(JarvisPolicyPlugin);
@@ -85,6 +88,7 @@ fn app_allowlist_and_denylist_filter_targets() {
     assert!(app_list_refusal("launch_app", &unlisted, &settings).is_some());
 }
 
+#[cfg(feature = "harness")]
 fn make_tool_request(name: &str, args: Map<String, Value>) -> Option<ToolRequest> {
     let tool_name = ToolName::new(name).ok()?;
     Some(ToolRequest {
@@ -95,6 +99,7 @@ fn make_tool_request(name: &str, args: Map<String, Value>) -> Option<ToolRequest
     })
 }
 
+#[cfg(feature = "harness")]
 fn make_policy_app(settings_toml: &str) -> App {
     let mut app = App::new();
     app.insert_resource(Settings::from_toml(settings_toml))
@@ -104,6 +109,7 @@ fn make_policy_app(settings_toml: &str) -> App {
     app
 }
 
+#[cfg(feature = "harness")]
 #[test]
 fn safe_call_skips_approval_and_risky_call_requests_approval() {
     let mut app = make_policy_app("");
@@ -130,6 +136,7 @@ fn safe_call_skips_approval_and_risky_call_requests_approval() {
     assert!(app.world().get::<NeedsApproval>(risky_call).is_some());
 }
 
+#[cfg(feature = "harness")]
 #[test]
 fn emergency_stop_refuses_non_safe_calls() {
     let mut app = make_policy_app("");
@@ -164,4 +171,81 @@ fn emergency_stop_refuses_non_safe_calls() {
             .get::<Decision>(reversible_call)
             .is_some_and(Decision::is_decided)
     );
+}
+
+#[test]
+fn dangerous_combo_aliases_and_order_are_gated() {
+    let settings = JarvisPolicySettings::default();
+    for combo in [
+        "Alt+F4",
+        "F4+LAlt",
+        "menu+f4",
+        "Meta+L",
+        "Ctrl+W",
+        "Control+F4",
+        "LShift+Delete",
+        "RControl+Shift+Escape",
+    ] {
+        let mut args = Map::new();
+        args.insert("combo".to_owned(), json!(combo));
+        assert_eq!(
+            classify_tool_call("keyboard_press", &args, &settings).0,
+            ActionTier::Risky,
+            "expected {combo} to be Risky"
+        );
+    }
+
+    let mut safe_args = Map::new();
+    safe_args.insert("combo".to_owned(), json!("Ctrl+C"));
+    assert_eq!(
+        classify_tool_call("keyboard_press", &safe_args, &settings).0,
+        ActionTier::Reversible
+    );
+}
+
+#[test]
+fn target_title_query_and_whitespace_allowlist_handled() {
+    let settings = JarvisPolicySettings {
+        app_allowlist: vec!["   ".to_owned()],
+        app_denylist: vec!["powershell".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    let mut ok = Map::new();
+    ok.insert("target".to_owned(), json!("notepad"));
+    assert!(app_list_refusal("launch_app", &ok, &settings).is_none());
+
+    let mut denied_window = Map::new();
+    denied_window.insert("title_query".to_owned(), json!("Windows PowerShell"));
+    assert!(app_list_refusal("snap_window", &denied_window, &settings).is_some());
+}
+
+#[test]
+fn desktop_actions_batch_propagates_risk_and_denylist() {
+    let settings = JarvisPolicySettings {
+        app_denylist: vec!["powershell".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    let mut risky_batch = Map::new();
+    risky_batch.insert(
+        "steps".to_owned(),
+        json!([
+            { "action": "focus_window", "title_query": "Notepad" },
+            { "action": "keyboard_press", "combo": "F4+Alt" }
+        ]),
+    );
+    assert_eq!(
+        classify_tool_call("desktop_actions", &risky_batch, &settings).0,
+        ActionTier::Risky
+    );
+
+    let mut denied_batch = Map::new();
+    denied_batch.insert(
+        "steps".to_owned(),
+        json!([
+            { "action": "launch_app", "target": "powershell" }
+        ]),
+    );
+    assert!(app_list_refusal("desktop_actions", &denied_batch, &settings).is_some());
 }

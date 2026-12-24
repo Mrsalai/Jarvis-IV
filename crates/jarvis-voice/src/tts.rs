@@ -456,6 +456,7 @@ fn strip_markdown_links(s: &str) -> String {
 pub struct SentenceChunker {
     buf: String,
     min_chars: usize,
+    in_code_block: bool,
 }
 
 impl SentenceChunker {
@@ -463,6 +464,7 @@ impl SentenceChunker {
         Self {
             buf: String::new(),
             min_chars,
+            in_code_block: false,
         }
     }
 
@@ -470,7 +472,34 @@ impl SentenceChunker {
         self.buf.push_str(delta);
         let mut ready = Vec::new();
 
-        while let Some(split_idx) = self.find_sentence_boundary() {
+        loop {
+            if self.in_code_block {
+                if let Some(close_idx) = self.buf.find("```") {
+                    self.buf.drain(..close_idx + 3);
+                    self.in_code_block = false;
+                    ready.push("I have placed the code on screen.".to_string());
+                    continue;
+                }
+                break;
+            }
+
+            if let Some(open_idx) = self.buf.find("```") {
+                let prefix = self.buf[..open_idx].trim().to_string();
+                self.buf.drain(..open_idx + 3);
+                self.in_code_block = true;
+                if !prefix.is_empty() {
+                    ready.push(prefix);
+                }
+                continue;
+            }
+
+            let Some(split_idx) = self.find_sentence_boundary() else {
+                break;
+            };
+            // Don't split a partial opening fence like "`" or "``" at the tail.
+            if self.buf.ends_with("``") || self.buf.ends_with('`') {
+                break;
+            }
             let chunk = self.buf[..split_idx].trim().to_string();
             self.buf.drain(..split_idx);
             if !chunk.is_empty() {
@@ -482,6 +511,11 @@ impl SentenceChunker {
     }
 
     pub fn flush(&mut self) -> Option<String> {
+        if self.in_code_block {
+            self.buf.clear();
+            self.in_code_block = false;
+            return Some("I have placed the code on screen.".to_string());
+        }
         let rest = self.buf.trim().to_string();
         self.buf.clear();
         if rest.is_empty() {
@@ -499,15 +533,18 @@ impl SentenceChunker {
                 continue;
             }
             if ch == '\n' {
-                let is_para = end_idx < bytes.len() && bytes.get(end_idx) == Some(&b'\n');
+                let is_para = bytes.get(end_idx) == Some(&b'\n')
+                    || (bytes.get(end_idx) == Some(&b'\r')
+                        && bytes.get(end_idx + 1) == Some(&b'\n'));
                 if is_para {
                     return Some(end_idx);
                 }
                 continue;
             }
             if matches!(ch, '.' | '!' | '?') {
-                let followed_by_ws = end_idx < bytes.len()
-                    && (bytes[end_idx] == b' ' || bytes[end_idx] == b'\n');
+                let followed_by_ws = bytes
+                    .get(end_idx)
+                    .is_some_and(|b| matches!(b, b' ' | b'\n' | b'\r'));
                 if !followed_by_ws {
                     continue;
                 }

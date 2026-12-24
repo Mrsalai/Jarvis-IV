@@ -378,8 +378,8 @@ impl OrbAnimState {
         let target_scale = speaking_scale_factor(phase, self.voice_pulse);
         self.orb_scale += (target_scale - self.orb_scale) * k_scale;
 
-        self.spin_phase += dt * self.spin_mult;
-        self.pulse_phase += dt * self.pulse_speed;
+        self.spin_phase = (self.spin_phase + dt * self.spin_mult) % (TAU * 1000.0);
+        self.pulse_phase = (self.pulse_phase + dt * self.pulse_speed) % (TAU * 1000.0);
     }
 
     fn palette(&self) -> MatrixPalette {

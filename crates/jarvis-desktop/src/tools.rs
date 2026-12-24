@@ -100,7 +100,39 @@ async fn run_desktop_tool(
         desktop_control::clear_emergency_stop();
     }
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    struct OneshotState<T> {
+        value: Option<T>,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct OneshotFuture<T>(Arc<std::sync::Mutex<OneshotState<T>>>);
+
+    impl<T> std::future::Future for OneshotFuture<T> {
+        type Output = Option<T>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            match self.0.lock() {
+                Ok(mut guard) => {
+                    if let Some(value) = guard.value.take() {
+                        std::task::Poll::Ready(Some(value))
+                    } else {
+                        guard.waker = Some(cx.waker().clone());
+                        std::task::Poll::Pending
+                    }
+                }
+                Err(_) => std::task::Poll::Ready(None),
+            }
+        }
+    }
+
+    let state = Arc::new(std::sync::Mutex::new(OneshotState {
+        value: None,
+        waker: None,
+    }));
+    let tx = Arc::clone(&state);
     std::thread::Builder::new()
         .name("jarvis-desktop-tool".to_owned())
         .spawn(move || {
@@ -110,13 +142,18 @@ async fn run_desktop_tool(
             effective_cfg.allow_risky_actions = true;
             let outcome = desktop_control::execute_tool_with_config(&name, &args, &effective_cfg)
                 .map_err(|err| ToolExecutionError::other(format!("{err:#}")));
-            let _ = tx.send(outcome);
+            if let Ok(mut guard) = tx.lock() {
+                guard.value = Some(outcome);
+                if let Some(waker) = guard.waker.take() {
+                    waker.wake();
+                }
+            }
         })
         .map_err(|err| ToolExecutionError::other(format!("failed to spawn tool thread: {err}")))?;
 
-    let result = rx
-        .recv()
-        .map_err(|_| ToolExecutionError::other("desktop tool thread exited without responding"))??;
+    let result = OneshotFuture(state)
+        .await
+        .ok_or_else(|| ToolExecutionError::other("desktop tool thread exited without responding"))??;
 
     if let Some(b64) = result.image_base64 {
         let media_type = match result.image_mime {

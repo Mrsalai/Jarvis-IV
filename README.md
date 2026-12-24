@@ -4,6 +4,8 @@ A portable, voice-first Windows desktop assistant built in Rust with **Iced 0.14
 
 Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `models/`, `skills/`, `logs/`) with no installer required.
 
+> **Built with AI — not a one-prompter.** This project was coded with AI, but getting J.A.R.V.I.S. IV to this point took sustained, iterative human-in-the-loop engineering: architecture design, real-world testing on Windows, debugging tricky native integrations (DirectComposition transparent HUD, WASAPI loopback AEC barge-in, wake-word/VAD/Whisper tuning, Win32 UI Automation, and safety policy hardening), and many rounds of refinement, bug fixing, and optimization.
+
 ## Features
 
 - **100% Local Voice Pipeline**

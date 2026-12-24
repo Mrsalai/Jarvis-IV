@@ -11,7 +11,6 @@ use crate::audio::rms_level;
 use crate::config::VadConfig;
 use anyhow::Result;
 use ort::session::Session;
-use ort::value::Tensor;
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -141,14 +140,24 @@ impl VadDetector {
                 Ok(prob.clamp(0.0, 1.0))
             }
             SileroBackend::V4 { session, h, c } => {
-                let mut padded = vec![0.0f32; VAD_CHUNK_SAMPLES];
+                let mut padded = [0.0f32; VAD_CHUNK_SAMPLES];
                 let copy_len = chunk_512.len().min(VAD_CHUNK_SAMPLES);
                 padded[..copy_len].copy_from_slice(&chunk_512[..copy_len]);
 
-                let input_t = Tensor::from_array(([1usize, VAD_CHUNK_SAMPLES], padded))?;
-                let sr_t = Tensor::from_array(([1usize], vec![16_000i64]))?;
-                let h_t = Tensor::from_array(([2usize, 1usize, 64usize], h.clone()))?;
-                let c_t = Tensor::from_array(([2usize, 1usize, 64usize], c.clone()))?;
+                let input_t = ort::value::TensorRef::from_array_view((
+                    [1usize, VAD_CHUNK_SAMPLES],
+                    padded.as_slice(),
+                ))?;
+                let sr_arr = [16_000i64];
+                let sr_t = ort::value::TensorRef::from_array_view(([1usize], sr_arr.as_slice()))?;
+                let h_t = ort::value::TensorRef::from_array_view((
+                    [2usize, 1usize, 64usize],
+                    h.as_slice(),
+                ))?;
+                let c_t = ort::value::TensorRef::from_array_view((
+                    [2usize, 1usize, 64usize],
+                    c.as_slice(),
+                ))?;
 
                 let outputs = session.run(ort::inputs![
                     "input" => input_t,
@@ -179,15 +188,16 @@ impl VadDetector {
     }
 }
 
-/// Drains all complete `VAD_CHUNK_SAMPLES` chunks from `buf` into a reusable stack scratch
-/// buffer and invokes `on_chunk` for each, leaving any partial tail in `buf`.
+/// Drains all complete `VAD_CHUNK_SAMPLES` chunks from `buf` and invokes `on_chunk` for each,
+/// leaving any partial tail in `buf`.
 pub fn drain_chunks(buf: &mut Vec<f32>, mut on_chunk: impl FnMut(&[f32])) {
-    let mut scratch = [0.0f32; VAD_CHUNK_SAMPLES];
-    while buf.len() >= VAD_CHUNK_SAMPLES {
-        for (dst, src) in scratch.iter_mut().zip(buf.drain(..VAD_CHUNK_SAMPLES)) {
-            *dst = src;
-        }
-        on_chunk(&scratch);
+    let mut consumed = 0usize;
+    for chunk in buf.as_chunks::<VAD_CHUNK_SAMPLES>().0 {
+        on_chunk(chunk);
+        consumed += VAD_CHUNK_SAMPLES;
+    }
+    if consumed > 0 {
+        buf.drain(..consumed);
     }
 }
 
@@ -206,7 +216,7 @@ pub struct UtteranceRecorder {
     initial_wait_chunks: usize,
     pre_roll_chunks: usize,
 
-    pre_roll: VecDeque<Vec<f32>>,
+    pre_roll: VecDeque<[f32; VAD_CHUNK_SAMPLES]>,
     recorded: Vec<f32>,
     in_speech: bool,
     speech_chunks: usize,
@@ -278,7 +288,10 @@ impl UtteranceRecorder {
                 if self.pre_roll.len() >= self.pre_roll_chunks {
                     self.pre_roll.pop_front();
                 }
-                self.pre_roll.push_back(chunk.to_vec());
+                let mut arr = [0.0f32; VAD_CHUNK_SAMPLES];
+                let copy_len = chunk.len().min(VAD_CHUNK_SAMPLES);
+                arr[..copy_len].copy_from_slice(&chunk[..copy_len]);
+                self.pre_roll.push_back(arr);
                 self.total_wait_chunks += 1;
                 if self.total_wait_chunks >= self.initial_wait_chunks {
                     self.reset();

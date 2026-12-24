@@ -273,10 +273,12 @@ impl ModelPaths {
             .find(|path| path.is_file() && path != &primary_wake_onnx);
 
         let whisper_dir = {
-            let slug = settings.stt.repo_id.replace('/', "__");
-            let preferred = root.join("whisper").join(slug);
-            if preferred.is_dir() {
-                preferred
+            let slug = crate::models::whisper_slug(&settings.stt.repo_id);
+            let preferred = (!slug.is_empty()).then(|| root.join("whisper").join(&slug));
+            if let Some(dir) = preferred
+                && dir.is_dir()
+            {
+                dir
             } else {
                 let small = root.join("whisper").join("openai__whisper-small.en");
                 if small.is_dir() {

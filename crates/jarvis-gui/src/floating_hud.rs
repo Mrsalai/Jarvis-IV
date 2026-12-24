@@ -141,17 +141,30 @@ pub fn hud_window_settings(position: Position, visible: bool) -> window::Setting
 pub(crate) fn configure_hud_window_native(raw_id: u64) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_TOOLWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
         let hwnd = raw_id as HWND;
-        // SAFETY: `raw_id` is the live HWND reported by the Iced/winit window.
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: We verify `hwnd` is a live window before reading/writing extended styles,
+        // and check `GetLastError` so a failed `GetWindowLongPtrW` never clobbers styles.
         unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            SetLastError(0);
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_style = (ex_style & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize);
+            if ex_style == 0 && GetLastError() != 0 {
+                return;
+            }
+            let new_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
             SetWindowPos(
                 hwnd,
@@ -260,13 +273,19 @@ impl FloatingHudApp {
     }
 
     pub fn subscription(&self) -> Subscription<HudMessage> {
-        let tick = time::every(Duration::from_millis(16)).map(|_| HudMessage::Tick);
+        let interval = if self.visible {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(150)
+        };
+        let tick = time::every(interval).map(|_| HudMessage::Tick);
         let moves = window::events().filter_map(|(_id, event)| match event {
             window::Event::Moved(pos) => Some(HudMessage::Moved(pos)),
             _ => None,
         });
         let opened = window::open_events().map(HudMessage::WindowOpened);
-        Subscription::batch([tick, moves, opened])
+        let closed = window::close_requests().map(|_| HudMessage::Close);
+        Subscription::batch([tick, moves, opened, closed])
     }
 
     pub fn update(&mut self, message: HudMessage) -> Task<HudMessage> {

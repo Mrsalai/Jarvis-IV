@@ -99,14 +99,17 @@ fn patterns_for_control(control_type: &str) -> Vec<String> {
     patterns.into_iter().map(str::to_string).collect()
 }
 
-fn element_match_score(element: &UiElement, query: &str, control_type: Option<&str>) -> Option<u32> {
-    if let Some(filter) = control_type.map(str::trim).filter(|s| !s.is_empty()) {
-        let filter = filter.to_ascii_lowercase().replace(' ', "_");
-        if element.control_type != filter {
-            return None;
-        }
+fn element_match_score(
+    element: &UiElement,
+    query: &str,
+    query_words: &[&str],
+    control_type: Option<&str>,
+) -> Option<u32> {
+    if let Some(filter) = control_type
+        && element.control_type != filter
+    {
+        return None;
     }
-    let query = query.trim().to_ascii_lowercase();
     if query.is_empty() || query == "*" {
         return Some(1);
     }
@@ -119,19 +122,18 @@ fn element_match_score(element: &UiElement, query: &str, control_type: Option<&s
     if name == query {
         return Some(100);
     }
-    if name.starts_with(&query) {
+    if name.starts_with(query) {
         return Some(82);
     }
-    if name.contains(&query) {
+    if name.contains(query) {
         return Some(68);
     }
-    if !auto_id.is_empty() && auto_id.contains(&query) {
+    if !auto_id.is_empty() && auto_id.contains(query) {
         return Some(54);
     }
-    let words: Vec<&str> = query.split_whitespace().filter(|w| !w.is_empty()).collect();
-    if words.len() > 1 {
+    if query_words.len() > 1 {
         let haystack = format!("{name} {auto_id} {control}");
-        if words.iter().all(|w| haystack.contains(w)) {
+        if query_words.iter().all(|w| haystack.contains(w)) {
             return Some(58);
         }
     }
@@ -141,21 +143,41 @@ fn element_match_score(element: &UiElement, query: &str, control_type: Option<&s
     None
 }
 
+/// Ranks matching items best-first (stable for equal scores) without cloning `UiElement`.
+pub fn rank_ui_elements_by<T>(
+    items: &[T],
+    get: impl Fn(&T) -> &UiElement,
+    query: &str,
+    control_type: Option<&str>,
+) -> Vec<usize> {
+    let norm_filter = control_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase().replace(' ', "_"));
+    let norm_query = query.trim().to_ascii_lowercase();
+    let query_words: Vec<&str> = norm_query
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut scored: Vec<(u32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            element_match_score(get(item), &norm_query, &query_words, norm_filter.as_deref())
+                .map(|score| (score, idx))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
 /// Ranks matching elements best-first (stable for equal scores). Pure and testable.
 pub fn rank_ui_elements(
     elements: &[UiElement],
     query: &str,
     control_type: Option<&str>,
 ) -> Vec<usize> {
-    let mut scored: Vec<(u32, usize)> = elements
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, el)| {
-            element_match_score(el, query, control_type).map(|score| (score, idx))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, idx)| idx).collect()
+    rank_ui_elements_by(elements, |el| el, query, control_type)
 }
 
 pub fn format_elements(elements: &[UiElement], limit: usize) -> String {
@@ -180,6 +202,7 @@ mod windows_impl {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
@@ -195,8 +218,29 @@ mod windows_impl {
         info: UiElement,
     }
 
-    fn init_com() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn new() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn init_com() -> ComGuard {
+        ComGuard::new()
     }
 
     fn bstr_to_string(value: windows::core::Result<BSTR>) -> String {
@@ -300,12 +344,18 @@ mod windows_impl {
         Ok(out)
     }
 
+    struct CollectedBatch {
+        collected: Vec<Collected>,
+        _api: IUIAutomation,
+        _com: ComGuard,
+    }
+
     fn collect(
         hwnd: Option<isize>,
         window_title: &str,
         max: usize,
-    ) -> Result<(IUIAutomation, Vec<Collected>)> {
-        init_com();
+    ) -> Result<CollectedBatch> {
+        let com = init_com();
         let api: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("failed to create UI Automation instance")?;
@@ -318,10 +368,14 @@ mod windows_impl {
         let condition = unsafe { api.CreateTrueCondition() }
             .context("failed to create UI Automation condition")?;
         let collected = collect_root(&root, &condition, window_title, max)?;
-        Ok((api, collected))
+        Ok(CollectedBatch {
+            collected,
+            _api: api,
+            _com: com,
+        })
     }
 
-    fn collect_for_window(window_query: Option<&str>, max: usize) -> Result<(IUIAutomation, Vec<Collected>)> {
+    fn collect_for_window(window_query: Option<&str>, max: usize) -> Result<CollectedBatch> {
         let (hwnd, title) = resolve_window(window_query)?;
         collect(Some(hwnd), &title, max)
     }
@@ -332,8 +386,7 @@ mod windows_impl {
         control_type: Option<&str>,
         limit: usize,
     ) -> Vec<&'a Collected> {
-        let infos: Vec<UiElement> = collected.iter().map(|c| c.info.clone()).collect();
-        rank_ui_elements(&infos, query, control_type)
+        rank_ui_elements_by(collected, |c| &c.info, query, control_type)
             .into_iter()
             .take(limit)
             .map(|idx| &collected[idx])
@@ -347,15 +400,15 @@ mod windows_impl {
         limit: usize,
     ) -> Result<Vec<UiElement>> {
         let limit = limit.clamp(1, 80);
-        let (_api, collected) = collect_for_window(window_query, 1800)?;
-        let mut matches: Vec<UiElement> = filtered(&collected, query, control_type, limit)
+        let batch = collect_for_window(window_query, 1800)?;
+        let mut matches: Vec<UiElement> = filtered(&batch.collected, query, control_type, limit)
             .into_iter()
             .map(|c| c.info.clone())
             .collect();
         if matches.is_empty() && window_query.is_none() {
             // Menus/popups can live under the desktop root rather than the focused window.
-            if let Ok((_desktop_api, all)) = collect(None, "desktop", 2500) {
-                matches = filtered(&all, query, control_type, limit)
+            if let Ok(all) = collect(None, "desktop", 2500) {
+                matches = filtered(&all.collected, query, control_type, limit)
                     .into_iter()
                     .map(|c| c.info.clone())
                     .collect();
@@ -398,19 +451,22 @@ mod windows_impl {
         window_query: Option<&str>,
         query: &str,
         control_type: Option<&str>,
-    ) -> Result<(Vec<Collected>, usize)> {
-        let (_api, collected) = collect_for_window(window_query, 1800)?;
-        let infos: Vec<UiElement> = collected.iter().map(|c| c.info.clone()).collect();
-        if let Some(idx) = rank_ui_elements(&infos, query, control_type).first().copied() {
-            return Ok((collected, idx));
+    ) -> Result<(CollectedBatch, usize)> {
+        let batch = collect_for_window(window_query, 1800)?;
+        if let Some(idx) =
+            rank_ui_elements_by(&batch.collected, |c| &c.info, query, control_type)
+                .first()
+                .copied()
+        {
+            return Ok((batch, idx));
         }
         if window_query.is_none()
-            && let Ok((_desktop_api, all)) = collect(None, "desktop", 2500)
+            && let Ok(all) = collect(None, "desktop", 2500)
+            && let Some(idx) = rank_ui_elements_by(&all.collected, |c| &c.info, query, control_type)
+                .first()
+                .copied()
         {
-            let all_infos: Vec<UiElement> = all.iter().map(|c| c.info.clone()).collect();
-            if let Some(idx) = rank_ui_elements(&all_infos, query, control_type).first().copied() {
-                return Ok((all, idx));
-            }
+            return Ok((all, idx));
         }
         bail!(
             "no UI element matched '{}'{}",
@@ -424,8 +480,8 @@ mod windows_impl {
         query: &str,
         control_type: Option<&str>,
     ) -> Result<String> {
-        let (collected, idx) = locate(window_query, query, control_type)?;
-        let target = &collected[idx];
+        let (batch, idx) = locate(window_query, query, control_type)?;
+        let target = &batch.collected[idx];
         if target.info.is_password {
             // Clicking a password field is permissible for focus, but never expose its value.
             tracing::info!("clicking password field by UI Automation query");
@@ -439,8 +495,8 @@ mod windows_impl {
         control_type: Option<&str>,
         text: &str,
     ) -> Result<String> {
-        let (collected, idx) = locate(window_query, query, control_type.or(Some("edit")))?;
-        let target = &collected[idx];
+        let (batch, idx) = locate(window_query, query, control_type.or(Some("edit")))?;
+        let target = &batch.collected[idx];
         if target.info.is_password {
             bail!(
                 "refusing to write into password/sensitive field '{}'",
@@ -477,35 +533,37 @@ mod windows_impl {
     }
 
     pub fn select_menu_item(window_query: Option<&str>, query: &str) -> Result<String> {
-        if let Ok((collected, idx)) = locate(window_query, query, Some("menu_item")) {
-            let target = &collected[idx];
+        if let Ok((batch, idx)) = locate(window_query, query, Some("menu_item")) {
+            let target = &batch.collected[idx];
             return perform_click(&target.element, &target.info);
         }
         // Try a matching menu/menu_bar first, expand it, then select the item.
-        if let Ok((collected, idx)) = locate(window_query, query, Some("menu")) {
-            let target = &collected[idx];
+        if let Ok((batch, idx)) = locate(window_query, query, Some("menu")) {
+            let target = &batch.collected[idx];
             let _ = perform_click(&target.element, &target.info);
             std::thread::sleep(Duration::from_millis(180));
             if let Ok((again, idx2)) = locate(window_query, query, Some("menu_item")) {
-                let target = &again[idx2];
+                let target = &again.collected[idx2];
                 return perform_click(&target.element, &target.info);
             }
         }
         // Last resort: query might name the parent menu; collect menu items and click best.
-        let (_api, collected) = collect_for_window(window_query, 1800)?;
-        let infos: Vec<UiElement> = collected.iter().map(|c| c.info.clone()).collect();
-        if let Some(idx) = rank_ui_elements(&infos, query, None)
+        let batch = collect_for_window(window_query, 1800)?;
+        if let Some(idx) = rank_ui_elements_by(&batch.collected, |c| &c.info, query, None)
             .into_iter()
-            .find(|&i| infos[i].control_type == "menu_item" || infos[i].control_type == "menu")
+            .find(|&i| {
+                let ct = batch.collected[i].info.control_type.as_str();
+                ct == "menu_item" || ct == "menu"
+            })
         {
-            let target = &collected[idx];
+            let target = &batch.collected[idx];
             return perform_click(&target.element, &target.info);
         }
         bail!("no menu item matched '{query}'")
     }
 
     pub fn focused_element_is_password() -> bool {
-        init_com();
+        let _com = init_com();
         let Ok(api) = (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else {
             return false;
         };

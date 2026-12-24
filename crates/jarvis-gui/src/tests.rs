@@ -336,3 +336,37 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn load_gui_config_handles_auto_provider_and_unknown_hud_fields() {
+    let dir = temp_home("auto-provider-hud-unknown");
+    let home = PortableHome::at(dir.clone());
+    home.ensure_dirs();
+    let toml_text = r#"
+configured = true
+
+[model]
+default = "openai/gpt-4o"
+
+[llm]
+provider = "auto"
+model = ""
+
+[jarvis_hud]
+auto_hide_seconds = 15
+some_future_field = true
+"#;
+    assert!(std::fs::write(home.settings(), toml_text).is_ok());
+
+    let loaded = load_gui_config(&home);
+    assert!(loaded.configured);
+    assert_eq!(loaded.llm.provider, "openai");
+    assert_eq!(loaded.llm.model, "gpt-4o");
+    assert_eq!(loaded.hud.auto_hide_seconds, 15);
+    assert_eq!(
+        loaded.llm.effective_model_ref().as_deref(),
+        Some("openai/gpt-4o")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

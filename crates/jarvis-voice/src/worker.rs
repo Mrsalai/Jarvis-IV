@@ -316,6 +316,7 @@ pub fn spawn_voice_worker(
     let audio_evt_tx = evt_tx;
     let audio_wake = wake;
     let audio_player = player;
+    let audio_tts_gen = Arc::clone(&tts_generation);
     let audio_settings = settings;
     let audio_paths = paths;
 
@@ -328,6 +329,7 @@ pub fn spawn_voice_worker(
                 cmd_rx,
                 echo_rx,
                 audio_player,
+                audio_tts_gen,
                 audio_muted,
                 audio_input_level,
                 dropped_frames,
@@ -499,6 +501,7 @@ fn run_audio_loop(
     cmd_rx: Receiver<VoiceCommand>,
     echo_rx: mpsc::Receiver<Vec<f32>>,
     player: AudioPlayer,
+    tts_generation: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
     input_level: Arc<AtomicU32>,
     dropped_frames: Arc<AtomicU64>,
@@ -595,14 +598,16 @@ fn run_audio_loop(
             }
         }
     } else {
-        emit(
-            &evt_tx,
-            &wake,
-            VoiceEvent::Warning(format!(
-                "openWakeWord models missing near {}; wake word inactive.",
-                paths.primary_wake_onnx.display()
-            )),
-        );
+        if settings.wake_word.enabled {
+            emit(
+                &evt_tx,
+                &wake,
+                VoiceEvent::Warning(format!(
+                    "openWakeWord models missing near {}; wake word inactive.",
+                    paths.primary_wake_onnx.display()
+                )),
+            );
+        }
         None
     };
 
@@ -875,6 +880,7 @@ fn run_audio_loop(
                 vad_buf.clear();
                 wake_prompt.arm_grace(now, wake_prompt_grace);
                 if is_speaking {
+                    tts_generation.fetch_add(1, Ordering::AcqRel);
                     player.stop();
                     emit(
                         &evt_tx,
@@ -1108,6 +1114,8 @@ fn run_audio_loop(
                     );
                     follow_up_deadline = None;
                     vad.reset_state();
+                    vad_buf.clear();
+                    break;
                 }
                 Some(UtteranceEvent::Completed(audio)) => {
                     let was_awaiting_wake_prompt = wake_prompt.take_awaiting_transcript();
@@ -1120,18 +1128,28 @@ fn run_audio_loop(
                     );
                     follow_up_deadline = None;
                     vad.reset_state();
+                    vad_buf.clear();
                     if stt.is_none()
-                        && let Some(rx) = stt_rx.take()
+                        && let Some(rx) = stt_rx.as_ref()
                     {
                         // The user finished speaking before the background STT
                         // loader finished; wait only as long as needed here.
                         match rx.recv_timeout(Duration::from_secs(30)) {
-                            Ok(engine) => stt = Some(engine),
-                            Err(_) => continue,
+                            Ok(engine) => {
+                                stt = Some(engine);
+                                stt_rx = None;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                stt_rx = None;
+                                break;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                break;
+                            }
                         }
                     }
                     let Some(engine) = stt.as_mut() else {
-                        continue;
+                        break;
                     };
                     match engine.transcribe(&audio) {
                         Ok(raw) => {
