@@ -30,7 +30,7 @@ Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `m
 ## Quick Start
 
 ### Option 1: Download a Release (Windows x64)
-1. Download `jarvis-windows-x64.zip` from the [GitHub Releases](https://github.com/Mrsalai/Jarvis-IV/releases) page.
+1. Download `Jarvis-IV-<version>-windows-x64.zip` from the [GitHub Releases](https://github.com/Mrsalai/Jarvis-IV/releases) page.
 2. Extract it anywhere you like.
 3. Double-click `jarvis.exe`.
    - On first run, the **Setup Wizard** opens automatically so you can download local voice models and configure your AI provider (OpenAI, Gemini, Anthropic, OpenRouter, Ollama, or any OpenAI-compatible endpoint).

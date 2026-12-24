@@ -116,13 +116,11 @@ jobs:
           CLI flags: --gui (Control Center), --setup (Wizard), --hud (Floating Orb)
           "@ | Set-Content -Path "$stage\README.txt" -Encoding UTF8
 
-          Compress-Archive -Path "$stage\*" -DestinationPath "jarvis-windows-x64.zip" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "Jarvis-IV-${{ github.ref_name }}-windows-x64.zip" -Force
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           body_path: RELEASE_NOTES.md
-          files: |
-            jarvis-windows-x64.zip
-            release_stage/jarvis.exe
+          files: Jarvis-IV-${{ github.ref_name }}-windows-x64.zip

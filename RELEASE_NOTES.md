@@ -23,6 +23,6 @@ Lean, portable Windows release — unzip anywhere, run `jarvis.exe`, and let the
 
 ## Getting Started
 
-1. Download `jarvis-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.1.2-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
 3. Run `jarvis.exe` to complete the Setup Wizard (downloads local models and saves your AI provider config in `settings.toml`).
