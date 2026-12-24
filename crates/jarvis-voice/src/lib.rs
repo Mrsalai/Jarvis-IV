@@ -58,6 +58,7 @@ pub use models::{
     whisper_onnx_repo, whisper_slug,
 };
 pub use tts::SentenceChunker;
+pub use wakeword::is_sleep_phrase;
 pub use worker::{VoiceCommand, VoiceEvent, VoiceHandle, WakeCallback};
 
 #[cfg(test)]
@@ -339,6 +340,7 @@ fn process_voice_events(
                 eprintln!("[JARVIS] Wake detected: {label} ({score_pct}%)");
             }
             VoiceEvent::WakePrompt => {}
+            VoiceEvent::Sleep(_) => {}
             VoiceEvent::Speaking(_) => {}
             VoiceEvent::Listening(_) => {}
             VoiceEvent::BargeIn { label } => {

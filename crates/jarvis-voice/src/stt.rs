@@ -70,7 +70,7 @@ const BEGIN_SUPPRESS_SPACE_TOKEN: u32 = 220;
 /// Compact context prompt biased toward vocabulary Jarvis expects. Kept short so the
 /// fixed-shape ONNX decoder stays in a fast cached shape; custom vocabulary terms are appended.
 const ENGLISH_DECODER_PROMPT: &str =
-    "Jarvis, Hey Jarvis, sir. Spotify, Notepad, screenshot.";
+    "Jarvis, Hey Jarvis, sir. Thank you, goodbye. Spotify, Notepad, screenshot.";
 
 fn build_decoder_prompt_tokens(tokenizer: &Tokenizer, prompt: &str) -> Vec<u32> {
     let Some(prev_token) = tokenizer.token_to_id("<|startofprev|>") else {
@@ -655,6 +655,31 @@ enum WhisperBackend {
     },
 }
 
+fn is_quantized_int8_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with("_quantized.onnx")
+                || lower.ends_with("_int8.onnx")
+                || lower.ends_with("_uint8.onnx")
+        })
+}
+
+/// Returns the ordered device fallback chain for `preference` and `encoder_path`.
+/// In `Auto` mode, INT8 quantized models run directly on CPU so OpenVINO NPU and DirectML GPU
+/// do not load heavy runtimes or dequantize weights back to FP32 in RAM.
+pub(crate) fn select_compute_devices(
+    preference: SttComputeDevice,
+    encoder_path: &Path,
+) -> Vec<ExecutionDevice> {
+    if preference == SttComputeDevice::Auto && is_quantized_int8_path(encoder_path) {
+        vec![ExecutionDevice::Cpu]
+    } else {
+        candidate_compute_devices(preference)
+    }
+}
+
 /// Returns the ordered device fallback chain for the configured Whisper preference.
 /// Auto defaults to Intel OpenVINO NPU primary, DirectML GPU secondary, CPU last.
 fn candidate_compute_devices(preference: SttComputeDevice) -> Vec<ExecutionDevice> {
@@ -895,7 +920,7 @@ impl WhisperStt {
         }
 
         let mut last_err: Option<anyhow::Error> = None;
-        for device in candidate_compute_devices(compute_device) {
+        for device in select_compute_devices(compute_device, encoder_path) {
             let loaded: Result<(Session, ExecutionDevice, Session, ExecutionDevice)> = match device {
                 ExecutionDevice::OpenVinoNpu => {
                     match build_openvino_npu_session(encoder_path, &encoder_overrides) {
@@ -930,8 +955,8 @@ impl WhisperStt {
                     }
                 }
                 ExecutionDevice::Cpu => {
-                    match build_cpu_session(encoder_path, None) {
-                        Ok(encoder) => match build_cpu_session(decoder_path, None) {
+                    match build_cpu_session(encoder_path, Some(4)) {
+                        Ok(encoder) => match build_cpu_session(decoder_path, Some(4)) {
                             Ok(decoder) => Ok((
                                 encoder,
                                 ExecutionDevice::Cpu,
@@ -958,7 +983,7 @@ impl WhisperStt {
                                 build_gpu_session(path, &[]).map(|(s, _)| (s, ExecutionDevice::DirectMlGpu))
                             }
                             ExecutionDevice::Cpu => {
-                                build_cpu_session(path, None).map(|s| (s, ExecutionDevice::Cpu))
+                                build_cpu_session(path, Some(4)).map(|s| (s, ExecutionDevice::Cpu))
                             }
                         };
                         match loaded {

@@ -21,54 +21,7 @@ pub struct WakeGreeter {
     last_index: Option<usize>,
 }
 
-/// Normalizes a transcript for simple spoken-command matching.
-fn normalize_phrase(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut pending_space = false;
-    for ch in input.chars().flat_map(char::to_lowercase) {
-        if ch.is_alphanumeric() {
-            if pending_space && !out.is_empty() {
-                out.push(' ');
-            }
-            out.push(ch);
-            pending_space = false;
-        } else {
-            pending_space = true;
-        }
-    }
-    out
-}
-
-/// Returns true when a transcript is a sleep phrase that should stop listening
-/// and hide the floating HUD.
-pub fn is_sleep_phrase(input: &str) -> bool {
-    let phrase = normalize_phrase(input);
-    matches!(
-        phrase.as_str(),
-        "goodbye"
-            | "good bye"
-            | "goodbye jarvis"
-            | "jarvis goodbye"
-            | "good bye jarvis"
-            | "jarvis good bye"
-            | "bye"
-            | "bye bye"
-            | "bye jarvis"
-            | "jarvis bye"
-            | "thank you"
-            | "thankyou"
-            | "thanks"
-            | "thank you jarvis"
-            | "jarvis thank you"
-            | "thanks jarvis"
-            | "jarvis thanks"
-            | "that s all"
-            | "that s all jarvis"
-            | "sleep"
-            | "go to sleep"
-            | "jarvis sleep"
-    )
-}
+pub use jarvis_voice::is_sleep_phrase;
 
 impl WakeGreeter {
     /// Creates a fresh greeter with no previous selection.

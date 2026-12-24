@@ -21,7 +21,9 @@ use crate::config::{JarvisVoiceSettings, ModelPaths, set_openvino_cache_dir};
 use crate::stt::WhisperStt;
 use crate::tts::KokoroTts;
 use crate::vad::{UtteranceEvent, UtteranceRecorder, VAD_CHUNK_SAMPLES, VadDetector};
-use crate::wakeword::{CHUNK_SAMPLES, WakePhraseMatch, WakeWordDetector, match_wake_phrase};
+use crate::wakeword::{
+    CHUNK_SAMPLES, WakePhraseMatch, WakeWordDetector, is_sleep_phrase, match_wake_phrase,
+};
 
 /// Commands sent from Bevy ECS systems to the voice worker.
 #[derive(Debug, Clone)]
@@ -54,6 +56,8 @@ pub enum VoiceEvent {
     Wake { label: String, score_pct: u8 },
     /// User spoke the wake word alone and paused, so the UI may speak a wake acknowledgement.
     WakePrompt,
+    /// User spoke a closing/sleep phrase (e.g. "goodbye", "thank you").
+    Sleep(String),
     /// User interrupted active playback/turn via wake word barge-in.
     BargeIn { label: String },
     /// Transcribed user utterance ready for `MainAgent` or an open `Ask`.
@@ -612,6 +616,9 @@ fn run_audio_loop(
     standby_vad_cfg.initial_wait_ms = 60_000;
     let mut recorder = UtteranceRecorder::new(&vad_cfg);
     let mut standby_recorder = UtteranceRecorder::new(&standby_vad_cfg);
+    let standby_pre_roll_samples = ((standby_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
+    let mut standby_peeks_done: u8 = 0;
+    let mut standby_visual_wake_emitted = false;
     let mut wake_prompt = WakePromptController::new();
     let mut last_wake_at: Option<Instant> = None;
     let wake_cooldown = Duration::from_millis(settings.wake_word.cooldown_ms);
@@ -695,10 +702,14 @@ fn run_audio_loop(
                     arm_follow_up_after_speech = false;
                     wake_prompt.cancel();
                     standby_recorder.reset();
+                    standby_peeks_done = 0;
+                    standby_visual_wake_emitted = false;
                 }
                 VoiceCommand::TurnFinished { expect_reply } => {
                     wake_prompt.cancel();
                     standby_recorder.reset();
+                    standby_peeks_done = 0;
+                    standby_visual_wake_emitted = false;
                     if expect_reply || settings.follow_up_enabled {
                         if settings.tts.enabled {
                             arm_follow_up_after_speech = true;
@@ -724,6 +735,8 @@ fn run_audio_loop(
                 VoiceCommand::ListenNow { timeout_ms } => {
                     wake_prompt.cancel();
                     standby_recorder.reset();
+                    standby_peeks_done = 0;
+                    standby_visual_wake_emitted = false;
                     set_listen_state(
                         &mut state,
                         &mut last_listening_emitted,
@@ -742,6 +755,8 @@ fn run_audio_loop(
                     if is_muted {
                         wake_prompt.cancel();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,
@@ -765,6 +780,8 @@ fn run_audio_loop(
             if is_speaking {
                 wake_prompt.cancel();
                 standby_recorder.reset();
+                standby_peeks_done = 0;
+                standby_visual_wake_emitted = false;
             } else {
                 let should_listen = arm_follow_up_after_speech
                     || state == ListenState::Listening;
@@ -845,6 +862,8 @@ fn run_audio_loop(
                 let now = Instant::now();
                 last_wake_at = Some(now);
                 standby_recorder.reset();
+                standby_peeks_done = 0;
+                standby_visual_wake_emitted = false;
                 vad_buf.clear();
                 wake_prompt.arm_grace(now, Duration::from_millis(WAKE_PROMPT_GRACE_MS));
                 if is_speaking {
@@ -894,11 +913,60 @@ fn run_audio_loop(
                     let chunk: Vec<f32> = vad_buf.drain(..VAD_CHUNK_SAMPLES).collect();
                     let prob = vad.process_chunk(&chunk).unwrap_or(0.0);
                     match standby_recorder.feed(&chunk, prob) {
-                        None => {}
+                        None => {
+                            if !standby_recorder.is_recording() {
+                                standby_peeks_done = 0;
+                                standby_visual_wake_emitted = false;
+                            } else if !standby_visual_wake_emitted && standby_peeks_done < 2 {
+                                let target = if standby_peeks_done == 0 {
+                                    standby_pre_roll_samples + 8_800
+                                } else {
+                                    standby_pre_roll_samples + 16_000
+                                };
+                                let partial = standby_recorder.current_audio();
+                                if partial.len() >= target {
+                                    standby_peeks_done = standby_peeks_done.saturating_add(1);
+                                    let cooldown_ok =
+                                        last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
+                                    if cooldown_ok && crate::audio::rms_level(partial) >= 0.001
+                                        && let Some(engine) = stt.as_mut()
+                                        && let Ok(raw) = engine.transcribe(partial)
+                                    {
+                                        let text = raw.trim();
+                                        if !text.is_empty()
+                                            && let Some(peek_match) = match_wake_phrase(text)
+                                        {
+                                            let is_sleep = is_sleep_phrase(text)
+                                                || matches!(
+                                                    &peek_match,
+                                                    WakePhraseMatch::WakeWithCommand(cmd)
+                                                        if is_sleep_phrase(cmd)
+                                                );
+                                            if !is_sleep {
+                                                standby_visual_wake_emitted = true;
+                                                emit(
+                                                    &evt_tx,
+                                                    &wake,
+                                                    VoiceEvent::Wake {
+                                                        label: standby_wake_label(text),
+                                                        score_pct: 100,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Some(UtteranceEvent::TimedOutNoSpeech) => {
+                            standby_peeks_done = 0;
+                            standby_visual_wake_emitted = false;
                             vad.reset_state();
                         }
                         Some(UtteranceEvent::Completed(audio)) => {
+                            let already_woke_visually = standby_visual_wake_emitted;
+                            standby_peeks_done = 0;
+                            standby_visual_wake_emitted = false;
                             vad.reset_state();
                             let cooldown_ok =
                                 last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
@@ -913,7 +981,30 @@ fn run_audio_loop(
                                 if text.is_empty() {
                                     continue;
                                 }
-                                if let Some(wake_match) = match_wake_phrase(text) {
+                                let wake_match = match_wake_phrase(text);
+                                let sleep_hit = is_sleep_phrase(text)
+                                    || matches!(
+                                        &wake_match,
+                                        Some(WakePhraseMatch::WakeWithCommand(cmd))
+                                            if is_sleep_phrase(cmd)
+                                    );
+                                if sleep_hit {
+                                    if let Some(det) = wake_detector.as_mut() {
+                                        det.reset();
+                                    }
+                                    wake_buf.clear();
+                                    vad_buf.clear();
+                                    standby_recorder.reset();
+                                    recorder.reset();
+                                    wake_prompt.cancel();
+                                    emit(
+                                        &evt_tx,
+                                        &wake,
+                                        VoiceEvent::Sleep(text.to_owned()),
+                                    );
+                                    break;
+                                }
+                                if let Some(wake_match) = wake_match {
                                     let label = standby_wake_label(text);
                                     let now = Instant::now();
                                     last_wake_at = Some(now);
@@ -927,14 +1018,16 @@ fn run_audio_loop(
                                     wake_prompt.cancel();
                                     match wake_match {
                                         WakePhraseMatch::WakeWithCommand(cmd) => {
-                                            emit(
-                                                &evt_tx,
-                                                &wake,
-                                                VoiceEvent::Wake {
-                                                    label,
-                                                    score_pct: 100,
-                                                },
-                                            );
+                                            if !already_woke_visually {
+                                                emit(
+                                                    &evt_tx,
+                                                    &wake,
+                                                    VoiceEvent::Wake {
+                                                        label,
+                                                        score_pct: 100,
+                                                    },
+                                                );
+                                            }
                                             if !cmd.trim().is_empty() {
                                                 emit(
                                                     &evt_tx,
@@ -944,14 +1037,16 @@ fn run_audio_loop(
                                             }
                                         }
                                         WakePhraseMatch::WakeOnly => {
-                                            emit(
-                                                &evt_tx,
-                                                &wake,
-                                                VoiceEvent::Wake {
-                                                    label,
-                                                    score_pct: 100,
-                                                },
-                                            );
+                                            if !already_woke_visually {
+                                                emit(
+                                                    &evt_tx,
+                                                    &wake,
+                                                    VoiceEvent::Wake {
+                                                        label,
+                                                        score_pct: 100,
+                                                    },
+                                                );
+                                            }
                                             emit(&evt_tx, &wake, VoiceEvent::WakePrompt);
                                             set_listen_state(
                                                 &mut state,
@@ -1074,6 +1169,11 @@ fn run_audio_loop(
                                 Some(WakePhraseMatch::WakeWithCommand(cmd)) => cmd,
                                 None => text.to_owned(),
                             };
+                            if is_sleep_phrase(text) || is_sleep_phrase(&cleaned) {
+                                wake_prompt.cancel();
+                                emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
+                                continue;
+                            }
                             if !cleaned.trim().is_empty() {
                                 emit(&evt_tx, &wake, VoiceEvent::Utterance(cleaned));
                             } else if was_awaiting_wake_prompt {

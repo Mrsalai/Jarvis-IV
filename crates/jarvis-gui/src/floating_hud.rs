@@ -476,6 +476,27 @@ impl FloatingHudApp {
                     }
                     self.greet_wake();
                 }
+                VoiceEvent::Sleep(_) => {
+                    self.speech_chunker = SentenceChunker::new(48);
+                    self.turn_reply_text.clear();
+                    self.pending_ask = None;
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::StopTurn);
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::StopSpeaking);
+                    }
+                    if !self.emergency_stop {
+                        self.phase = ReactorPhase::Standby;
+                    }
+                    self.last_activity = Instant::now();
+                    if self.visible {
+                        self.visible = false;
+                        tasks.push(window::oldest().and_then(|id| {
+                            window::set_mode(id, window::Mode::Hidden)
+                        }));
+                    }
+                }
                 VoiceEvent::BargeIn { .. } => {
                     self.phase = ReactorPhase::Listening;
                     self.last_activity = Instant::now();

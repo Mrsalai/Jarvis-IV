@@ -28,6 +28,8 @@ pub const TEXT_PRIMARY: Color = Color::from_rgb(0.886, 0.945, 1.000); // #E2F1FF
 pub const TEXT_MUTED: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
 /// Subtle holographic panel border.
 pub const BORDER_SUBTLE: Color = Color::from_rgb(0.118, 0.227, 0.373); // #1E3A5F
+/// Softer border for nested panels and chat bubbles.
+pub const BORDER_MUTED: Color = Color::from_rgba(0.580, 0.639, 0.722, 0.16);
 
 /// Builds the custom J.A.R.V.I.S. Iced theme.
 pub fn stark_theme() -> Theme {
@@ -220,7 +222,7 @@ pub fn progress_bar_style(_theme: &Theme) -> progress_bar::Style {
 pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let bg = if active {
-            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.18)
+            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.16)
         } else if matches!(status, button::Status::Hovered) {
             Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.08)
         } else {
@@ -231,14 +233,110 @@ pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::St
             text_color: if active { CYAN_CORE } else { TEXT_PRIMARY },
             border: Border {
                 color: if active {
-                    Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.55)
+                    Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.45)
                 } else {
                     Color::TRANSPARENT
                 },
                 width: if active { 1.0 } else { 0.0 },
-                radius: Radius::from(7.0),
+                radius: Radius::from(8.0),
             },
             ..button::Style::default()
         }
+    }
+}
+
+/// Primary section card with generous corner radius and soft border.
+pub fn section_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SURFACE)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: Radius::from(12.0),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Soft nested panel used to group related rows inside a section card.
+pub fn subtle_panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_ELEVATED)),
+        border: Border {
+            color: BORDER_MUTED,
+            width: 1.0,
+            radius: Radius::from(8.0),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Chat bubble style for the user's messages.
+pub fn user_bubble_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            CYAN_CORE.r,
+            CYAN_CORE.g,
+            CYAN_CORE.b,
+            0.10,
+        ))),
+        border: Border {
+            color: Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.30),
+            width: 1.0,
+            radius: Radius::from(10.0),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Chat bubble style for J.A.R.V.I.S.'s replies.
+pub fn assistant_bubble_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_ELEVATED)),
+        border: Border {
+            color: Color::from_rgba(GREEN_OK.r, GREEN_OK.g, GREEN_OK.b, 0.28),
+            width: 1.0,
+            radius: Radius::from(10.0),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Segmented pill tab button used inside Settings sub-navigation.
+pub fn pill_tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = if active {
+            CYAN_CORE
+        } else if matches!(status, button::Status::Hovered) {
+            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.14)
+        } else {
+            BG_ELEVATED
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { BG_DEEP } else { TEXT_PRIMARY },
+            border: Border {
+                color: if active {
+                    Color::TRANSPARENT
+                } else {
+                    BORDER_MUTED
+                },
+                width: 1.0,
+                radius: Radius::from(999.0),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Thin horizontal divider container.
+pub fn divider_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BORDER_MUTED)),
+        ..container::Style::default()
     }
 }

@@ -52,6 +52,38 @@ fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
 }
 
 #[test]
+fn sleep_phrase_matching_handles_natural_closings() {
+    for phrase in [
+        "goodbye",
+        "Good bye!",
+        "Goodbye, Jarvis.",
+        "hey jarvis goodbye",
+        "okay, thank you",
+        "thanks a lot",
+        "thank you so much",
+        "bye for now",
+        "no, that's all, thanks",
+        "good night",
+        "stop listening",
+        "all done thanks",
+        "never mind",
+    ] {
+        assert!(is_sleep_phrase(phrase), "{phrase:?} should be a sleep phrase");
+    }
+    for phrase in [
+        "thank you for opening notepad",
+        "goodbye world settings",
+        "open spotify",
+        "what is the weather today",
+    ] {
+        assert!(
+            !is_sleep_phrase(phrase),
+            "{phrase:?} must not be a sleep phrase"
+        );
+    }
+}
+
+#[test]
 fn wake_prompt_controller_fires_after_grace_when_silent() {
     let mut ctrl = worker::WakePromptController::new();
     let start = std::time::Instant::now();
@@ -294,6 +326,32 @@ fn resolve_whisper_onnx_paths_prefers_quantized_and_falls_back_to_fp32() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_compute_devices_prefers_cpu_for_quantized_auto() {
+    use crate::ort_env::ExecutionDevice;
+
+    let q_path = std::path::Path::new("encoder_model_quantized.onnx");
+    let int8_path = std::path::Path::new("encoder_model_int8.onnx");
+    let fp32_path = std::path::Path::new("encoder_model.onnx");
+
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Auto, q_path),
+        vec![ExecutionDevice::Cpu]
+    );
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Auto, int8_path),
+        vec![ExecutionDevice::Cpu]
+    );
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Auto, fp32_path),
+        vec![
+            ExecutionDevice::OpenVinoNpu,
+            ExecutionDevice::DirectMlGpu,
+            ExecutionDevice::Cpu,
+        ]
+    );
 }
 
 #[test]

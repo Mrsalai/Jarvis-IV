@@ -29,14 +29,14 @@ use crate::floating_hud::{
 use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
 use crate::follow_up::reply_expects_follow_up;
 use crate::settings_io::{
-    JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, detected_provider_env_keys,
-    format_csv_list, is_jarvis_configured, load_gui_config, parse_csv_list, provider_preset,
-    save_gui_config,
+    JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, format_csv_list,
+    is_jarvis_configured, load_gui_config, parse_csv_list, provider_preset, save_gui_config,
 };
 use crate::theme::{
     AMBER, BG_DEEP, CYAN_CORE, GREEN_OK, RED_DANGER, TEXT_MUTED, TEXT_PRIMARY, alert_banner_style,
-    badge_style, card_style, danger_button, elevated_style, ghost_button, header_style, nav_button,
-    primary_button, sidebar_style,
+    assistant_bubble_style, badge_style, card_style, danger_button, divider_style, elevated_style,
+    ghost_button, header_style, nav_button, pill_tab_button, primary_button, section_card_style,
+    sidebar_style, subtle_panel_style, user_bubble_style,
 };
 use crate::tray::{TrayEvent, TrayHandle};
 use crate::wake_reply::{WakeGreeter, is_sleep_phrase};
@@ -79,11 +79,21 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
+            Self::Dashboard => "Home",
             Self::Voice => "Voice & Audio",
             Self::Desktop => "PC Control",
             Self::Settings => "Settings",
             Self::Wizard => "Setup Wizard",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Chat & live voice",
+            Self::Voice => "Mic, wake word & speaker",
+            Self::Desktop => "Windows, safety & audit",
+            Self::Settings => "AI model, persona & logs",
+            Self::Wizard => "Guided first-time setup",
         }
     }
 }
@@ -107,9 +117,9 @@ impl SettingsSection {
 
     fn label(self) -> &'static str {
         match self {
-            Self::LlmProvider => "LLM Provider",
+            Self::LlmProvider => "AI Model",
             Self::PersonaSkills => "Persona & Skills",
-            Self::TrayPortable => "Tray & Portable",
+            Self::TrayPortable => "App & Tray",
             Self::Logs => "Activity Logs",
         }
     }
@@ -1088,71 +1098,87 @@ impl JarvisGuiApp {
         let phase_color = self.reactor_phase.accent_color();
         let voice_running = self.voice_worker.is_some();
         let hud_open = self.hud_visible;
+        let status_summary = if self.emergency_stop {
+            "STOPPED"
+        } else if !voice_running {
+            "VOICE OFF"
+        } else {
+            self.reactor_phase.label()
+        };
+        let status_color = if self.emergency_stop {
+            RED_DANGER
+        } else if !voice_running {
+            TEXT_MUTED
+        } else {
+            phase_color
+        };
 
         let header = container(
             row![
                 text("J.A.R.V.I.S.").size(20).color(CYAN_CORE),
-                text("CONTROL CENTER").size(12).color(TEXT_MUTED),
+                text("•").size(14).color(TEXT_MUTED),
+                text(self.active_tab.label()).size(14).color(TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
-                container(
-                    text(if voice_running {
-                        "VOICE ONLINE"
-                    } else {
-                        "VOICE OFFLINE"
-                    })
-                    .size(11)
-                    .color(if voice_running { GREEN_OK } else { TEXT_MUTED })
-                )
-                .padding([4, 10])
-                .style(badge_style(if voice_running {
-                    GREEN_OK
-                } else {
-                    TEXT_MUTED
-                })),
-                container(text(self.reactor_phase.label()).size(11).color(phase_color))
-                    .padding([4, 10])
-                    .style(badge_style(phase_color)),
-                button(text(if hud_open { "Hide HUD" } else { "Show HUD" }).size(12))
+                container(text(status_summary).size(11).color(status_color))
+                    .padding([5, 12])
+                    .style(badge_style(status_color)),
+                button(text(if hud_open { "Hide Orb" } else { "Show Orb" }).size(12))
                     .on_press(Message::ToggleHud)
-                    .padding([6, 12])
+                    .padding([7, 14])
                     .style(ghost_button),
                 button(
                     text(if self.emergency_stop {
-                        "CLEAR STOP"
+                        "Clear Stop"
                     } else {
-                        "EMERGENCY STOP"
+                        "Emergency Stop"
                     })
                     .size(12),
                 )
                 .on_press(Message::ToggleEmergencyStop)
-                .padding([6, 12])
+                .padding([7, 14])
                 .style(if self.emergency_stop {
                     primary_button
                 } else {
                     danger_button
                 }),
-                button(text("Quit").size(12))
-                    .on_press(Message::QuitApp)
-                    .padding([6, 10])
-                    .style(ghost_button),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         )
-        .padding([12, 18])
+        .padding([12, 20])
         .width(Length::Fill)
         .style(header_style);
 
         let mut nav = column![].spacing(6);
         for &tab in Tab::ALL {
+            let active = self.active_tab == tab;
             nav = nav.push(
-                button(text(tab.label()).size(14))
-                    .width(Length::Fill)
-                    .padding([10, 14])
-                    .on_press(Message::SelectTab(tab))
-                    .style(nav_button(self.active_tab == tab)),
+                button(
+                    column![
+                        text(tab.label())
+                            .size(14)
+                            .color(if active { CYAN_CORE } else { TEXT_PRIMARY }),
+                        text(tab.subtitle()).size(11).color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                )
+                .width(Length::Fill)
+                .padding([10, 12])
+                .on_press(Message::SelectTab(tab))
+                .style(nav_button(active)),
             );
         }
+
+        let model_status = match &self.connected_model {
+            Some(m) => truncate_label(m, 26),
+            None => "Not connected".to_owned(),
+        };
+        let model_color = if self.connected_model.is_some() {
+            GREEN_OK
+        } else {
+            AMBER
+        };
+        let models_ok = self.model_health.all_required_present();
 
         let sidebar = container(
             column![
@@ -1160,34 +1186,46 @@ impl JarvisGuiApp {
                 Space::new().height(Length::Fill),
                 container(
                     column![
-                        text("MODELS").size(10).color(TEXT_MUTED),
-                        text(if self.model_health.all_required_present() {
-                            "All required ready"
-                        } else {
-                            "Check Setup Wizard"
-                        })
-                        .size(12)
-                        .color(if self.model_health.all_required_present() {
-                            GREEN_OK
-                        } else {
-                            AMBER
-                        }),
-                        Space::new().height(6),
-                        text("PORTABLE HOME").size(10).color(TEXT_MUTED),
-                        text(self.home.root().display().to_string())
-                            .size(10)
-                            .color(TEXT_PRIMARY),
+                        text("SYSTEM STATUS").size(10).color(TEXT_MUTED),
+                        row![
+                            text("AI Model").size(11).color(TEXT_MUTED).width(Length::Fill),
+                            text(if self.connected_model.is_some() {
+                                "Ready"
+                            } else {
+                                "Setup"
+                            })
+                            .size(11)
+                            .color(model_color),
+                        ],
+                        text(model_status).size(11).color(TEXT_PRIMARY),
+                        container(Space::new().height(1))
+                            .width(Length::Fill)
+                            .style(divider_style),
+                        row![
+                            text("Voice Models")
+                                .size(11)
+                                .color(TEXT_MUTED)
+                                .width(Length::Fill),
+                            text(if models_ok { "Ready" } else { "Missing" })
+                                .size(11)
+                                .color(if models_ok { GREEN_OK } else { AMBER }),
+                        ],
                     ]
-                    .spacing(3)
+                    .spacing(6)
                 )
-                .padding(10)
+                .padding(12)
                 .width(Length::Fill)
-                .style(elevated_style),
+                .style(subtle_panel_style),
+                button(text("Quit J.A.R.V.I.S.").size(12))
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .on_press(Message::QuitApp)
+                    .style(ghost_button),
             ]
             .spacing(12),
         )
-        .padding(12)
-        .width(210)
+        .padding(14)
+        .width(232)
         .height(Length::Fill)
         .style(sidebar_style);
 
@@ -1289,144 +1327,225 @@ impl JarvisGuiApp {
     }
 
     fn view_dashboard(&self) -> Element<'_, Message> {
-        let reactor = container(
+        let phase_hint = if self.emergency_stop {
+            "All voice & PC actions are paused."
+        } else if self.voice_worker.is_none() {
+            "Voice engine is off. Click Start Voice to listen."
+        } else {
+            match self.reactor_phase {
+                ReactorPhase::Standby => "Say \"Jarvis\" or \"Hey Jarvis\" anytime.",
+                ReactorPhase::Listening => "Listening for your command…",
+                ReactorPhase::Thinking => "Working on your request…",
+                ReactorPhase::Speaking => "Speaking reply… say \"Jarvis\" to interrupt.",
+                ReactorPhase::Error => "Check the banner or Activity Logs for details.",
+                ReactorPhase::Muted => "Microphone is muted. Click Unmute Mic to listen.",
+                ReactorPhase::EmergencyStop => "All voice & PC actions are paused.",
+            }
+        };
+        let is_muted = self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted);
+
+        let voice_card = container(
             column![
                 reactor_canvas(self.reactor_phase, self.reactor_angle, self.reactor_pulse)
                     .width(Length::Fill)
-                    .height(270),
-                text(self.reactor_phase.label())
-                    .size(16)
-                    .color(self.reactor_phase.accent_color()),
+                    .height(210),
+                text(if self.emergency_stop {
+                    "STOPPED"
+                } else {
+                    self.reactor_phase.label()
+                })
+                .size(18)
+                .color(if self.emergency_stop {
+                    RED_DANGER
+                } else {
+                    self.reactor_phase.accent_color()
+                }),
+                text(phase_hint).size(12).color(TEXT_MUTED),
                 row![
                     if self.voice_worker.is_none() {
-                        button(text("Start Voice Engine").size(13))
+                        button(text("Start Voice").size(13))
                             .on_press(Message::StartVoice)
-                            .padding([8, 16])
+                            .padding([9, 18])
+                            .width(Length::Fill)
                             .style(primary_button)
                     } else {
-                        button(text("Stop Voice Engine").size(13))
+                        button(text("Stop Voice").size(13))
                             .on_press(Message::StopVoice)
-                            .padding([8, 16])
+                            .padding([9, 18])
+                            .width(Length::Fill)
                             .style(danger_button)
                     },
                     button(text("Listen Now").size(13))
                         .on_press(Message::ListenNow)
-                        .padding([8, 14])
-                        .style(ghost_button),
-                    button(
-                        text(if self.voice_worker.as_ref().is_some_and(VoiceHandle::is_muted) {
-                            "Unmute"
-                        } else {
-                            "Mute"
-                        })
-                        .size(13),
-                    )
-                    .on_press(Message::ToggleMute)
-                    .padding([8, 14])
-                    .style(ghost_button),
-                    button(text("Test Voice").size(13))
-                        .on_press(Message::TestVoice)
-                        .padding([8, 14])
+                        .padding([9, 18])
+                        .width(Length::Fill)
                         .style(ghost_button),
                 ]
-                .spacing(8),
+                .spacing(8)
+                .width(Length::Fill),
+                row![
+                    button(text(if is_muted { "Unmute Mic" } else { "Mute Mic" }).size(13))
+                        .on_press(Message::ToggleMute)
+                        .padding([8, 16])
+                        .width(Length::Fill)
+                        .style(ghost_button),
+                    button(text("Test Voice").size(13))
+                        .on_press(Message::TestVoice)
+                        .padding([8, 16])
+                        .width(Length::Fill)
+                        .style(ghost_button),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
             ]
-            .spacing(12)
+            .spacing(10)
             .align_x(Alignment::Center),
         )
         .padding(18)
-        .width(Length::FillPortion(5))
-        .style(card_style);
-
-        let mut transcript_col = column![].spacing(8);
-        for (role, line) in &self.transcript {
-            let color = if role == "You" { CYAN_CORE } else { GREEN_OK };
-            transcript_col = transcript_col.push(
-                container(
-                    column![
-                        text(role).size(11).color(color),
-                        text(line).size(13).color(TEXT_PRIMARY),
-                    ]
-                    .spacing(2),
-                )
-                .padding(10)
-                .width(Length::Fill)
-                .style(elevated_style),
-            );
-        }
-
-        let transcript_panel = container(
-            column![
-                text("Live Transcript").size(15).color(CYAN_CORE),
-                scrollable(transcript_col).height(Length::Fill),
-                row![
-                    text_input("Type a line to test speech output...", &self.prompt_input)
-                        .on_input(Message::PromptInputChanged)
-                        .on_submit(Message::SendPrompt)
-                        .padding(9)
-                        .width(Length::Fill),
-                    button(text("Speak").size(13))
-                        .on_press(Message::SendPrompt)
-                        .padding([9, 16])
-                        .style(primary_button),
-                ]
-                .spacing(8),
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Length::FillPortion(6))
-        .height(Length::Fill)
-        .style(card_style);
-
-        let providers = detected_provider_env_keys()
-            .into_iter()
-            .filter(|(_, ok)| *ok)
-            .map(|(k, _)| k)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let providers_label = if providers.is_empty() {
-            "None in env (use `rig` -> `/login`)".to_owned()
-        } else {
-            providers
-        };
+        .width(Length::Fill)
+        .style(section_card_style);
 
         let model_label = self
             .connected_model
             .clone()
-            .unwrap_or_else(|| "No model (run /login)".to_owned());
+            .unwrap_or_else(|| "Not connected — configure in Settings".to_owned());
+        let model_color = if self.connected_model.is_some() {
+            CYAN_CORE
+        } else {
+            AMBER
+        };
 
-        let quick_stats = container(
-            row![
-                stat_chip("ACTIVE MODEL", model_label, CYAN_CORE),
-                stat_chip("TTS VOICE", self.config.voice.tts.voice.clone(), CYAN_CORE),
+        let overview_card = container(
+            column![
+                text("Quick Overview").size(14).color(TEXT_PRIMARY),
+                stat_chip("AI Model", model_label, model_color),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
+                stat_chip("Voice", self.config.voice.tts.voice.clone(), CYAN_CORE),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
                 stat_chip(
-                    "WHISPER",
-                    compute_device_label(self.config.voice.stt.compute_device).to_owned(),
-                    GREEN_OK,
-                ),
-                stat_chip(
-                    "OPEN WINDOWS",
+                    "Open Windows",
                     self.open_windows.len().to_string(),
-                    AMBER,
+                    TEXT_PRIMARY,
                 ),
-                stat_chip("PROVIDERS", providers_label, TEXT_PRIMARY),
             ]
-            .spacing(14),
+            .spacing(8),
         )
-        .padding(12)
+        .padding(16)
         .width(Length::Fill)
-        .style(card_style);
+        .style(section_card_style);
 
-        column![
-            row![reactor, transcript_panel]
-                .spacing(14)
-                .height(Length::Fill),
-            quick_stats,
-        ]
-        .spacing(14)
+        let left_col = column![voice_card, overview_card]
+            .spacing(14)
+            .width(Length::FillPortion(5));
+
+        let transcript_area: Element<'_, Message> = if self.transcript.is_empty() {
+            container(
+                column![
+                    text("No conversation yet").size(15).color(TEXT_PRIMARY),
+                    text("Try saying one of these, or type a message below:")
+                        .size(12)
+                        .color(TEXT_MUTED),
+                    Space::new().height(6),
+                    container(
+                        text("\"Jarvis, open Notepad\"")
+                            .size(13)
+                            .color(CYAN_CORE),
+                    )
+                    .padding([8, 14])
+                    .style(subtle_panel_style),
+                    container(
+                        text("\"What windows are open right now?\"")
+                            .size(13)
+                            .color(CYAN_CORE),
+                    )
+                    .padding([8, 14])
+                    .style(subtle_panel_style),
+                    container(
+                        text("Say \"goodbye\" or \"thank you\" to dismiss the orb")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    )
+                    .padding([8, 14])
+                    .style(subtle_panel_style),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        } else {
+            let mut transcript_col = column![].spacing(10);
+            for (role, line) in &self.transcript {
+                let is_user = role == "You";
+                let color = if is_user { CYAN_CORE } else { GREEN_OK };
+                let bubble = if is_user {
+                    user_bubble_style
+                } else {
+                    assistant_bubble_style
+                };
+                transcript_col = transcript_col.push(
+                    container(
+                        column![
+                            text(role).size(11).color(color),
+                            text(line).size(13).color(TEXT_PRIMARY),
+                        ]
+                        .spacing(3),
+                    )
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(bubble),
+                );
+            }
+            scrollable(transcript_col).height(Length::Fill).into()
+        };
+
+        let conversation_card = container(
+            column![
+                column![
+                    text("Conversation").size(16).color(TEXT_PRIMARY),
+                    text("Speak to J.A.R.V.I.S. or type a message below.")
+                        .size(12)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(2),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
+                transcript_area,
+                row![
+                    text_input(
+                        "Ask J.A.R.V.I.S. anything or give a command...",
+                        &self.prompt_input,
+                    )
+                    .on_input(Message::PromptInputChanged)
+                    .on_submit(Message::SendPrompt)
+                    .padding(10)
+                    .width(Length::Fill),
+                    button(text("Send").size(13))
+                        .on_press(Message::SendPrompt)
+                        .padding([10, 20])
+                        .style(primary_button),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::FillPortion(7))
         .height(Length::Fill)
-        .into()
+        .style(section_card_style);
+
+        row![left_col, conversation_card]
+            .spacing(14)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_voice_tab(&self) -> Element<'_, Message> {
@@ -1452,263 +1571,366 @@ impl JarvisGuiApp {
 
         let selected_dev = compute_device_label(self.config.voice.stt.compute_device);
 
-        scrollable(
-            container(
-                column![
-                    text("Voice, Wake Word & Audio Engine")
-                        .size(20)
-                        .color(CYAN_CORE),
-                    row![
-                        column![
-                            text("Microphone").size(12).color(TEXT_MUTED),
-                            pick_list(in_opts, Some(selected_in), Message::InputDeviceSelected)
-                                .width(Length::Fill),
-                        ]
-                        .spacing(6)
-                        .width(Length::Fill),
-                        column![
-                            text("Speaker").size(12).color(TEXT_MUTED),
-                            pick_list(out_opts, Some(selected_out), Message::OutputDeviceSelected)
-                                .width(Length::Fill),
-                        ]
-                        .spacing(6)
-                        .width(Length::Fill),
-                    ]
-                    .spacing(16),
-                    row![
-                        column![
-                            text("Whisper Backend").size(12).color(TEXT_MUTED),
-                            pick_list(COMPUTE_DEVICES, Some(selected_dev), |l| {
-                                Message::ComputeDeviceSelected(parse_compute_device(l))
-                            })
+        let page_header = row![
+            column![
+                text("Voice & Audio").size(20).color(TEXT_PRIMARY),
+                text("Configure your microphone, wake word sensitivity, and speaking voice.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            button(text("Save Changes").size(13))
+                .on_press(Message::SaveSettings)
+                .padding([9, 18])
+                .style(primary_button),
+        ]
+        .align_y(Alignment::Center);
+
+        let devices_card = container(
+            column![
+                text("Audio Devices & Engines").size(15).color(CYAN_CORE),
+                row![
+                    column![
+                        text("Microphone").size(12).color(TEXT_MUTED),
+                        pick_list(in_opts, Some(selected_in), Message::InputDeviceSelected)
                             .width(Length::Fill),
-                        ]
-                        .spacing(6)
-                        .width(Length::Fill),
-                        column![
-                            text("TTS Voice").size(12).color(TEXT_MUTED),
-                            pick_list(
-                                TTS_VOICES,
-                                Some(self.config.voice.tts.voice.as_str()),
-                                |v| Message::TtsVoiceSelected(v.to_owned()),
-                            )
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                    column![
+                        text("Speaker").size(12).color(TEXT_MUTED),
+                        pick_list(out_opts, Some(selected_out), Message::OutputDeviceSelected)
                             .width(Length::Fill),
-                        ]
-                        .spacing(6)
-                        .width(Length::Fill),
                     ]
-                    .spacing(16),
-                    checkbox(self.config.voice.wake_word.enabled)
-                        .label("Enable openWakeWord ('Hey Jarvis' / 'Jarvis')")
-                        .on_toggle(Message::WakeWordEnabledToggled),
-                    checkbox(self.config.voice.stt.low_latency)
-                        .label("Low-latency VAD end-of-speech tail")
-                        .on_toggle(Message::LowLatencyToggled),
-                    row![
-                        text(format!(
-                            "Hey Jarvis threshold: {:.2}",
-                            self.config.voice.wake_word.threshold
-                        ))
-                        .size(13)
-                        .width(220),
-                        slider(
-                            0.10..=0.95,
-                            self.config.voice.wake_word.threshold,
-                            Message::WakeThresholdChanged,
-                        )
-                        .step(0.01_f32),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        text(format!(
-                            "Jarvis alias threshold: {:.2}",
-                            self.config.voice.wake_word.jarvis_alias_threshold
-                        ))
-                        .size(13)
-                        .width(220),
-                        slider(
-                            0.10..=0.95,
-                            self.config.voice.wake_word.jarvis_alias_threshold,
-                            Message::AliasThresholdChanged,
-                        )
-                        .step(0.01_f32),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        text(format!("TTS Speed: {:.2}x", self.config.voice.tts.speed))
-                            .size(13)
-                            .width(220),
-                        slider(
-                            0.70..=1.50,
-                            self.config.voice.tts.speed,
-                            Message::TtsSpeedChanged,
-                        )
-                        .step(0.05_f32),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        text(format!(
-                            "TTS Volume: {:.0}%",
-                            self.config.voice.tts.volume * 100.0
-                        ))
-                        .size(13)
-                        .width(220),
-                        slider(
-                            0.10..=1.40,
-                            self.config.voice.tts.volume,
-                            Message::TtsVolumeChanged,
-                        )
-                        .step(0.05_f32),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        button(text("Test Voice").size(13))
-                            .on_press(Message::TestVoice)
-                            .padding([8, 16])
-                            .style(ghost_button),
-                        button(text("Stop Speech").size(13))
-                            .on_press(Message::StopSpeaking)
-                            .padding([8, 16])
-                            .style(ghost_button),
-                        Space::new().width(Length::Fill),
-                        button(text("Save Settings").size(13))
-                            .on_press(Message::SaveSettings)
-                            .padding([8, 18])
-                            .style(primary_button),
-                    ]
-                    .spacing(10),
+                    .spacing(6)
+                    .width(Length::Fill),
                 ]
-                .spacing(14),
-            )
-            .padding(20)
-            .width(Length::Fill)
-            .style(card_style),
+                .spacing(16),
+                row![
+                    column![
+                        text("Speech Recognition Hardware")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                        pick_list(COMPUTE_DEVICES, Some(selected_dev), |l| {
+                            Message::ComputeDeviceSelected(parse_compute_device(l))
+                        })
+                        .width(Length::Fill),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                    column![
+                        text("Assistant Voice").size(12).color(TEXT_MUTED),
+                        pick_list(
+                            TTS_VOICES,
+                            Some(self.config.voice.tts.voice.as_str()),
+                            |v| Message::TtsVoiceSelected(v.to_owned()),
+                        )
+                        .width(Length::Fill),
+                    ]
+                    .spacing(6)
+                    .width(Length::Fill),
+                ]
+                .spacing(16),
+                row![
+                    button(text("Test Voice").size(12))
+                        .on_press(Message::TestVoice)
+                        .padding([7, 14])
+                        .style(ghost_button),
+                    button(text("Stop Speaking").size(12))
+                        .on_press(Message::StopSpeaking)
+                        .padding([7, 14])
+                        .style(ghost_button),
+                ]
+                .spacing(8),
+            ]
+            .spacing(14),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        let wake_card = container(
+            column![
+                column![
+                    text("Wake Word & Listening").size(15).color(CYAN_CORE),
+                    text("Lower threshold = easier to trigger  •  Higher threshold = stricter.")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(2),
+                checkbox(self.config.voice.wake_word.enabled)
+                    .label("Hands-free wake word (\"Jarvis\" / \"Hey Jarvis\")")
+                    .on_toggle(Message::WakeWordEnabledToggled),
+                checkbox(self.config.voice.stt.low_latency)
+                    .label("Faster response (shorter silence pause after you speak)")
+                    .on_toggle(Message::LowLatencyToggled),
+                row![
+                    text(format!(
+                        "\"Hey Jarvis\" sensitivity: {:.2}",
+                        self.config.voice.wake_word.threshold
+                    ))
+                    .size(13)
+                    .width(230),
+                    slider(
+                        0.10..=0.95,
+                        self.config.voice.wake_word.threshold,
+                        Message::WakeThresholdChanged,
+                    )
+                    .step(0.01_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "\"Jarvis\" sensitivity: {:.2}",
+                        self.config.voice.wake_word.jarvis_alias_threshold
+                    ))
+                    .size(13)
+                    .width(230),
+                    slider(
+                        0.10..=0.95,
+                        self.config.voice.wake_word.jarvis_alias_threshold,
+                        Message::AliasThresholdChanged,
+                    )
+                    .step(0.01_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        let output_card = container(
+            column![
+                text("Voice Output").size(15).color(CYAN_CORE),
+                row![
+                    text(format!("Speaking speed: {:.2}×", self.config.voice.tts.speed))
+                        .size(13)
+                        .width(230),
+                    slider(
+                        0.70..=1.50,
+                        self.config.voice.tts.speed,
+                        Message::TtsSpeedChanged,
+                    )
+                    .step(0.05_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Voice volume: {:.0}%",
+                        self.config.voice.tts.volume * 100.0
+                    ))
+                    .size(13)
+                    .width(230),
+                    slider(
+                        0.10..=1.40,
+                        self.config.voice.tts.volume,
+                        Message::TtsVolumeChanged,
+                    )
+                    .step(0.05_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        scrollable(
+            column![page_header, devices_card, wake_card, output_card]
+                .spacing(14)
+                .width(Length::Fill),
         )
         .into()
     }
 
     fn view_desktop_tab(&self) -> Element<'_, Message> {
-        let mut windows_col = column![].spacing(6);
-        for win in self.open_windows.iter().take(25) {
-            let title = win.title.clone();
-            windows_col = windows_col.push(
-                container(
-                    row![
-                        text(&win.title)
-                            .size(13)
-                            .color(TEXT_PRIMARY)
-                            .width(Length::Fill),
-                        text(format!("{}x{}", win.width, win.height))
-                            .size(11)
-                            .color(TEXT_MUTED),
-                        button(text("Focus").size(11))
-                            .on_press(Message::FocusWindow(title))
-                            .padding([4, 10])
-                            .style(ghost_button),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding(8)
-                .width(Length::Fill)
-                .style(elevated_style),
-            );
-        }
+        let windows_body: Element<'_, Message> = if self.open_windows.is_empty() {
+            container(
+                text("No visible windows found. Click Refresh Windows to scan again.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
+        } else {
+            let mut windows_col = column![].spacing(6);
+            for win in self.open_windows.iter().take(25) {
+                let title = win.title.clone();
+                windows_col = windows_col.push(
+                    container(
+                        row![
+                            text(&win.title)
+                                .size(13)
+                                .color(TEXT_PRIMARY)
+                                .width(Length::Fill),
+                            text(format!("{}×{}", win.width, win.height))
+                                .size(11)
+                                .color(TEXT_MUTED),
+                            button(text("Focus").size(11))
+                                .on_press(Message::FocusWindow(title))
+                                .padding([5, 12])
+                                .style(ghost_button),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(subtle_panel_style),
+                );
+            }
+            scrollable(windows_col).height(Length::Fill).into()
+        };
 
-        let mut audit_col = column![].spacing(6);
-        for entry in &self.audit_entries {
-            audit_col = audit_col.push(
-                container(
-                    column![
-                        text(format!("{} — {}", entry.tool, entry.summary))
-                            .size(12)
-                            .color(CYAN_CORE),
-                        text(&entry.outcome).size(11).color(TEXT_MUTED),
-                    ]
-                    .spacing(2),
-                )
-                .padding(8)
-                .width(Length::Fill)
-                .style(elevated_style),
-            );
-        }
+        let audit_body: Element<'_, Message> = if self.audit_entries.is_empty() {
+            text("No desktop actions recorded yet.")
+                .size(12)
+                .color(TEXT_MUTED)
+                .into()
+        } else {
+            let mut audit_col = column![].spacing(6);
+            for entry in &self.audit_entries {
+                audit_col = audit_col.push(
+                    container(
+                        column![
+                            text(format!("{} — {}", entry.tool, entry.summary))
+                                .size(12)
+                                .color(CYAN_CORE),
+                            text(&entry.outcome).size(11).color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                    )
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(subtle_panel_style),
+                );
+            }
+            scrollable(audit_col).height(Length::Fill).into()
+        };
+
+        let page_header = row![
+            column![
+                text("PC Control & Safety").size(20).color(TEXT_PRIMARY),
+                text("See open windows, control what J.A.R.V.I.S. is allowed to do, and review recent actions.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            button(text("Refresh Windows").size(12))
+                .on_press(Message::RefreshWindows)
+                .padding([8, 14])
+                .style(ghost_button),
+            button(text("Save Policy").size(12))
+                .on_press(Message::SaveSettings)
+                .padding([8, 16])
+                .style(primary_button),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let windows_card = container(
+            column![
+                row![
+                    text("Open Windows").size(15).color(CYAN_CORE),
+                    Space::new().width(Length::Fill),
+                    container(
+                        text(format!("{}", self.open_windows.len()))
+                            .size(11)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .padding([3, 9])
+                    .style(badge_style(CYAN_CORE)),
+                ]
+                .align_y(Alignment::Center),
+                windows_body,
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::FillPortion(5))
+        .height(Length::Fill)
+        .style(section_card_style);
+
+        let safety_card = container(
+            column![
+                text("Safety & Permissions").size(15).color(CYAN_CORE),
+                checkbox(self.config.desktop.enabled)
+                    .label("Allow desktop control")
+                    .on_toggle(Message::DesktopEnabledToggled),
+                column![
+                    text("Cursor Mode").size(12).color(TEXT_MUTED),
+                    pick_list(
+                        CURSOR_MODES,
+                        Some(cursor_mode_label(self.config.desktop.cursor_mode)),
+                        |label| Message::CursorModeSelected(parse_cursor_mode(label)),
+                    )
+                    .width(Length::Fill),
+                ]
+                .spacing(5),
+                checkbox(self.config.policy.allow_risky_actions)
+                    .label("Skip confirmation for risky actions")
+                    .on_toggle(Message::AllowRiskyToggled),
+                column![
+                    text("Allowed Apps (comma-separated, optional)")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                    text_input("notepad, code, chrome", &self.app_allowlist_text)
+                        .on_input(Message::AppAllowlistChanged)
+                        .padding(8),
+                ]
+                .spacing(4),
+                column![
+                    text("Blocked Apps").size(11).color(TEXT_MUTED),
+                    text_input("regedit, powershell", &self.app_denylist_text)
+                        .on_input(Message::AppDenylistChanged)
+                        .padding(8),
+                ]
+                .spacing(4),
+                column![
+                    text("Blocked Websites").size(11).color(TEXT_MUTED),
+                    text_input("example.com", &self.url_denylist_text)
+                        .on_input(Message::UrlDenylistChanged)
+                        .padding(8),
+                ]
+                .spacing(4),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        let audit_card = container(
+            column![
+                text("Recent Actions").size(15).color(CYAN_CORE),
+                audit_body,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(section_card_style);
 
         column![
-            container(
-                row![
-                    text("Windows PC Control & Safety").size(20).color(CYAN_CORE),
-                    Space::new().width(Length::Fill),
-                    button(text("Refresh Windows").size(12))
-                        .on_press(Message::RefreshWindows)
-                        .padding([6, 14])
-                        .style(ghost_button),
-                    button(text("Save Policy").size(12))
-                        .on_press(Message::SaveSettings)
-                        .padding([6, 14])
-                        .style(primary_button),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(card_style),
+            page_header,
             row![
-                container(
-                    column![
-                        text(format!("Open Windows ({})", self.open_windows.len()))
-                            .size(14)
-                            .color(CYAN_CORE),
-                        scrollable(windows_col).height(Length::Fill),
-                    ]
-                    .spacing(8),
-                )
-                .padding(14)
-                .width(Length::FillPortion(6))
-                .height(Length::Fill)
-                .style(card_style),
-                container(
-                    column![
-                        text("Safety Policy").size(14).color(CYAN_CORE),
-                        checkbox(self.config.desktop.enabled)
-                            .label("Desktop control enabled")
-                            .on_toggle(Message::DesktopEnabledToggled),
-                        text("AI Cursor Mode").size(11).color(TEXT_MUTED),
-                        pick_list(
-                            CURSOR_MODES,
-                            Some(cursor_mode_label(self.config.desktop.cursor_mode)),
-                            |label| Message::CursorModeSelected(parse_cursor_mode(label)),
-                        )
-                        .width(Length::Fill),
-                        checkbox(self.config.policy.allow_risky_actions)
-                            .label("Allow risky actions without confirmation")
-                            .on_toggle(Message::AllowRiskyToggled),
-                        text("App Allowlist").size(11).color(TEXT_MUTED),
-                        text_input("notepad, code, chrome", &self.app_allowlist_text)
-                            .on_input(Message::AppAllowlistChanged)
-                            .padding(8),
-                        text("App Denylist").size(11).color(TEXT_MUTED),
-                        text_input("regedit, powershell", &self.app_denylist_text)
-                            .on_input(Message::AppDenylistChanged)
-                            .padding(8),
-                        text("URL Denylist").size(11).color(TEXT_MUTED),
-                        text_input("example.com", &self.url_denylist_text)
-                            .on_input(Message::UrlDenylistChanged)
-                            .padding(8),
-                        Space::new().height(8),
-                        text("Recent Action Audit").size(14).color(CYAN_CORE),
-                        scrollable(audit_col).height(Length::Fill),
-                    ]
-                    .spacing(8),
-                )
-                .padding(14)
-                .width(Length::FillPortion(5))
-                .height(Length::Fill)
-                .style(card_style),
+                windows_card,
+                column![safety_card, audit_card]
+                    .spacing(14)
+                    .width(Length::FillPortion(6))
+                    .height(Length::Fill),
             ]
             .spacing(14)
             .height(Length::Fill),
@@ -1726,7 +1948,7 @@ impl JarvisGuiApp {
                 button(text(section.label()).size(13))
                     .on_press(Message::SelectSettingsSection(section))
                     .padding([8, 16])
-                    .style(nav_button(active)),
+                    .style(pill_tab_button(active)),
             );
         }
 
@@ -2047,29 +2269,43 @@ impl JarvisGuiApp {
     }
 
     fn view_settings_logs(&self) -> Element<'_, Message> {
-        let mut logs_col = column![].spacing(4);
-        for line in self.logs.iter().rev().take(80) {
-            logs_col = logs_col.push(text(line).size(12).color(TEXT_MUTED));
-        }
+        let body: Element<'_, Message> = if self.logs.is_empty() {
+            text("No activity logs yet.")
+                .size(12)
+                .color(TEXT_MUTED)
+                .into()
+        } else {
+            let mut logs_col = column![].spacing(4);
+            for line in self.logs.iter().rev().take(80) {
+                logs_col = logs_col.push(text(line).size(12).color(TEXT_MUTED));
+            }
+            scrollable(logs_col).height(340).into()
+        };
 
         container(
             column![
                 row![
-                    text("Activity Logs").size(20).color(CYAN_CORE),
+                    column![
+                        text("Activity Logs").size(20).color(TEXT_PRIMARY),
+                        text("Recent voice, wake word, and system events.")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
                     Space::new().width(Length::Fill),
                     button(text("Clear Logs").size(12))
                         .on_press(Message::ClearLogs)
-                        .padding([6, 14])
+                        .padding([7, 14])
                         .style(ghost_button),
                 ]
                 .align_y(Alignment::Center),
-                scrollable(logs_col).height(340),
+                body,
             ]
             .spacing(12),
         )
         .padding(20)
         .width(Length::Fill)
-        .style(card_style)
+        .style(section_card_style)
         .into()
     }
 
@@ -2372,6 +2608,25 @@ impl JarvisGuiApp {
                     tasks.push(self.ensure_hud_open());
                     self.greet_wake();
                 }
+                VoiceEvent::Sleep(text) => {
+                    self.hud_last_activity = Instant::now();
+                    self.push_log(format!("Sleep word detected: {text}"));
+                    self.speech_chunker = SentenceChunker::new(48);
+                    self.streaming_reply_idx = None;
+                    self.turn_reply_text.clear();
+                    self.pending_ask = None;
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::StopTurn);
+                    }
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::StopSpeaking);
+                    }
+                    if !self.emergency_stop {
+                        self.reactor_phase = ReactorPhase::Standby;
+                        self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                    }
+                    tasks.push(self.hide_hud_window());
+                }
                 VoiceEvent::BargeIn { label } => {
                     self.reactor_phase = ReactorPhase::Listening;
                     self.hud_last_activity = Instant::now();
@@ -2553,11 +2808,11 @@ fn stat_chip<'a>(
     value: String,
     accent: iced::Color,
 ) -> Element<'a, Message> {
-    column![
-        text(label).size(10).color(TEXT_MUTED),
-        text(value).size(12).color(accent),
+    row![
+        text(label).size(12).color(TEXT_MUTED).width(105),
+        text(value).size(12).color(accent).width(Length::Fill),
     ]
-    .spacing(2)
+    .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
 }

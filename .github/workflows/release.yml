@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test -p jarvis-gui -p jarvis-voice
+
+      - name: Build and stage portable bundle
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/package-jarvis.ps1
+
+      - name: Create portable zip archive
+        shell: pwsh
+        run: Compress-Archive -Path "dist\jarvis\*" -DestinationPath "dist\jarvis-windows-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/jarvis-windows-x64.zip
+            dist/jarvis/jarvis.exe

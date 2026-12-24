@@ -174,6 +174,118 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
     None
 }
 
+/// Returns true when a transcript is a closing/sleep phrase that should stop listening
+/// and dismiss the floating HUD (e.g. "goodbye", "thank you", "okay thanks a lot, Jarvis").
+pub fn is_sleep_phrase(input: &str) -> bool {
+    let raw_words: Vec<String> = tokenize_with_spans(input)
+        .into_iter()
+        .map(|w| w.norm)
+        .collect();
+    if raw_words.is_empty() || raw_words.len() > 7 {
+        return false;
+    }
+
+    let is_leading_filler = |w: &str| {
+        matches!(
+            w,
+            "ok" | "okay"
+                | "alright"
+                | "great"
+                | "awesome"
+                | "cool"
+                | "well"
+                | "oh"
+                | "um"
+                | "uh"
+                | "hey"
+                | "yes"
+                | "yeah"
+                | "yep"
+                | "no"
+                | "nope"
+                | "nah"
+        )
+    };
+    let is_addressee = |w: &str| {
+        matches!(
+            w,
+            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
+        )
+    };
+
+    let mut words: Vec<&str> = raw_words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_addressee(w))
+        .collect();
+    while let Some(&first) = words.first() {
+        if is_leading_filler(first) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    if words.is_empty() {
+        return false;
+    }
+
+    let phrase = words.join(" ");
+    matches!(
+        phrase.as_str(),
+        "goodbye"
+            | "good bye"
+            | "goodbye for now"
+            | "good bye for now"
+            | "bye"
+            | "bye bye"
+            | "byebye"
+            | "bye for now"
+            | "goodnight"
+            | "good night"
+            | "see you"
+            | "see ya"
+            | "see you later"
+            | "thank you"
+            | "thankyou"
+            | "thank you so much"
+            | "thank you very much"
+            | "thanks"
+            | "thanks a lot"
+            | "thanks so much"
+            | "many thanks"
+            | "thats all"
+            | "that is all"
+            | "thats it"
+            | "that is it"
+            | "all done"
+            | "all good"
+            | "im good"
+            | "i am good"
+            | "nothing else"
+            | "sleep"
+            | "go to sleep"
+            | "stop listening"
+            | "dismiss"
+            | "never mind"
+            | "nevermind"
+            | "stand down"
+            | "thank you goodbye"
+            | "thank you bye"
+            | "thanks goodbye"
+            | "thanks bye"
+            | "thank you thats all"
+            | "thanks thats all"
+            | "thats all thank you"
+            | "thats all thanks"
+            | "all good thanks"
+            | "all good thank you"
+            | "all done thanks"
+            | "all done thank you"
+            | "im good thanks"
+            | "im good thank you"
+    )
+}
+
 /// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.
 #[inline]
 pub fn transform_mel(v: f32) -> f32 {
