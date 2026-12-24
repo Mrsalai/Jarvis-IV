@@ -1,28 +1,25 @@
-# J.A.R.V.I.S. IV v0.1.2
+# J.A.R.V.I.S. IV v0.1.3
 
-Lean, portable Windows release — unzip anywhere, run `jarvis.exe`, and let the built-in Setup Wizard download your local voice models on first launch.
+Maintenance, security, stability, and performance release for Windows x64.
 
 ## Highlights
 
-- **Launch with Windows Startup**
-  - Added a checkable **Launch with Windows** option to both the **system tray right-click menu** and **Settings → General**, backed by `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-- **Reorganized Settings**
-  - Cleaned up Settings into 4 clear tabs: **General** (default), **AI Model**, **Persona & Skills**, and **Logs**.
-  - Split **General** into **Windows & Startup**, **Floating Orb**, and **App & Portable Files**, removing duplicate controls.
-- **Configurable Wake Greeting Delay**
-  - Lowered the default delay before `"Yes, sir?"` to **550 ms** and added a **Greeting delay** slider (`200–1500 ms`) under **Voice & Audio → Wake Word & Listening** so continuous commands like `"Jarvis, open Notepad"` aren't interrupted.
-- **Improved Closing-Word Detection**
-  - Fixed misheard prefixes like `"I think goodbye."` so they properly dismiss the orb instead of being sent to the AI model.
-- **Lower RAM & Cross-PC Portability**
-  - Removed Intel OpenVINO NPU dependencies completely so J.A.R.V.I.S. runs consistently across Windows PCs.
-  - INT8 quantized Whisper ONNX runs natively on CPU in `Auto` mode, dropping RAM usage dramatically from ~3.3 GB.
-- **Apache-2.0 License & Third-Party Notices**
-  - Added verbatim **Apache License 2.0** (`LICENSE`) and third-party MIT attribution (`NOTICE`) for vendored **Rig** and patched **iced_wgpu**.
-- **Lean Portable Packaging**
-  - Removed local `dist/` and `scripts/package-jarvis.ps1`; GitHub Actions now builds the lean portable zip directly on release tags.
+- **Security & Safety Policy Hardening**
+  - Fixed `keyboard_press` (`combo`), app/window allowlist & denylist (`target`/`title_query`), `desktop_actions` batch gating, URL host matching, and multi-call Tier-2 approval queuing.
+- **Voice, Audio & Stability Fixes**
+  - Barge-in now immediately invalidates queued TTS jobs so J.A.R.V.I.S. won't speak over you.
+  - Streaming TTS no longer reads fenced code blocks aloud verbatim and handles CRLF line endings.
+  - Fixed COM cleanup (`CoUninitialize`), system tray shutdown deadlock, UTF-8 app-name slicing panic, `mouse_drag` release safety, and audio device-loss recovery.
+  - Fixed `settings.toml` handling for `provider = "auto"` and unknown `[jarvis_hud]` fields.
+- **Performance & UX Optimizations**
+  - Eliminated per-frame VAD allocations and per-packet loopback `Vec` allocations.
+  - Switched AEC norm calculation to incremental `O(1)` with stale reference backlog trimming.
+  - Made desktop tool execution non-blocking async and removed UI Automation element cloning.
+  - Lowered hidden floating HUD tick rate to 150 ms and added `WS_EX_NOACTIVATE` so wake-word reveals don't steal focus.
+  - Added upfront AI-assisted development note in `README.md`.
 
 ## Getting Started
 
-1. Download `Jarvis-IV-v0.1.2-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.1.3-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
-3. Run `jarvis.exe` to complete the Setup Wizard (downloads local models and saves your AI provider config in `settings.toml`).
+3. Run `jarvis.exe` to complete the Setup Wizard (or replace `jarvis.exe` in your existing portable folder).
