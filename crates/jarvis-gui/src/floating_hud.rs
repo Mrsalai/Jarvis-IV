@@ -26,10 +26,10 @@ use crate::settings_io::{JarvisGuiConfig, PortableHome, load_gui_config};
 use crate::theme::TEXT_PRIMARY;
 use crate::wake_reply::{WakeGreeter, is_sleep_phrase};
 
-/// Compact frameless viewport width (logical px), matching the original floating orb.
-pub const ORB_VIEWPORT_WIDTH: f32 = 180.0;
-/// Compact frameless viewport height (logical px), matching the original floating orb.
-pub const ORB_VIEWPORT_HEIGHT: f32 = 180.0;
+/// Compact frameless viewport width (logical px), ~20% smaller than the original 180 px orb.
+pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
+/// Compact frameless viewport height (logical px), ~20% smaller than the original 180 px orb.
+pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 
