@@ -657,3 +657,58 @@ pub fn parse_csv_list(raw: &str) -> Vec<String> {
 pub fn format_csv_list(items: &[String]) -> String {
     items.join(", ")
 }
+
+#[cfg(target_os = "windows")]
+const STARTUP_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const STARTUP_VALUE_NAME: &str = "J.A.R.V.I.S.";
+
+/// Returns true when J.A.R.V.I.S. is registered to launch automatically at Windows sign-in.
+pub fn is_launch_on_startup_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        hkcu.open_subkey_with_flags(STARTUP_RUN_KEY, KEY_READ)
+            .ok()
+            .and_then(|key| key.get_value::<String, _>(STARTUP_VALUE_NAME).ok())
+            .is_some_and(|val| !val.trim().is_empty())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Enables or disables automatic launch of the current `jarvis.exe` at Windows sign-in.
+pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let key = hkcu
+            .open_subkey_with_flags(STARTUP_RUN_KEY, KEY_SET_VALUE)
+            .map_err(|err| format!("failed to open Windows startup registry key: {err}"))?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|err| format!("failed to locate jarvis.exe: {err}"))?;
+            let command = format!("\"{}\"", exe.display());
+            key.set_value(STARTUP_VALUE_NAME, &command)
+                .map_err(|err| format!("failed to enable Launch with Windows: {err}"))?;
+        } else if let Err(err) = key.delete_value(STARTUP_VALUE_NAME)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("failed to disable Launch with Windows: {err}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Err("Launch with Windows is only supported on Windows.".to_owned())
+    }
+}

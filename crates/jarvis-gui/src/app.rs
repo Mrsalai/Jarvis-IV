@@ -30,11 +30,12 @@ use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
 use crate::follow_up::reply_expects_follow_up;
 use crate::settings_io::{
     JarvisGuiConfig, LLM_PROVIDERS, ModelHealth, PortableHome, format_csv_list,
-    is_jarvis_configured, load_gui_config, parse_csv_list, provider_preset, save_gui_config,
+    is_jarvis_configured, is_launch_on_startup_enabled, load_gui_config, parse_csv_list,
+    provider_preset, save_gui_config, set_launch_on_startup,
 };
 use crate::theme::{
     AMBER, BG_DEEP, CYAN_CORE, GREEN_OK, RED_DANGER, TEXT_MUTED, TEXT_PRIMARY, alert_banner_style,
-    assistant_bubble_style, badge_style, card_style, danger_button, divider_style, elevated_style,
+    assistant_bubble_style, badge_style, danger_button, divider_style, elevated_style,
     ghost_button, header_style, nav_button, pill_tab_button, primary_button, section_card_style,
     sidebar_style, subtle_panel_style, user_bubble_style,
 };
@@ -109,18 +110,18 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     const ALL: &[Self] = &[
+        Self::TrayPortable,
         Self::LlmProvider,
         Self::PersonaSkills,
-        Self::TrayPortable,
         Self::Logs,
     ];
 
     fn label(self) -> &'static str {
         match self {
+            Self::TrayPortable => "General",
             Self::LlmProvider => "AI Model",
             Self::PersonaSkills => "Persona & Skills",
-            Self::TrayPortable => "App & Tray",
-            Self::Logs => "Activity Logs",
+            Self::Logs => "Logs",
         }
     }
 }
@@ -188,6 +189,7 @@ pub enum Message {
     CustomPromptChanged(String),
     DefaultModelChanged(String),
     HudAutoHideSecondsChanged(f32),
+    LaunchOnStartupToggled(bool),
     SaveSettings,
     StartVoice,
     StopVoice,
@@ -254,6 +256,7 @@ pub struct JarvisGuiApp {
     model_transfer: ModelTransferState,
     active_tab: Tab,
     settings_section: SettingsSection,
+    launch_on_startup: bool,
     wizard_step: WizardStep,
     hud_window: Option<window::Id>,
     hud_visible: bool,
@@ -399,7 +402,8 @@ impl JarvisGuiApp {
             model_health,
             model_transfer,
             active_tab,
-            settings_section: SettingsSection::LlmProvider,
+            settings_section: SettingsSection::TrayPortable,
+            launch_on_startup: is_launch_on_startup_enabled(),
             wizard_step: WizardStep::Welcome,
             hud_window,
             hud_visible: hud_visible_init,
@@ -926,6 +930,21 @@ impl JarvisGuiApp {
                     Some(trimmed.to_owned())
                 };
             }
+            Message::LaunchOnStartupToggled(enabled) => match set_launch_on_startup(enabled) {
+                Ok(()) => {
+                    self.launch_on_startup = enabled;
+                    let msg = if enabled {
+                        "J.A.R.V.I.S. will launch automatically when Windows starts."
+                    } else {
+                        "Removed J.A.R.V.I.S. from Windows startup."
+                    };
+                    self.push_log(msg);
+                    self.status_banner = Some((true, msg.to_owned()));
+                }
+                Err(err) => {
+                    self.status_banner = Some((false, err));
+                }
+            },
             Message::HudAutoHideSecondsChanged(seconds) => {
                 self.config.hud.auto_hide_seconds =
                     seconds.round().clamp(0.0, 3600.0) as u64;
@@ -2140,7 +2159,7 @@ impl JarvisGuiApp {
         container(card)
             .padding(20)
             .width(Length::Fill)
-            .style(card_style)
+            .style(section_card_style)
             .into()
     }
 
@@ -2148,7 +2167,13 @@ impl JarvisGuiApp {
         container(
             column![
                 row![
-                    text("Persona & Skills").size(20).color(CYAN_CORE),
+                    column![
+                        text("Persona & Skills").size(18).color(TEXT_PRIMARY),
+                        text("Customize how J.A.R.V.I.S. speaks and load custom Markdown skills.")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
                     Space::new().width(Length::Fill),
                     button(text("Save Settings").size(13))
                         .on_press(Message::SaveSettings)
@@ -2193,102 +2218,112 @@ impl JarvisGuiApp {
                 )
                 .padding(14)
                 .width(Length::Fill)
-                .style(elevated_style),
+                .style(subtle_panel_style),
             ]
             .spacing(14),
         )
         .padding(20)
         .width(Length::Fill)
-        .style(card_style)
+        .style(section_card_style)
         .into()
     }
 
     fn view_settings_tray_portable(&self) -> Element<'_, Message> {
-        let hud_open = self.hud_visible;
         let auto_hide = self.config.hud.auto_hide_seconds;
         let path_row = |label: &'static str, path: String| {
             row![
-                text(label).size(12).color(TEXT_MUTED).width(140),
+                text(label).size(12).color(TEXT_MUTED).width(120),
                 text(path).size(12).color(TEXT_PRIMARY).width(Length::Fill),
             ]
             .align_y(Alignment::Center)
         };
 
-        container(
+        let startup_card = container(
             column![
-                text("System Tray & Portable Layout").size(20).color(CYAN_CORE),
-                text("J.A.R.V.I.S. runs as a single system tray application. Closing this window or the Floating Orb keeps J.A.R.V.I.S. alive in the Windows tray — right-click the cyan tray icon anytime to toggle the HUD, open Settings, or Quit.")
-                    .size(13)
+                text("Windows & Startup").size(16).color(CYAN_CORE),
+                checkbox(self.launch_on_startup)
+                    .label("Launch J.A.R.V.I.S. when Windows starts")
+                    .on_toggle(Message::LaunchOnStartupToggled),
+                text("Starts quietly in your Windows system tray. You can also toggle this from the tray right-click menu.")
+                    .size(12)
                     .color(TEXT_MUTED),
-                row![
-                    button(text(if hud_open { "Hide Floating HUD" } else { "Show Floating HUD" }).size(13))
-                        .on_press(Message::ToggleHud)
-                        .padding([9, 16])
-                        .style(primary_button),
-                    button(text("Re-run Setup Wizard").size(13))
-                        .on_press(Message::OpenSetupWizard)
-                        .padding([9, 16])
-                        .style(ghost_button),
-                    button(text("Open Portable Folder").size(13))
-                        .on_press(Message::OpenFolder(self.home.root().to_path_buf()))
-                        .padding([9, 16])
-                        .style(ghost_button),
-                    Space::new().width(Length::Fill),
-                    button(text("Quit J.A.R.V.I.S.").size(13))
-                        .on_press(Message::QuitApp)
-                        .padding([9, 16])
-                        .style(danger_button),
-                ]
-                .spacing(10),
-                container(
-                    column![
-                        text("Floating HUD").size(14).color(CYAN_CORE),
-                        text(format!(
-                            "Auto-hide HUD after {}s of inactivity (0 = never)",
-                            auto_hide
-                        ))
-                        .size(12)
-                        .color(TEXT_MUTED),
-                        row![
-                            slider(
-                                0.0..=120.0,
-                                auto_hide as f32,
-                                Message::HudAutoHideSecondsChanged,
-                            )
-                            .step(1.0_f32)
-                            .width(Length::Fill),
-                            button(text("Save Settings").size(13))
-                                .on_press(Message::SaveSettings)
-                                .padding([8, 16])
-                                .style(primary_button),
-                        ]
-                        .spacing(12)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(8),
-                )
-                .padding(14)
-                .width(Length::Fill)
-                .style(elevated_style),
-                container(
-                    column![
-                        path_row("Config file", self.home.settings().display().to_string()),
-                        path_row("Models folder", self.home.models_dir().display().to_string()),
-                        path_row("Skills folder", self.home.skills_dir().display().to_string()),
-                        path_row("Audit logs", self.home.logs_dir().display().to_string()),
-                    ]
-                    .spacing(8),
-                )
-                .padding(14)
-                .width(Length::Fill)
-                .style(elevated_style),
             ]
-            .spacing(14),
+            .spacing(8),
         )
-        .padding(20)
+        .padding(18)
         .width(Length::Fill)
-        .style(card_style)
-        .into()
+        .style(section_card_style);
+
+        let orb_card = container(
+            column![
+                text("Floating Orb").size(16).color(CYAN_CORE),
+                text(format!(
+                    "Auto-hide after {}s of inactivity (0 = stay open)",
+                    auto_hide
+                ))
+                .size(12)
+                .color(TEXT_MUTED),
+                row![
+                    slider(
+                        0.0..=120.0,
+                        auto_hide as f32,
+                        Message::HudAutoHideSecondsChanged,
+                    )
+                    .step(1.0_f32)
+                    .width(Length::Fill),
+                    button(text("Save").size(13))
+                        .on_press(Message::SaveSettings)
+                        .padding([8, 18])
+                        .style(primary_button),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        let files_card = container(
+            column![
+                row![
+                    text("App & Portable Files").size(16).color(CYAN_CORE),
+                    Space::new().width(Length::Fill),
+                    button(text("Open App Folder").size(12))
+                        .on_press(Message::OpenFolder(self.home.root().to_path_buf()))
+                        .padding([7, 14])
+                        .style(ghost_button),
+                    button(text("Re-run Setup Wizard").size(12))
+                        .on_press(Message::OpenSetupWizard)
+                        .padding([7, 14])
+                        .style(ghost_button),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(
+                    column![
+                        path_row("Config", self.home.settings().display().to_string()),
+                        path_row("Models", self.home.models_dir().display().to_string()),
+                        path_row("Skills", self.home.skills_dir().display().to_string()),
+                        path_row("Logs", self.home.logs_dir().display().to_string()),
+                    ]
+                    .spacing(6),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(subtle_panel_style),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(section_card_style);
+
+        column![startup_card, orb_card, files_card]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
     }
 
     fn view_settings_logs(&self) -> Element<'_, Message> {
@@ -2462,6 +2497,10 @@ impl JarvisGuiApp {
                             "Say \"Hey Jarvis\"".to_owned()
                         };
                     }
+                }
+                TrayEvent::ToggleLaunchOnStartup => {
+                    let next = !is_launch_on_startup_enabled();
+                    tasks.push(self.update(Message::LaunchOnStartupToggled(next)));
                 }
                 TrayEvent::ToggleEmergencyStop => {
                     tasks.push(self.update(Message::ToggleEmergencyStop));

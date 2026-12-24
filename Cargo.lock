@@ -2696,6 +2696,7 @@ dependencies = [
  "serde_json",
  "toml",
  "windows-sys 0.52.0",
+ "winreg",
 ]
 
 [[package]]

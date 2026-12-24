@@ -18,6 +18,7 @@ pub enum TrayEvent {
     ToggleHud,
     ListenNow,
     ToggleMute,
+    ToggleLaunchOnStartup,
     ToggleEmergencyStop,
     Quit,
 }
@@ -107,7 +108,8 @@ mod win32_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
-        IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+        IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        PostMessageW, PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
@@ -127,6 +129,7 @@ mod win32_tray {
     const CMD_TOGGLE_MUTE: usize = 1006;
     const CMD_EMERGENCY_STOP: usize = 1007;
     const CMD_QUIT: usize = 1008;
+    const CMD_TOGGLE_STARTUP: usize = 1009;
 
     struct TrayContext {
         tx: Sender<TrayEvent>,
@@ -223,24 +226,33 @@ mod win32_tray {
             if menu == 0 {
                 return;
             }
-            let items: &[(usize, &str)] = &[
-                (CMD_OPEN_GUI, "Open Control Center"),
-                (CMD_OPEN_SETTINGS, "Settings"),
-                (CMD_SETUP_WIZARD, "Setup Wizard"),
-                (CMD_TOGGLE_HUD, "Show / Hide Floating HUD"),
-                (0, ""),
-                (CMD_LISTEN_NOW, "Listen Now"),
-                (CMD_TOGGLE_MUTE, "Mute / Unmute Mic"),
-                (CMD_EMERGENCY_STOP, "Emergency Stop"),
-                (0, ""),
-                (CMD_QUIT, "Quit J.A.R.V.I.S."),
+            let startup_enabled = crate::settings_io::is_launch_on_startup_enabled();
+            let startup_flags = MF_STRING
+                | if startup_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            let items: &[(usize, &str, u32)] = &[
+                (CMD_OPEN_GUI, "Open Control Center", MF_STRING),
+                (CMD_OPEN_SETTINGS, "Settings", MF_STRING),
+                (CMD_TOGGLE_HUD, "Show / Hide Floating HUD", MF_STRING),
+                (0, "", MF_SEPARATOR),
+                (CMD_LISTEN_NOW, "Listen Now", MF_STRING),
+                (CMD_TOGGLE_MUTE, "Mute / Unmute Mic", MF_STRING),
+                (CMD_EMERGENCY_STOP, "Emergency Stop", MF_STRING),
+                (0, "", MF_SEPARATOR),
+                (CMD_TOGGLE_STARTUP, "Launch with Windows", startup_flags),
+                (CMD_SETUP_WIZARD, "Setup Wizard", MF_STRING),
+                (0, "", MF_SEPARATOR),
+                (CMD_QUIT, "Quit J.A.R.V.I.S.", MF_STRING),
             ];
-            for &(id, label) in items {
+            for &(id, label, flags) in items {
                 if id == 0 {
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                 } else {
                     let wide = to_wide(label);
-                    let _ = AppendMenuW(menu, MF_STRING, id, wide.as_ptr());
+                    let _ = AppendMenuW(menu, flags, id, wide.as_ptr());
                 }
             }
 
@@ -266,6 +278,7 @@ mod win32_tray {
                 CMD_TOGGLE_HUD => Some(TrayEvent::ToggleHud),
                 CMD_LISTEN_NOW => Some(TrayEvent::ListenNow),
                 CMD_TOGGLE_MUTE => Some(TrayEvent::ToggleMute),
+                CMD_TOGGLE_STARTUP => Some(TrayEvent::ToggleLaunchOnStartup),
                 CMD_EMERGENCY_STOP => Some(TrayEvent::ToggleEmergencyStop),
                 CMD_QUIT => Some(TrayEvent::Quit),
                 _ => None,

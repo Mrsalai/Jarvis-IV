@@ -61,11 +61,8 @@ cargo run -- --gui
 # Run floating orb HUD
 cargo run -- --hud
 
-# Build release binary and stage portable dist/jarvis/
-powershell -ExecutionPolicy Bypass -File scripts/package-jarvis.ps1
-
-# Also bundle local ONNX models into dist/jarvis/models/
-powershell -ExecutionPolicy Bypass -File scripts/package-jarvis.ps1 -IncludeModels
+# Build release binary
+cargo build --release -p jarvis-gui --bin jarvis
 ```
 
 ## Workspace Architecture
@@ -78,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File scripts/package-jarvis.ps1 -IncludeMode
 | `crates/jarvis-persona` | Voice-first J.A.R.V.I.S. system prompt helpers. |
 | `crates/jarvis-policy` | Tiered action safety classification, allowlist/denylist, and `EmergencyStop`. |
 | `vendor/` | Minimal vendored Rig kernel (`rig-http`, `rig-reqwest`, `rig-core`, `rig-memory`, `rig-ecs`) plus `iced_wgpu` DirectComposition transparency patch. |
-| `scripts/package-jarvis.ps1` | Builds release `jarvis.exe` and stages the portable `dist/jarvis/` bundle. |
+| `.github/workflows/release.yml` | Builds release `jarvis.exe` and packages the lean portable `jarvis-windows-x64.zip` on `v*` tags. |
 
 ## Portable Folder Layout
 

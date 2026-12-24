@@ -26,19 +26,103 @@ jobs:
       - name: Run unit tests
         run: cargo test -p jarvis-gui -p jarvis-voice
 
-      - name: Build and stage portable bundle
-        shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts/package-jarvis.ps1
+      - name: Build release binary
+        run: cargo build --release -p jarvis-gui --bin jarvis
 
-      - name: Create portable zip archive
+      - name: Stage lean portable bundle
         shell: pwsh
-        run: Compress-Archive -Path "dist\jarvis\*" -DestinationPath "dist\jarvis-windows-x64.zip" -Force
+        run: |
+          $stage = "release_stage"
+          New-Item -ItemType Directory -Force -Path $stage, "$stage\skills", "$stage\models", "$stage\logs" | Out-Null
+          Copy-Item "target\release\jarvis.exe" "$stage\jarvis.exe" -Force
+          Copy-Item "LICENSE" "$stage\LICENSE" -Force
+          Copy-Item "NOTICE" "$stage\NOTICE" -Force
+
+          @"
+          configured = false
+
+          [jarvis_voice]
+          follow_up_enabled = true
+
+          [jarvis_voice.wake_word]
+          enabled = true
+          threshold = 0.5
+          jarvis_alias_threshold = 0.25
+          cooldown_ms = 2000
+          consecutive_frames = 1
+          prompt_delay_ms = 550
+
+          [jarvis_voice.stt]
+          repo_id = "openai/whisper-small.en"
+          language = "en"
+          compute_device = "auto"
+          low_latency = false
+          custom_vocabulary = []
+
+          [jarvis_voice.tts]
+          enabled = true
+          voice = "jarvis_piper_high"
+          speed = 1.05
+          volume = 0.9
+
+          [jarvis_policy]
+          allow_risky_actions = false
+          extra_tier2_tools = []
+          auto_allow_tools = []
+          app_allowlist = []
+          app_denylist = []
+
+          [jarvis_desktop]
+          enabled = true
+          screenshot_max_width = 1024
+          listen_seconds = 12
+          allow_risky_actions = false
+          app_allowlist = []
+          app_denylist = []
+          url_allowlist = []
+          url_denylist = []
+
+          [jarvis_persona]
+          voice_concise = true
+
+          [jarvis_hud]
+          auto_hide_seconds = 10
+          "@ | Set-Content -Path "$stage\settings.toml" -Encoding UTF8
+
+          @"
+          # J.A.R.V.I.S. Skills
+
+          Drop Markdown skill files directly in this folder (for example ``notes.md``) or
+          create a subfolder containing ``SKILL.md`` (for example ``calendar/SKILL.md``).
+          "@ | Set-Content -Path "$stage\skills\README.md" -Encoding UTF8
+
+          @"
+          On first launch, the Setup Wizard automatically downloads local ONNX models
+          (openWakeWord, Silero VAD, INT8 quantized Whisper STT, and Piper/Kokoro TTS)
+          into this folder.
+          "@ | Set-Content -Path "$stage\models\README.txt" -Encoding UTF8
+
+          @"
+          J.A.R.V.I.S. IV for Windows (Lean Portable Edition)
+          ===================================================
+
+          1. Unzip this folder anywhere and run jarvis.exe.
+          2. On first run, the Setup Wizard downloads local voice models into models\
+             and lets you configure your AI provider / API key.
+          3. Afterwards, J.A.R.V.I.S. starts quietly in the Windows system tray.
+             Right-click the cyan tray icon for Control Center, Settings, Floating Orb,
+             Launch with Windows, or Quit.
+
+          CLI flags: --gui (Control Center), --setup (Wizard), --hud (Floating Orb)
+          "@ | Set-Content -Path "$stage\README.txt" -Encoding UTF8
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "jarvis-windows-x64.zip" -Force
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
           files: |
-            dist/jarvis-windows-x64.zip
-            dist/jarvis/jarvis.exe
+            jarvis-windows-x64.zip
+            release_stage/jarvis.exe
