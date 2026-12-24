@@ -120,6 +120,9 @@ pub struct WakeWordConfig {
     pub cooldown_ms: u64,
     /// Consecutive 80 ms frames required above threshold.
     pub consecutive_frames: usize,
+    /// Delay in milliseconds after a wake word before speaking "Yes, sir?",
+    /// giving you time to continue directly into a command without interruption.
+    pub prompt_delay_ms: u64,
 }
 
 impl Default for WakeWordConfig {
@@ -130,6 +133,7 @@ impl Default for WakeWordConfig {
             jarvis_alias_threshold: 0.25,
             cooldown_ms: 2000,
             consecutive_frames: 1,
+            prompt_delay_ms: 550,
         }
     }
 }

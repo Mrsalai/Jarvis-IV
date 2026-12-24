@@ -171,6 +171,7 @@ pub enum Message {
     WakeWordEnabledToggled(bool),
     WakeThresholdChanged(f32),
     AliasThresholdChanged(f32),
+    WakePromptDelayChanged(f32),
     ComputeDeviceSelected(SttComputeDevice),
     LowLatencyToggled(bool),
     TtsVoiceSelected(String),
@@ -846,6 +847,10 @@ impl JarvisGuiApp {
             }
             Message::AliasThresholdChanged(val) => {
                 self.config.voice.wake_word.jarvis_alias_threshold = val;
+            }
+            Message::WakePromptDelayChanged(val) => {
+                self.config.voice.wake_word.prompt_delay_ms =
+                    (val.round() as u64).clamp(200, 1500);
             }
             Message::ComputeDeviceSelected(dev) => {
                 self.config.voice.stt.compute_device = dev;
@@ -1696,6 +1701,25 @@ impl JarvisGuiApp {
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Greeting delay: {} ms",
+                        self.config.voice.wake_word.prompt_delay_ms
+                    ))
+                    .size(13)
+                    .width(230),
+                    slider(
+                        200.0..=1500.0,
+                        self.config.voice.wake_word.prompt_delay_ms as f32,
+                        Message::WakePromptDelayChanged,
+                    )
+                    .step(50.0_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                text("How long to wait after \"Jarvis\" before saying \"Yes, sir?\" (gives you time to speak a command without interruption).")
+                    .size(11)
+                    .color(TEXT_MUTED),
             ]
             .spacing(12),
         )

@@ -230,7 +230,7 @@ pub fn is_sleep_phrase(input: &str) -> bool {
     }
 
     let phrase = words.join(" ");
-    matches!(
+    let exact_match = matches!(
         phrase.as_str(),
         "goodbye"
             | "good bye"
@@ -283,7 +283,70 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "all done thank you"
             | "im good thanks"
             | "im good thank you"
-    )
+    );
+    if exact_match {
+        return true;
+    }
+
+    // Catch short Whisper mishearings with a stray prefix like "I think goodbye."
+    // while rejecting questions or actual commands containing a closing word.
+    if words.len() <= 4 {
+        let has_blocked_word = words.iter().any(|&w| {
+            matches!(
+                w,
+                "what"
+                    | "how"
+                    | "why"
+                    | "when"
+                    | "where"
+                    | "who"
+                    | "open"
+                    | "close"
+                    | "play"
+                    | "search"
+                    | "find"
+                    | "write"
+                    | "type"
+                    | "click"
+                    | "send"
+                    | "tell"
+                    | "explain"
+                    | "for"
+                    | "settings"
+                    | "world"
+                    | "mean"
+                    | "means"
+                    | "say"
+                    | "translate"
+            )
+        });
+        if !has_blocked_word {
+            const TRAILING_CLOSINGS: &[&str] = &[
+                "goodbye",
+                "good bye",
+                "goodnight",
+                "good night",
+                "bye bye",
+                "byebye",
+                "bye",
+                "thank you",
+                "thankyou",
+                "thanks",
+                "thats all",
+                "that is all",
+                "go to sleep",
+                "stop listening",
+            ];
+            return TRAILING_CLOSINGS.iter().any(|&closing| {
+                phrase == closing
+                    || phrase
+                        .strip_suffix(closing)
+                        .is_some_and(|prefix| prefix.ends_with(' '))
+            });
+        }
+    }
+
+    false
 }
 
 /// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.

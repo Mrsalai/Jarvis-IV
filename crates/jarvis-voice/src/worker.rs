@@ -188,7 +188,8 @@ enum ListenState {
 
 /// Time to wait after an openWakeWord trigger before speaking a wake greeting,
 /// giving the user room to continue directly into a command (e.g. "Jarvis open a notepad").
-pub(crate) const WAKE_PROMPT_GRACE_MS: u64 = 900;
+#[cfg(test)]
+pub(crate) const WAKE_PROMPT_GRACE_MS: u64 = 550;
 
 /// Tracks whether a spoken wake acknowledgement should be emitted after a wake-word trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,8 +608,12 @@ fn run_audio_loop(
 
     let mut vad = VadDetector::load(&paths.vad_onnx);
     let vad_cfg = settings.effective_vad();
+    let wake_prompt_grace =
+        Duration::from_millis(settings.wake_word.prompt_delay_ms.clamp(200, 1500));
     let mut standby_vad_cfg = vad_cfg.clone();
-    standby_vad_cfg.silence_ms = vad_cfg.silence_ms.min(500);
+    standby_vad_cfg.silence_ms = vad_cfg
+        .silence_ms
+        .min(settings.wake_word.prompt_delay_ms.clamp(350, 700));
     standby_vad_cfg.min_speech_ms = vad_cfg.min_speech_ms.min(180);
     standby_vad_cfg.pre_roll_ms = vad_cfg.pre_roll_ms.max(300);
     standby_vad_cfg.max_utterance_secs = vad_cfg.max_utterance_secs.min(12);
@@ -868,7 +873,7 @@ fn run_audio_loop(
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
                 vad_buf.clear();
-                wake_prompt.arm_grace(now, Duration::from_millis(WAKE_PROMPT_GRACE_MS));
+                wake_prompt.arm_grace(now, wake_prompt_grace);
                 if is_speaking {
                     player.stop();
                     emit(

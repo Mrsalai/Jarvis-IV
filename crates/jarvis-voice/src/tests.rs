@@ -67,6 +67,9 @@ fn sleep_phrase_matching_handles_natural_closings() {
         "stop listening",
         "all done thanks",
         "never mind",
+        "I think goodbye.",
+        "alright then, goodbye",
+        "thank, goodbye",
     ] {
         assert!(is_sleep_phrase(phrase), "{phrase:?} should be a sleep phrase");
     }
@@ -75,12 +78,15 @@ fn sleep_phrase_matching_handles_natural_closings() {
         "goodbye world settings",
         "open spotify",
         "what is the weather today",
+        "say goodbye",
+        "what does goodbye mean",
     ] {
         assert!(
             !is_sleep_phrase(phrase),
             "{phrase:?} must not be a sleep phrase"
         );
     }
+    assert_eq!(WakeWordConfig::default().prompt_delay_ms, 550);
 }
 
 #[test]
