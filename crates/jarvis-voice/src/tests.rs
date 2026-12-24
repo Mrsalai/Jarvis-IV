@@ -48,6 +48,34 @@ fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
         match_wake_phrase("hey jarvus open spotify"),
         Some(WakePhraseMatch::WakeWithCommand("open spotify".to_owned()))
     );
+    assert_eq!(
+        match_wake_phrase("Open Notepad, Jarvis"),
+        Some(WakePhraseMatch::WakeWithCommand("Open Notepad".to_owned()))
+    );
+    assert_eq!(
+        match_wake_phrase("Can you check my battery, Jarvis?"),
+        Some(WakePhraseMatch::WakeWithCommand(
+            "Can you check my battery".to_owned()
+        ))
+    );
+    assert_eq!(
+        match_wake_phrase("Okay hey Jarvis"),
+        Some(WakePhraseMatch::WakeOnly)
+    );
+    assert_eq!(
+        match_wake_phrase("Turn off the display Jarvis please"),
+        Some(WakePhraseMatch::WakeWithCommand(
+            "Turn off the display please".to_owned()
+        ))
+    );
+    assert!(match_wake_phrase("Jarvis's").is_some());
+    for non_wake in ["service", "nervous", "harvest", "surface", "travis"] {
+        assert_eq!(
+            match_wake_phrase(non_wake),
+            None,
+            "{non_wake} must not trigger wake word"
+        );
+    }
     assert_eq!(match_wake_phrase("what is the weather today"), None);
 }
 
@@ -519,12 +547,20 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
         "goodbye everyone",
         "that will be all",
         "bye now",
+        "good boy",
+        "buh bye",
+        "stop",
+        "stop talking",
+        "be quiet",
+        "cancel that",
     ] {
         assert!(
             is_sleep_phrase(phrase),
             "expected `{phrase}` to be recognized as a sleep phrase"
         );
     }
+    assert!(!is_sleep_phrase("stop spotify"));
+    assert!(!is_sleep_phrase("what does stop mean"));
     for non_sleep in [
         "what does goodbye mean",
         "open notepad",

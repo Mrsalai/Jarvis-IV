@@ -274,6 +274,21 @@ impl UtteranceRecorder {
         &self.recorded
     }
 
+    /// Seeds the recorder with already-captured speech audio so transitioning from
+    /// standby to active listening mid-sentence never drops what the user said.
+    pub fn seed_from_ongoing(&mut self, prior_audio: &[f32]) {
+        if prior_audio.is_empty() {
+            return;
+        }
+        self.pre_roll.clear();
+        self.recorded.clear();
+        self.recorded.extend_from_slice(prior_audio);
+        self.in_speech = true;
+        self.speech_chunks = (prior_audio.len() / VAD_CHUNK_SAMPLES).max(1);
+        self.silence_chunks = 0;
+        self.total_wait_chunks = 0;
+    }
+
     pub fn feed(&mut self, chunk: &[f32], speech_prob: f32) -> Option<UtteranceEvent> {
         if !self.in_speech {
             if speech_prob >= self.start_threshold {

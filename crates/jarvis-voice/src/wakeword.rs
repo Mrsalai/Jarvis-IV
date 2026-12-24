@@ -47,17 +47,22 @@ pub const BUILTIN_WAKE_PHRASES: &[&str] = &["Jarvis", "Hey Jarvis"];
 
 struct TranscriptWord {
     norm: String,
+    byte_start: usize,
     byte_end: usize,
 }
 
 fn tokenize_with_spans(text: &str) -> Vec<TranscriptWord> {
     let mut words = Vec::new();
     let mut cur_norm = String::new();
+    let mut cur_start = 0usize;
     let mut last_char_end = 0usize;
 
     for (idx, ch) in text.char_indices() {
         let ch_end = idx + ch.len_utf8();
         if ch.is_alphanumeric() {
+            if cur_norm.is_empty() {
+                cur_start = idx;
+            }
             for lc in ch.to_lowercase() {
                 cur_norm.push(lc);
             }
@@ -68,6 +73,7 @@ fn tokenize_with_spans(text: &str) -> Vec<TranscriptWord> {
         } else if !cur_norm.is_empty() {
             words.push(TranscriptWord {
                 norm: std::mem::take(&mut cur_norm),
+                byte_start: cur_start,
                 byte_end: last_char_end,
             });
         }
@@ -75,6 +81,7 @@ fn tokenize_with_spans(text: &str) -> Vec<TranscriptWord> {
     if !cur_norm.is_empty() {
         words.push(TranscriptWord {
             norm: cur_norm,
+            byte_start: cur_start,
             byte_end: last_char_end,
         });
     }
@@ -109,6 +116,10 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 }
 
 fn wake_word_matches(heard: &str, target: &str) -> bool {
+    let heard = heard
+        .strip_suffix("'s")
+        .or_else(|| heard.strip_suffix("\u{2019}s"))
+        .unwrap_or(heard);
     if heard == target {
         return true;
     }
@@ -156,14 +167,35 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
         for start in 0..=(heard.len() - m) {
             let matched = (0..m).all(|k| wake_word_matches(&heard[start + k].norm, &target_words[k]));
             if matched {
+                let start_byte = heard[start].byte_start;
                 let end_byte = heard[start + m - 1].byte_end;
-                let trailing = transcript[end_byte..]
-                    .trim_start_matches(|c: char| {
-                        c.is_whitespace()
-                            || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '\u{2014}' | '\u{2013}')
-                    })
-                    .trim();
-                if trailing.chars().any(|c| c.is_alphanumeric()) {
+                let trim_punct = |c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '\u{2014}' | '\u{2013}')
+                };
+                let leading_raw = transcript[..start_byte].trim_matches(trim_punct);
+                let trailing = transcript[end_byte..].trim_matches(trim_punct);
+
+                let is_filler_word = |w: &str| {
+                    matches!(
+                        w,
+                        "hey" | "hi" | "ok" | "okay" | "alright" | "um" | "uh" | "well" | "so" | "yo" | "please"
+                    )
+                };
+                let leading_has_command = tokenize_with_spans(leading_raw)
+                    .iter()
+                    .any(|w| !is_filler_word(&w.norm));
+                let trailing_has_command = trailing.chars().any(|c| c.is_alphanumeric());
+
+                if leading_has_command && trailing_has_command {
+                    return Some(WakePhraseMatch::WakeWithCommand(format!(
+                        "{leading_raw} {trailing}"
+                    )));
+                }
+                if leading_has_command {
+                    return Some(WakePhraseMatch::WakeWithCommand(leading_raw.to_string()));
+                }
+                if trailing_has_command {
                     return Some(WakePhraseMatch::WakeWithCommand(trailing.to_string()));
                 }
                 return Some(WakePhraseMatch::WakeOnly);
@@ -272,6 +304,13 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "good bye"
             | "good by"
             | "good buy"
+            | "good bi"
+            | "good byes"
+            | "good boy"
+            | "good vibe"
+            | "good vibes"
+            | "buh bye"
+            | "buhbye"
             | "goodbye for now"
             | "good bye for now"
             | "bye"
@@ -309,7 +348,17 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "nothing else"
             | "sleep"
             | "go to sleep"
+            | "stop"
+            | "stop talking"
             | "stop listening"
+            | "be quiet"
+            | "shut up"
+            | "quiet"
+            | "cancel"
+            | "cancel that"
+            | "enough"
+            | "thats enough"
+            | "that is enough"
             | "dismiss"
             | "dismissed"
             | "never mind"
@@ -601,6 +650,42 @@ impl WakeWordDetector {
         &self.last_scores
     }
 
+    /// Marks the detector as triggered (after an external Whisper verification)
+    /// so cooldown and buffers reset cleanly.
+    pub fn mark_triggered(&mut self) {
+        self.reset();
+        self.last_trigger = Some(Instant::now());
+    }
+
+    /// Returns the highest-scoring soft wake candidate when a classifier is
+    /// elevated enough to warrant a cheap Whisper confirmation clip, or `None`
+    /// during cooldown or silence.
+    pub fn soft_candidate(&self) -> Option<(String, f32)> {
+        if self
+            .last_trigger
+            .is_some_and(|t| t.elapsed() < self.cooldown)
+        {
+            return None;
+        }
+        let mut best: Option<(String, f32)> = None;
+        for (idx, (classifier, (_, score))) in self
+            .classifiers
+            .iter()
+            .zip(self.last_scores.iter())
+            .enumerate()
+        {
+            let soft_floor = if idx == 0 {
+                (classifier.threshold * 0.30).clamp(0.08, 0.22)
+            } else {
+                (classifier.threshold * 0.35).clamp(0.05, 0.14)
+            };
+            if *score >= soft_floor && best.as_ref().is_none_or(|(_, b)| *score > *b) {
+                best = Some((classifier.label.clone(), *score));
+            }
+        }
+        best
+    }
+
     pub fn reset(&mut self) {
         self.raw_buffer.clear();
         self.pending_samples = 0;
@@ -809,8 +894,17 @@ impl WakeWordDetector {
                     slot.1 = score;
                 }
                 if allow_trigger {
+                    // For the bare-word alias (idx > 0), require a high-confidence floor
+                    // for direct unverified triggers so lowering `jarvis_alias_threshold`
+                    // never causes false triggers on similar-sounding words. Lower scores
+                    // are verified through Whisper via `soft_candidate()`.
+                    let base_threshold = if idx > 0 {
+                        classifier.threshold.max(0.50)
+                    } else {
+                        classifier.threshold
+                    };
                     let effective_threshold =
-                        (classifier.threshold + threshold_margin).clamp(0.0, 0.995);
+                        (base_threshold + threshold_margin).clamp(0.0, 0.995);
                     if score >= effective_threshold {
                         classifier.consecutive_hits =
                             classifier.consecutive_hits.saturating_add(1);

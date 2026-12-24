@@ -569,7 +569,7 @@ impl JarvisGuiApp {
             fetched_models: Vec::new(),
             fetching_models: false,
             pending_ask: None,
-            speech_chunker: SentenceChunker::new(48),
+            speech_chunker: SentenceChunker::new(32),
             streaming_reply_idx: None,
             turn_reply_text: String::new(),
             input_devices,
@@ -625,6 +625,8 @@ impl JarvisGuiApp {
             || (self.control_window.is_some() && self.active_tab == Tab::Dashboard);
         let interval = if animating {
             Duration::from_millis(16)
+        } else if self.voice_worker.is_some() {
+            Duration::from_millis(32)
         } else {
             Duration::from_millis(150)
         };
@@ -652,7 +654,7 @@ impl JarvisGuiApp {
                     (self.reactor_angle + dt * self.reactor_phase.rotation_speed()) % std::f32::consts::TAU;
                 self.reactor_pulse = (self.reactor_pulse + dt * 2.6) % std::f32::consts::TAU;
                 if self.hud_visible {
-                    self.hud_presence = (self.hud_presence + dt / 0.26).min(1.0);
+                    self.hud_presence = (self.hud_presence + dt / 0.16).min(1.0);
                     self.orb_time = (self.orb_time + dt) % (std::f32::consts::TAU * 1000.0);
                 }
                 let in_level = self
@@ -1787,7 +1789,7 @@ impl JarvisGuiApp {
             column![
                 reactor_canvas(self.reactor_phase, self.reactor_angle, self.reactor_pulse)
                     .width(Length::Fill)
-                    .height(210),
+                    .height(180),
                 text(if self.emergency_stop {
                     "STOPPED"
                 } else {
@@ -1920,7 +1922,10 @@ impl JarvisGuiApp {
                     .style(divider_style),
                 column![
                     text("System Vitals").size(11).color(TEXT_MUTED),
-                    text(&self.system_vitals).size(11).color(CYAN_CORE),
+                    text(&self.system_vitals)
+                        .size(11)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .color(CYAN_CORE),
                 ]
                 .spacing(3),
             ]
@@ -1930,9 +1935,9 @@ impl JarvisGuiApp {
         .width(Length::Fill)
         .style(section_card_style);
 
-        let left_col = column![voice_card, overview_card]
-            .spacing(14)
-            .width(Length::FillPortion(5));
+        let left_col = scrollable(column![voice_card, overview_card].spacing(14))
+            .width(Length::FillPortion(5))
+            .height(Length::Fill);
 
         let transcript_area: Element<'_, Message> = if self.transcript.is_empty() {
             let starters = [
@@ -1978,7 +1983,10 @@ impl JarvisGuiApp {
                     container(
                         column![
                             text(role).size(11).color(color),
-                            text(line).size(13).color(TEXT_PRIMARY),
+                            text(line)
+                                .size(13)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                                .color(TEXT_PRIMARY),
                         ]
                         .spacing(3),
                     )
@@ -2974,7 +2982,7 @@ impl JarvisGuiApp {
         }
         if let Some(id) = self.hud_window {
             self.hud_visible = true;
-            self.hud_presence = 0.0;
+            self.hud_presence = 0.25;
             self.hud_last_activity = Instant::now();
             self.hud_position = load_hud_placement(&self.home).point();
             return window::set_mode(id, window::Mode::Windowed);
@@ -2983,7 +2991,7 @@ impl JarvisGuiApp {
         self.hud_window = Some(id);
         self.hud_visible = true;
         self.hud_position = load_hud_placement(&self.home).point();
-        self.hud_presence = 0.0;
+        self.hud_presence = 0.25;
         self.hud_last_activity = Instant::now();
         task.map(Message::WindowOpened)
     }
@@ -3259,6 +3267,11 @@ impl JarvisGuiApp {
                 VoiceEvent::Status(msg) => self.push_log(msg),
                 VoiceEvent::Warning(msg) => self.push_log(format!("WARN: {msg}")),
                 VoiceEvent::Wake { label, score_pct } => {
+                    if !self.hud_visible {
+                        self.hud_user_text.clear();
+                        self.hud_ai_text.clear();
+                        self.hud_active_tool = None;
+                    }
                     self.reactor_phase = ReactorPhase::Listening;
                     self.hud_last_activity = Instant::now();
                     self.push_log(format!("Wake: {label} ({score_pct}%)"));
@@ -3271,16 +3284,23 @@ impl JarvisGuiApp {
                 }
                 VoiceEvent::Sleep(text) => {
                     self.hud_last_activity = Instant::now();
-                    self.push_log(format!("Sleep word detected: {text}"));
-                    self.speech_chunker = SentenceChunker::new(48);
+                    self.push_log(format!(
+                        "[INTERRUPT] Sleep phrase \"{text}\" — stopped active turn & speech."
+                    ));
+                    self.speech_chunker = SentenceChunker::new(32);
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
+                    self.hud_user_text.clear();
+                    self.hud_ai_text.clear();
+                    self.hud_active_tool = None;
+                    self.pending_cloud_prompt = None;
                     self.pending_ask = None;
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::StopSpeaking);
+                        worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Sleep));
                     }
                     if !self.emergency_stop {
                         self.reactor_phase = ReactorPhase::Standby;
@@ -3291,7 +3311,7 @@ impl JarvisGuiApp {
                 VoiceEvent::BargeIn { label } => {
                     self.reactor_phase = ReactorPhase::Listening;
                     self.hud_last_activity = Instant::now();
-                    self.speech_chunker = SentenceChunker::new(48);
+                    self.speech_chunker = SentenceChunker::new(32);
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
                     if let Some(agent) = &self.agent_bridge {
@@ -3308,7 +3328,7 @@ impl JarvisGuiApp {
                         self.push_log(format!(
                             "[INTERRUPT] Sleep phrase \"{text}\" — stopped active turn & speech."
                         ));
-                        self.speech_chunker = SentenceChunker::new(48);
+                        self.speech_chunker = SentenceChunker::new(32);
                         self.streaming_reply_idx = None;
                         self.turn_reply_text.clear();
                         self.hud_user_text.clear();
@@ -3433,7 +3453,7 @@ impl JarvisGuiApp {
         save_chat_history(&self.home, &self.transcript);
         self.streaming_reply_idx = None;
         self.turn_reply_text.clear();
-        self.speech_chunker = SentenceChunker::new(48);
+        self.speech_chunker = SentenceChunker::new(32);
         if let Some(agent) = &self.agent_bridge {
             self.reactor_phase = ReactorPhase::Thinking;
             agent.send(AgentCommand::SendMessage(text));
@@ -3615,7 +3635,11 @@ fn stat_chip<'a>(
 ) -> Element<'a, Message> {
     row![
         text(label).size(12).color(TEXT_MUTED).width(105),
-        text(value).size(12).color(accent).width(Length::Fill),
+        text(value)
+            .size(12)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(accent)
+            .width(Length::Fill),
     ]
     .align_y(Alignment::Center)
     .width(Length::Fill)

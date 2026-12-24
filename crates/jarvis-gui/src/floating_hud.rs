@@ -34,9 +34,9 @@ pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 /// Compact frameless viewport height (logical px), ~20% smaller than the original 180 px orb.
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Full frameless transparent HUD window width (orb centered above floating caption).
-pub const HUD_WINDOW_WIDTH: f32 = 380.0;
+pub const HUD_WINDOW_WIDTH: f32 = 420.0;
 /// Full frameless transparent HUD window height (orb + tool pill + approvals + caption area).
-pub const HUD_WINDOW_HEIGHT: f32 = 310.0;
+pub const HUD_WINDOW_HEIGHT: f32 = 380.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 
@@ -163,6 +163,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
             column![
                 text(format_hud_caption_tail(label, 52))
                     .size(11)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(Color::from_rgba(1.0, 0.82, 0.36, alpha)),
                 row![allow_btn, deny_btn].spacing(8),
             ]
@@ -170,7 +171,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
             .align_x(Alignment::Center),
         )
         .padding([8, 12])
-        .max_width(HUD_WINDOW_WIDTH - 20.0)
+        .max_width(HUD_WINDOW_WIDTH - 24.0)
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(Color::from_rgba(
                 0.12,
@@ -197,15 +198,16 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                 text("YOU")
                     .size(9)
                     .color(Color::from_rgba(0.35, 0.82, 1.0, 0.88 * alpha)),
-                text(format_hud_caption_tail(user_trimmed, 88))
+                text(format_hud_caption_tail(user_trimmed, 84))
                     .size(11)
+                    .wrapping(text::Wrapping::WordOrGlyph)
                     .color(Color::from_rgba(0.86, 0.94, 1.0, 0.94 * alpha)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([4, 12])
-        .max_width(HUD_WINDOW_WIDTH - 36.0)
+        .padding([6, 12])
+        .max_width(HUD_WINDOW_WIDTH - 28.0)
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(Color::from_rgba(
                 0.04,
@@ -216,7 +218,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
             border: Border {
                 color: Color::from_rgba(0.45, 0.82, 1.0, 0.22 * alpha),
                 width: 1.0,
-                radius: 999.0.into(),
+                radius: 12.0.into(),
             },
             ..container::Style::default()
         });
@@ -224,7 +226,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     }
 
     if !ai_trimmed.is_empty() {
-        let accent_bar = container(Space::new().width(2.5).height(28.0)).style(
+        let accent_pip = container(Space::new().width(6.0).height(6.0)).style(
             move |_theme: &Theme| container::Style {
                 background: Some(Background::Color(Color::from_rgba(
                     0.18,
@@ -233,7 +235,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                     0.92 * alpha,
                 ))),
                 border: Border {
-                    radius: 2.0.into(),
+                    radius: 999.0.into(),
                     ..Border::default()
                 },
                 ..container::Style::default()
@@ -241,34 +243,38 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         );
 
         let ai_readout = container(
-            row![
-                accent_bar,
-                column![
+            column![
+                row![
+                    accent_pip,
                     text("J.A.R.V.I.S.")
                         .size(9)
                         .color(Color::from_rgba(0.22, 0.88, 1.0, 0.88 * alpha)),
-                    text(format_hud_caption_tail(ai_trimmed, 180))
-                        .size(13)
-                        .color(Color::from_rgba(0.94, 0.98, 1.0, alpha)),
                 ]
-                .spacing(2)
-                .width(Length::Fill),
+                .spacing(6)
+                .align_y(Alignment::Center),
+                text(format_hud_caption_tail(ai_trimmed, 160))
+                    .size(13)
+                    .line_height(1.35)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .color(Color::from_rgba(0.94, 0.98, 1.0, alpha)),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(4)
+            .width(Length::Fill),
         )
-        .padding([8, 12])
-        .max_width(HUD_WINDOW_WIDTH - 20.0)
+        .padding([10, 14])
+        .width(Length::Fill)
+        .max_width(HUD_WINDOW_WIDTH - 24.0)
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(Color::from_rgba(
                 0.02,
                 0.06,
                 0.12,
-                0.68 * alpha,
+                0.72 * alpha,
             ))),
             border: Border {
-                radius: 10.0.into(),
-                ..Border::default()
+                color: Color::from_rgba(0.18, 0.88, 1.0, 0.24 * alpha),
+                width: 1.0,
+                radius: 12.0.into(),
             },
             ..container::Style::default()
         });
@@ -276,6 +282,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     }
 
     container(content)
+        .padding([0, 12])
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)

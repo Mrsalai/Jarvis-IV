@@ -1,23 +1,22 @@
-# J.A.R.V.I.S. IV v0.2.0
+# J.A.R.V.I.S. IV v0.2.1
 
-A major upgrade adding **10 new native Windows tools**, a standalone **`--mcp-desktop` MCP server**, synthesized **Stark-HUD chimes & `Alt+J` global hotkey**, live **TTS speed/volume sliders**, hot-path **audio/UI optimizations**, and **Control Center QoL**.
+Fixes **floating/opening text clipping**, makes **PC-action replies shorter and faster**, adds **instant visual-only mid-sentence orb summon**, upgrades **bare `"Jarvis"` wake detection** with two-stage Whisper verification, and enables **`"goodbye"` / sleep detection even while J.A.R.V.I.S. is speaking**.
 
 ## Highlights
 
-- **Live Voice Speed & Volume Sliders**
-  - Adjusting voice speed or loudness in Settings now applies immediately to the running voice worker without restarting.
-- **Audio, Stability & Hot-Path Optimizations**
-  - `opt-level = 3` for `jarvis-voice`, cached Blackman-sinc resampler tables, AEC NLMS reset & inner-loop speedup, Whisper locale normalization, desktop tool thread `catch_unwind`, idle UI/bridge CPU throttling, UIA app-list enforcement, and `Win+R`/`Win+X` risky shortcut gating.
-- **Peak J.A.R.V.I.S. Feel**
-  - Synthesized sci-fi UI chimes (wake, sleep, approval, emergency stop), global **`Alt+J`** summon hotkey, live `ACTION` telemetry pill and inline **`[Allow]` / `[Deny]`** approval buttons on the floating orb HUD, voice-only Cloud Guard confirmation fix, and instant barge-in echo/wake-buffer reset.
-- **10 New Native Windows Tools & `--mcp-desktop` Server**
-  - Expanded from 24 to **34** desktop tools: `get_system_status`, `get_clipboard`, `set_clipboard`, `list_monitors`, `system_media_control`, `find_files`, `set_timer`, `list_timers`, `cancel_timer`, and `system_power`, plus optional region `capture_screen` and quarter/center `snap_window`.
-  - Added `jarvis.exe --mcp-desktop` stdio JSON-RPC 2.0 MCP server gated by `jarvis-policy`.
-- **Control Center QoL**
-  - Live Home System Vitals, Mic Input VU meter, clickable starter prompts, persistent auto-scrolling chat history (`logs/chat_history.json`) with a Clear button, searchable/filterable color-coded Activity Logs, and live **Reload Skills** without restarting.
+- **Always-On `"Goodbye"` & Sleep Detection (Even While Speaking)**
+  - Added an AEC-cleaned barge-in VAD + Whisper sleep listener while J.A.R.V.I.S. is speaking, removed wake-cooldown blocking on sleep phrases, and expanded recognized variants (`"good boy"`, `"buh bye"`, `"stop"`, `"stop talking"`, `"be quiet"`, `"cancel that"`, etc.) without false-triggering on commands like `"stop spotify"`.
+- **Two-Stage Whisper-Verified Bare `"Jarvis"` Wake Detection**
+  - Bare `"Jarvis"` soft candidates are now confirmed with local Whisper over a rolling 1.5s AEC buffer — dramatically improving bare `"Jarvis"` recall while rejecting similar-sounding words (`"service"`, `"nervous"`, `"harvest"`, `"surface"`, `"travis"`).
+- **Instant Visual-Only Mid-Sentence Orb Summon**
+  - Saying `"Jarvis"` anywhere in a sentence pops the orb up immediately without playing an interrupting wake chime or dropping speech before/after `"Jarvis"`.
+- **Shorter, Snappier Replies (Especially for PC Actions)**
+  - Tightened voice and text prompts so PC actions execute silently and confirm in one brief sentence, with faster TTS chunking (`32` chars).
+- **Fixed Opening & Floating Text Box Clipping**
+  - Enlarged the floating HUD window (`420×380`), replaced the pill-clipping layout with clean wrapped readouts, and made the Home dashboard left column scrollable so `Quick Overview` and `System Vitals` never clip.
 
 ## Getting Started
 
-1. Download `Jarvis-IV-v0.2.0-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.2.1-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
 3. Run `jarvis.exe` to complete the Setup Wizard (or replace `jarvis.exe` in your existing portable folder).

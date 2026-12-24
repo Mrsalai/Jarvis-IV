@@ -644,6 +644,7 @@ fn run_audio_loop(
     };
 
     let mut vad = VadDetector::load(&paths.vad_onnx);
+    let mut barge_in_vad = VadDetector::load(&paths.vad_onnx);
     let vad_cfg = settings.effective_vad();
     let wake_prompt_grace =
         Duration::from_millis(settings.wake_word.prompt_delay_ms.clamp(200, 1500));
@@ -655,13 +656,25 @@ fn run_audio_loop(
     standby_vad_cfg.pre_roll_ms = vad_cfg.pre_roll_ms.max(300);
     standby_vad_cfg.max_utterance_secs = vad_cfg.max_utterance_secs.min(12);
     standby_vad_cfg.initial_wait_ms = 60_000;
+    let mut barge_in_vad_cfg = vad_cfg.clone();
+    barge_in_vad_cfg.speech_threshold = vad_cfg.speech_threshold.max(0.58);
+    barge_in_vad_cfg.silence_ms = 280;
+    barge_in_vad_cfg.min_speech_ms = 160;
+    barge_in_vad_cfg.pre_roll_ms = 250;
+    barge_in_vad_cfg.max_utterance_secs = 3;
+    barge_in_vad_cfg.initial_wait_ms = 60_000;
     let mut recorder = UtteranceRecorder::new(&vad_cfg);
     let mut standby_recorder = UtteranceRecorder::new(&standby_vad_cfg);
+    let mut barge_in_recorder = UtteranceRecorder::new(&barge_in_vad_cfg);
     let standby_pre_roll_samples = ((standby_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
+    let barge_in_pre_roll_samples =
+        ((barge_in_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
     let mut standby_peeks_done: u8 = 0;
     let mut standby_visual_wake_emitted = false;
+    let mut barge_in_peeks_done: u8 = 0;
     let mut wake_prompt = WakePromptController::new();
     let mut last_wake_at: Option<Instant> = None;
+    let mut last_soft_verify_at: Option<Instant> = None;
     let wake_cooldown = Duration::from_millis(settings.wake_word.cooldown_ms);
     let min_speech_samples = ((vad_cfg.min_speech_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
     let mut stt: Option<WhisperStt> = None;
@@ -700,6 +713,8 @@ fn run_audio_loop(
     let mut echo_buf = Vec::<f32>::new();
     let mut wake_buf = VecDeque::<f32>::with_capacity(CHUNK_SAMPLES * 2);
     let mut vad_buf = VecDeque::<f32>::with_capacity(VAD_CHUNK_SAMPLES * 2);
+    let mut barge_in_vad_buf = VecDeque::<f32>::with_capacity(VAD_CHUNK_SAMPLES * 2);
+    let mut recent_audio = VecDeque::<f32>::with_capacity(24_000);
     let mut wake_chunk = [0.0f32; CHUNK_SAMPLES];
     let mut vad_chunk = [0.0f32; VAD_CHUNK_SAMPLES];
 
@@ -823,6 +838,10 @@ fn run_audio_loop(
         let is_speaking = player.is_speaking.load(Ordering::Acquire);
         if is_speaking != last_speaking {
             last_speaking = is_speaking;
+            barge_in_recorder.reset();
+            barge_in_vad.reset_state();
+            barge_in_vad_buf.clear();
+            barge_in_peeks_done = 0;
             emit(&evt_tx, &wake, VoiceEvent::Speaking(is_speaking));
             if is_speaking {
                 wake_prompt.cancel();
@@ -891,6 +910,12 @@ fn run_audio_loop(
 
         echo_reader.fill(&mut echo_buf, samples.len());
         aec.process_in_place(&mut samples, &echo_buf);
+        for &s in &samples {
+            if recent_audio.len() >= 24_000 {
+                recent_audio.pop_front();
+            }
+            recent_audio.push_back(s);
+        }
 
         let mut woke_this_iteration = false;
         wake_buf.extend(samples.iter().copied());
@@ -910,12 +935,17 @@ fn run_audio_loop(
                 let score_pct = (event.score.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let now = Instant::now();
                 last_wake_at = Some(now);
+                let prior_audio = if !is_speaking && standby_recorder.is_recording() {
+                    standby_recorder.current_audio().to_vec()
+                } else {
+                    Vec::new()
+                };
                 standby_recorder.reset();
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
                 vad_buf.clear();
-                wake_prompt.arm_grace(now, wake_prompt_grace);
                 if is_speaking {
+                    wake_prompt.arm_grace(now, wake_prompt_grace);
                     tts_generation.fetch_add(1, Ordering::AcqRel);
                     player.stop();
                     echo_reader.clear();
@@ -929,10 +959,13 @@ fn run_audio_loop(
                         },
                     );
                 } else {
-                    let pcm = crate::audio::chimes::render_chime(
-                        crate::audio::chimes::ChimeKind::Wake,
-                    );
-                    player.play_samples_immediate(pcm, crate::audio::chimes::CHIME_SAMPLE_RATE);
+                    // Visual-only wake: do not play a chime here so we never flip
+                    // `player.is_speaking` or interrupt the user's speech mid-sentence.
+                    if prior_audio.is_empty() {
+                        wake_prompt.arm_grace(now, wake_prompt_grace);
+                    } else {
+                        wake_prompt.cancel();
+                    }
                     emit(
                         &evt_tx,
                         &wake,
@@ -950,8 +983,12 @@ fn run_audio_loop(
                     &wake,
                 );
                 recorder.reset();
-                recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
-                vad.reset_state();
+                if !prior_audio.is_empty() {
+                    recorder.seed_from_ongoing(&prior_audio);
+                } else {
+                    recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                    vad.reset_state();
+                }
                 follow_up_deadline =
                     Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
                 arm_follow_up_after_speech = false;
@@ -959,15 +996,271 @@ fn run_audio_loop(
                 break;
             }
         }
-        if woke_this_iteration || is_speaking {
+        if is_speaking {
+            // Listen for "goodbye" / stop / wake-word barge-in via Whisper even while speaking.
+            if let Some(engine) = stt.as_mut() {
+                barge_in_vad_buf.extend(samples.iter().copied());
+                while barge_in_vad_buf.len() >= VAD_CHUNK_SAMPLES {
+                    for (dst, src) in vad_chunk
+                        .iter_mut()
+                        .zip(barge_in_vad_buf.drain(..VAD_CHUNK_SAMPLES))
+                    {
+                        *dst = src;
+                    }
+                    let prob = barge_in_vad.process_chunk(&vad_chunk).unwrap_or(0.0);
+                    match barge_in_recorder.feed(&vad_chunk, prob) {
+                        None => {
+                            if !barge_in_recorder.is_recording() {
+                                barge_in_peeks_done = 0;
+                            } else if barge_in_peeks_done == 0
+                                && barge_in_recorder.current_audio().len()
+                                    >= barge_in_pre_roll_samples + 8_000
+                            {
+                                barge_in_peeks_done = 1;
+                                let partial = barge_in_recorder.current_audio();
+                                if crate::audio::rms_level(partial) >= 0.010
+                                    && let Ok(raw) = engine.transcribe(partial)
+                                {
+                                    let text = raw.trim();
+                                    let sleep_hit = !text.is_empty()
+                                        && (is_sleep_phrase(text)
+                                            || matches!(
+                                                match_wake_phrase(text),
+                                                Some(WakePhraseMatch::WakeWithCommand(ref cmd))
+                                                    if is_sleep_phrase(cmd)
+                                            ));
+                                    if sleep_hit {
+                                        tts_generation.fetch_add(1, Ordering::AcqRel);
+                                        player.stop();
+                                        echo_reader.clear();
+                                        aec.reset_history();
+                                        barge_in_recorder.reset();
+                                        barge_in_vad.reset_state();
+                                        barge_in_vad_buf.clear();
+                                        barge_in_peeks_done = 0;
+                                        wake_buf.clear();
+                                        vad_buf.clear();
+                                        standby_recorder.reset();
+                                        recorder.reset();
+                                        wake_prompt.cancel();
+                                        set_listen_state(
+                                            &mut state,
+                                            &mut last_listening_emitted,
+                                            ListenState::Standby,
+                                            &evt_tx,
+                                            &wake,
+                                        );
+                                        emit(
+                                            &evt_tx,
+                                            &wake,
+                                            VoiceEvent::Sleep(text.to_owned()),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Some(UtteranceEvent::TimedOutNoSpeech) => {
+                            barge_in_peeks_done = 0;
+                            barge_in_vad.reset_state();
+                        }
+                        Some(UtteranceEvent::Completed(audio)) => {
+                            barge_in_peeks_done = 0;
+                            barge_in_vad.reset_state();
+                            if crate::audio::rms_level(&audio) < 0.010 {
+                                continue;
+                            }
+                            if let Ok(raw) = engine.transcribe(&audio) {
+                                let text = raw.trim();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let wake_match = match_wake_phrase(text);
+                                let sleep_hit = is_sleep_phrase(text)
+                                    || matches!(
+                                        &wake_match,
+                                        Some(WakePhraseMatch::WakeWithCommand(cmd))
+                                            if is_sleep_phrase(cmd)
+                                    );
+                                if sleep_hit {
+                                    tts_generation.fetch_add(1, Ordering::AcqRel);
+                                    player.stop();
+                                    echo_reader.clear();
+                                    aec.reset_history();
+                                    barge_in_recorder.reset();
+                                    barge_in_vad.reset_state();
+                                    barge_in_vad_buf.clear();
+                                    wake_buf.clear();
+                                    vad_buf.clear();
+                                    standby_recorder.reset();
+                                    recorder.reset();
+                                    wake_prompt.cancel();
+                                    set_listen_state(
+                                        &mut state,
+                                        &mut last_listening_emitted,
+                                        ListenState::Standby,
+                                        &evt_tx,
+                                        &wake,
+                                    );
+                                    emit(
+                                        &evt_tx,
+                                        &wake,
+                                        VoiceEvent::Sleep(text.to_owned()),
+                                    );
+                                    break;
+                                }
+                                if let Some(wake_match) = wake_match {
+                                    let now = Instant::now();
+                                    last_wake_at = Some(now);
+                                    tts_generation.fetch_add(1, Ordering::AcqRel);
+                                    player.stop();
+                                    echo_reader.clear();
+                                    aec.reset_history();
+                                    barge_in_recorder.reset();
+                                    barge_in_vad.reset_state();
+                                    barge_in_vad_buf.clear();
+                                    wake_buf.clear();
+                                    vad_buf.clear();
+                                    standby_recorder.reset();
+                                    recorder.reset();
+                                    wake_prompt.cancel();
+                                    emit(
+                                        &evt_tx,
+                                        &wake,
+                                        VoiceEvent::BargeIn {
+                                            label: standby_wake_label(text),
+                                        },
+                                    );
+                                    match wake_match {
+                                        WakePhraseMatch::WakeWithCommand(cmd)
+                                            if !cmd.trim().is_empty() =>
+                                        {
+                                            set_listen_state(
+                                                &mut state,
+                                                &mut last_listening_emitted,
+                                                ListenState::Standby,
+                                                &evt_tx,
+                                                &wake,
+                                            );
+                                            emit(&evt_tx, &wake, VoiceEvent::Utterance(cmd));
+                                        }
+                                        _ => {
+                                            set_listen_state(
+                                                &mut state,
+                                                &mut last_listening_emitted,
+                                                ListenState::Listening,
+                                                &evt_tx,
+                                                &wake,
+                                            );
+                                            recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                                            follow_up_deadline = Some(
+                                                now + Duration::from_millis(
+                                                    vad_cfg.initial_wait_ms,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
 
-        if state == ListenState::Standby {
-            let needs_whisper_fallback = !wake_detector
+        // Stage 2: Whisper-verify soft openWakeWord candidates (catches bare "Jarvis"
+        // accurately without lowering the unverified trigger threshold).
+        if !woke_this_iteration
+            && state == ListenState::Standby
+            && let Some((cand_label, cand_score)) = wake_detector
                 .as_ref()
-                .is_some_and(WakeWordDetector::has_alias);
-            if settings.wake_word.enabled && needs_whisper_fallback && stt.is_some() {
+                .and_then(WakeWordDetector::soft_candidate)
+            && last_soft_verify_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
+            && recent_audio.len() >= 8_000
+            && let Some(engine) = stt.as_mut()
+        {
+            last_soft_verify_at = Some(Instant::now());
+            let skip = recent_audio.len().saturating_sub(22_400);
+            let clip: Vec<f32> = recent_audio.iter().skip(skip).copied().collect();
+            if crate::audio::rms_level(&clip) >= 0.002
+                && let Ok(raw) = engine.transcribe(&clip)
+            {
+                let text = raw.trim();
+                if !text.is_empty() {
+                    if is_sleep_phrase(text) {
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
+                        wake_buf.clear();
+                        vad_buf.clear();
+                        standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        recorder.reset();
+                        wake_prompt.cancel();
+                        emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
+                        continue;
+                    }
+                    if let Some(wake_match) = match_wake_phrase(text)
+                        && !matches!(
+                            &wake_match,
+                            WakePhraseMatch::WakeWithCommand(cmd) if is_sleep_phrase(cmd)
+                        )
+                    {
+                        let now = Instant::now();
+                        last_wake_at = Some(now);
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.mark_triggered();
+                        }
+                        let prior_audio = if standby_recorder.is_recording() {
+                            standby_recorder.current_audio().to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        vad_buf.clear();
+                        if prior_audio.is_empty() {
+                            wake_prompt.arm_grace(now, wake_prompt_grace);
+                        } else {
+                            wake_prompt.cancel();
+                        }
+                        emit(
+                            &evt_tx,
+                            &wake,
+                            VoiceEvent::Wake {
+                                label: cand_label,
+                                score_pct: (cand_score.clamp(0.0, 1.0) * 100.0).round() as u8,
+                            },
+                        );
+                        set_listen_state(
+                            &mut state,
+                            &mut last_listening_emitted,
+                            ListenState::Listening,
+                            &evt_tx,
+                            &wake,
+                        );
+                        recorder.reset();
+                        if !prior_audio.is_empty() {
+                            recorder.seed_from_ongoing(&prior_audio);
+                        } else {
+                            recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                            vad.reset_state();
+                        }
+                        follow_up_deadline =
+                            Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
+                        arm_follow_up_after_speech = false;
+                    }
+                }
+            }
+        }
+
+        if state == ListenState::Standby {
+            if settings.wake_word.enabled && stt.is_some() {
                 vad_buf.extend(samples.iter().copied());
                 while vad_buf.len() >= VAD_CHUNK_SAMPLES {
                     for (dst, src) in vad_chunk.iter_mut().zip(vad_buf.drain(..VAD_CHUNK_SAMPLES)) {
@@ -979,12 +1272,10 @@ fn run_audio_loop(
                             if !standby_recorder.is_recording() {
                                 standby_peeks_done = 0;
                                 standby_visual_wake_emitted = false;
-                            } else if !standby_visual_wake_emitted && standby_peeks_done < 2 {
-                                let target = if standby_peeks_done == 0 {
-                                    standby_pre_roll_samples + 8_800
-                                } else {
-                                    standby_pre_roll_samples + 16_000
-                                };
+                            } else if !standby_visual_wake_emitted && standby_peeks_done < 6 {
+                                let target = standby_pre_roll_samples
+                                    + 6_400
+                                    + usize::from(standby_peeks_done) * 8_000;
                                 let partial = standby_recorder.current_audio();
                                 if partial.len() >= target {
                                     standby_peeks_done = standby_peeks_done.saturating_add(1);
@@ -995,25 +1286,43 @@ fn run_audio_loop(
                                         && let Ok(raw) = engine.transcribe(partial)
                                     {
                                         let text = raw.trim();
-                                        if !text.is_empty()
-                                            && let Some(peek_match) = match_wake_phrase(text)
-                                        {
-                                            let is_sleep = is_sleep_phrase(text)
-                                                || matches!(
+                                        if !text.is_empty() {
+                                            if is_sleep_phrase(text) {
+                                                if let Some(det) = wake_detector.as_mut() {
+                                                    det.reset();
+                                                }
+                                                wake_buf.clear();
+                                                vad_buf.clear();
+                                                standby_recorder.reset();
+                                                standby_peeks_done = 0;
+                                                standby_visual_wake_emitted = false;
+                                                recorder.reset();
+                                                wake_prompt.cancel();
+                                                vad.reset_state();
+                                                emit(
+                                                    &evt_tx,
+                                                    &wake,
+                                                    VoiceEvent::Sleep(text.to_owned()),
+                                                );
+                                                break;
+                                            }
+                                            if let Some(peek_match) = match_wake_phrase(text) {
+                                                let is_sleep = matches!(
                                                     &peek_match,
                                                     WakePhraseMatch::WakeWithCommand(cmd)
                                                         if is_sleep_phrase(cmd)
                                                 );
-                                            if !is_sleep {
-                                                standby_visual_wake_emitted = true;
-                                                emit(
-                                                    &evt_tx,
-                                                    &wake,
-                                                    VoiceEvent::Wake {
-                                                        label: standby_wake_label(text),
-                                                        score_pct: 100,
-                                                    },
-                                                );
+                                                if !is_sleep {
+                                                    standby_visual_wake_emitted = true;
+                                                    emit(
+                                                        &evt_tx,
+                                                        &wake,
+                                                        VoiceEvent::Wake {
+                                                            label: standby_wake_label(text),
+                                                            score_pct: 100,
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1032,7 +1341,7 @@ fn run_audio_loop(
                             vad.reset_state();
                             let cooldown_ok =
                                 last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
-                            if !cooldown_ok || crate::audio::rms_level(&audio) < 0.001 {
+                            if crate::audio::rms_level(&audio) < 0.001 {
                                 continue;
                             }
                             let Some(engine) = stt.as_mut() else {
@@ -1065,6 +1374,9 @@ fn run_audio_loop(
                                         VoiceEvent::Sleep(text.to_owned()),
                                     );
                                     break;
+                                }
+                                if !cooldown_ok {
+                                    continue;
                                 }
                                 if let Some(wake_match) = wake_match {
                                     let label = standby_wake_label(text);
