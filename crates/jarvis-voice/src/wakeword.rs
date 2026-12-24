@@ -194,6 +194,9 @@ pub fn is_sleep_phrase(input: &str) -> bool {
                 | "awesome"
                 | "cool"
                 | "well"
+                | "so"
+                | "now"
+                | "then"
                 | "oh"
                 | "um"
                 | "uh"
@@ -204,6 +207,22 @@ pub fn is_sleep_phrase(input: &str) -> bool {
                 | "no"
                 | "nope"
                 | "nah"
+        )
+    };
+    let is_trailing_filler = |w: &str| {
+        matches!(
+            w,
+            "now"
+                | "then"
+                | "everyone"
+                | "everybody"
+                | "buddy"
+                | "friend"
+                | "man"
+                | "pal"
+                | "mate"
+                | "too"
+                | "again"
         )
     };
     let is_addressee = |w: &str| {
@@ -218,12 +237,25 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         .map(String::as_str)
         .filter(|w| !is_addressee(w))
         .collect();
-    while let Some(&first) = words.first() {
-        if is_leading_filler(first) {
-            words.remove(0);
-        } else {
-            break;
+    loop {
+        if words.len() >= 2 && words.first() == Some(&"all") && words.get(1) == Some(&"right") {
+            words.drain(..2);
+            continue;
         }
+        if let Some(&first) = words.first()
+            && is_leading_filler(first)
+        {
+            words.remove(0);
+            continue;
+        }
+        break;
+    }
+    while words.len() > 1
+        && let Some(&last) = words.last()
+        && is_trailing_filler(last)
+        && !(last == "now" && words.get(words.len() - 2) == Some(&"for"))
+    {
+        words.pop();
     }
     if words.is_empty() {
         return false;
@@ -233,7 +265,13 @@ pub fn is_sleep_phrase(input: &str) -> bool {
     let exact_match = matches!(
         phrase.as_str(),
         "goodbye"
+            | "goodby"
+            | "goobye"
+            | "goodbaye"
+            | "goodbyes"
             | "good bye"
+            | "good by"
+            | "good buy"
             | "goodbye for now"
             | "good bye for now"
             | "bye"
@@ -243,18 +281,25 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "goodnight"
             | "good night"
             | "see you"
+            | "see you soon"
             | "see ya"
             | "see you later"
+            | "talk to you later"
+            | "catch you later"
             | "thank you"
             | "thankyou"
             | "thank you so much"
             | "thank you very much"
+            | "thank you for everything"
             | "thanks"
             | "thanks a lot"
             | "thanks so much"
+            | "thanks for everything"
             | "many thanks"
             | "thats all"
             | "that is all"
+            | "that will be all"
+            | "thatll be all"
             | "thats it"
             | "that is it"
             | "all done"
@@ -266,6 +311,7 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "go to sleep"
             | "stop listening"
             | "dismiss"
+            | "dismissed"
             | "never mind"
             | "nevermind"
             | "stand down"
@@ -288,9 +334,9 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         return true;
     }
 
-    // Catch short Whisper mishearings with a stray prefix like "I think goodbye."
+    // Catch short Whisper mishearings (e.g. "I think goodbye.", "good buy", "goodby")
     // while rejecting questions or actual commands containing a closing word.
-    if words.len() <= 4 {
+    if words.len() <= 5 {
         let has_blocked_word = words.iter().any(|&w| {
             matches!(
                 w,
@@ -321,9 +367,17 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             )
         });
         if !has_blocked_word {
+            if words
+                .iter()
+                .any(|&w| w == "goodbye" || (w.len() >= 5 && levenshtein_distance(w, "goodbye") <= 1))
+            {
+                return true;
+            }
             const TRAILING_CLOSINGS: &[&str] = &[
                 "goodbye",
                 "good bye",
+                "good by",
+                "good buy",
                 "goodnight",
                 "good night",
                 "bye bye",

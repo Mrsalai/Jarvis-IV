@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::canvas::{self, Frame, Geometry, Program};
-use iced::widget::{column, container, mouse_area, text};
+use iced::widget::{Space, column, container, mouse_area, row, text};
 use iced::window::{self, Level, Position};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size,
@@ -34,9 +34,9 @@ pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 /// Compact frameless viewport height (logical px), ~20% smaller than the original 180 px orb.
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Full frameless transparent HUD window width (orb centered above floating caption).
-pub const HUD_WINDOW_WIDTH: f32 = 340.0;
+pub const HUD_WINDOW_WIDTH: f32 = 380.0;
 /// Full frameless transparent HUD window height (orb + floating caption area below).
-pub const HUD_WINDOW_HEIGHT: f32 = 248.0;
+pub const HUD_WINDOW_HEIGHT: f32 = 270.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 
@@ -76,49 +76,95 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         .on_double_click(on_double_click);
 
     let mut content = column![interactive_orb]
-        .spacing(6)
+        .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
     let user_trimmed = user_text.trim();
     let ai_trimmed = ai_text.trim();
-    if !user_trimmed.is_empty() || !ai_trimmed.is_empty() {
-        let mut lines = column![].spacing(3).width(Length::Fill);
-        if !user_trimmed.is_empty() {
-            lines = lines.push(
-                text(format!("You: {}", format_hud_caption_tail(user_trimmed, 100)))
+
+    if !user_trimmed.is_empty() {
+        let user_pill = container(
+            row![
+                text("YOU")
+                    .size(9)
+                    .color(Color::from_rgba(0.35, 0.82, 1.0, 0.88 * alpha)),
+                text(format_hud_caption_tail(user_trimmed, 88))
                     .size(11)
-                    .color(Color::from_rgba(0.75, 0.88, 0.96, alpha)),
-            );
-        }
-        if !ai_trimmed.is_empty() {
-            lines = lines.push(
-                text(format!(
-                    "J.A.R.V.I.S.: {}",
-                    format_hud_caption_tail(ai_trimmed, 160)
-                ))
-                .size(12)
-                .color(Color::from_rgba(0.92, 0.98, 1.0, alpha)),
-            );
-        }
-        let caption = container(lines)
-            .padding([8, 12])
-            .max_width(HUD_WINDOW_WIDTH - 16.0)
-            .style(move |_theme: &Theme| container::Style {
+                    .color(Color::from_rgba(0.86, 0.94, 1.0, 0.94 * alpha)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 12])
+        .max_width(HUD_WINDOW_WIDTH - 36.0)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.04,
+                0.09,
+                0.16,
+                0.56 * alpha,
+            ))),
+            border: Border {
+                color: Color::from_rgba(0.45, 0.82, 1.0, 0.22 * alpha),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..container::Style::default()
+        });
+        content = content.push(user_pill);
+    }
+
+    if !ai_trimmed.is_empty() {
+        let accent_bar = container(Space::new().width(2.5).height(28.0)).style(
+            move |_theme: &Theme| container::Style {
                 background: Some(Background::Color(Color::from_rgba(
-                    0.03,
-                    0.07,
-                    0.13,
-                    0.82 * alpha,
+                    0.18,
+                    0.90,
+                    1.0,
+                    0.92 * alpha,
                 ))),
                 border: Border {
-                    color: Color::from_rgba(0.18, 0.78, 1.0, 0.38 * alpha),
-                    width: 1.0,
-                    radius: 12.0.into(),
+                    radius: 2.0.into(),
+                    ..Border::default()
                 },
                 ..container::Style::default()
-            });
-        content = content.push(caption);
+            },
+        );
+
+        let ai_readout = container(
+            row![
+                accent_bar,
+                column![
+                    text("J.A.R.V.I.S.")
+                        .size(9)
+                        .color(Color::from_rgba(0.22, 0.88, 1.0, 0.88 * alpha)),
+                    text(format_hud_caption_tail(ai_trimmed, 180))
+                        .size(13)
+                        .color(Color::from_rgba(0.94, 0.98, 1.0, alpha)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .max_width(HUD_WINDOW_WIDTH - 20.0)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                0.02,
+                0.06,
+                0.12,
+                0.68 * alpha,
+            ))),
+            border: Border {
+                radius: 10.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+        content = content.push(ai_readout);
     }
 
     container(content)

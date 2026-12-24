@@ -507,3 +507,32 @@ fn model_paths_resolve_ignores_empty_repo_id() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sleep_phrase_catches_whisper_goodbye_variants() {
+    for phrase in [
+        "good buy",
+        "good by",
+        "goodby",
+        "goodbye now",
+        "all right goodbye",
+        "goodbye everyone",
+        "that will be all",
+        "bye now",
+    ] {
+        assert!(
+            is_sleep_phrase(phrase),
+            "expected `{phrase}` to be recognized as a sleep phrase"
+        );
+    }
+    for non_sleep in [
+        "what does goodbye mean",
+        "open notepad",
+        "tell me about good buys",
+    ] {
+        assert!(
+            !is_sleep_phrase(non_sleep),
+            "expected `{non_sleep}` NOT to be recognized as a sleep phrase"
+        );
+    }
+}
