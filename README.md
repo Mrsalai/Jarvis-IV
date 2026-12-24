@@ -8,6 +8,8 @@ Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `m
 
 ## Features
 
+- **Local & Cloud LLM Providers**
+  - Switch freely between **local models** (**Ollama** or any local OpenAI-compatible server) and **cloud providers** (**OpenAI**, **Gemini**, **Anthropic**, **OpenRouter**, or any custom OpenAI-compatible endpoint).
 - **100% Local Voice Pipeline**
   - **Wake word detection**: `openWakeWord` (`"Hey Jarvis"` + alias model) combined with always-on **Silero VAD** and **Whisper STT** fallback so bare `"Jarvis"` works reliably.
   - **No interruptions on continuous commands**: Saying `"Jarvis, open Notepad"` transcribes and executes directly without speaking `"How may I help?"` over you. A spoken greeting only fires after a brief pause when you say the wake word alone.
