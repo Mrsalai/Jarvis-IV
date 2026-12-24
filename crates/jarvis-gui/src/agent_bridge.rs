@@ -41,6 +41,8 @@ pub enum AgentCommand {
     SetEmergencyStop(bool),
     /// Apply LLM provider connection settings live without restarting.
     ConfigureProvider(LlmProviderConfig),
+    /// Update safety policy settings live without restarting.
+    UpdatePolicy(JarvisPolicySettings),
     /// Stop the agent thread cleanly.
     Shutdown,
 }
@@ -54,6 +56,14 @@ pub enum AgentEvent {
     Status(String),
     /// Streaming text fragment from the assistant turn.
     TextDelta(String),
+    /// A tool call began executing.
+    ToolStarted { name: String, args: String },
+    /// A tool call finished, failed, or was refused.
+    ToolFinished {
+        name: String,
+        ok: bool,
+        summary: String,
+    },
     /// The active assistant turn finished.
     TurnFinished,
     /// A Tier-2 action requires user confirmation.
@@ -202,7 +212,12 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
         )
         .add_systems(
             Update,
-            (forward_stream_deltas, forward_notices, observe_agent_state)
+            (
+                forward_stream_deltas,
+                forward_notices,
+                observe_tool_activity,
+                observe_agent_state,
+            )
                 .chain()
                 .after(AgentLoop),
         );
@@ -491,6 +506,12 @@ fn handle_command(
             );
             true
         }
+        AgentCommand::UpdatePolicy(policy) => {
+            if let Some(mut res) = world.get_resource_mut::<PolicyConfig>() {
+                res.0 = policy;
+            }
+            true
+        }
     }
 }
 
@@ -591,18 +612,30 @@ fn gate_tool_calls(
         let (tier, reason) = classify_tool_call(name, args, &policy.0);
 
         if emergency_stop.0.is_active() && tier != ActionTier::Safe {
+            let reason =
+                "Emergency stop is active. Clear emergency stop to re-enable actions.".to_owned();
             decision.decide(
                 Decider::plugin(jarvis_policy::ORIGIN),
-                Outcome::refused("Emergency stop is active. Clear emergency stop to re-enable actions."),
+                Outcome::refused(reason.clone()),
             );
+            let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
+                name: name.to_owned(),
+                ok: false,
+                summary: reason,
+            });
             continue;
         }
 
         if let Some(refusal) = app_list_refusal(name, args, &policy.0) {
             decision.decide(
                 Decider::plugin(jarvis_policy::ORIGIN),
-                Outcome::refused(refusal),
+                Outcome::refused(refusal.clone()),
             );
+            let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
+                name: name.to_owned(),
+                ok: false,
+                summary: refusal,
+            });
             continue;
         }
 
@@ -670,6 +703,47 @@ fn forward_notices(mut notices: MessageReader<Notice>, channels: Res<BridgeChann
                 .evt_tx
                 .send(AgentEvent::Status(notice.text.clone()));
         }
+    }
+}
+
+fn format_tool_args_compact(args: &serde_json::Map<String, serde_json::Value>) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    let raw = serde_json::to_string(args).unwrap_or_default();
+    if raw.chars().count() <= 180 {
+        raw
+    } else {
+        let mut s: String = raw.chars().take(179).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn observe_tool_activity(
+    started: Query<&ToolRequest, (Added<Started>, ToolCalls)>,
+    settled: Query<(&ToolRequest, Option<&Outcome>), (Added<Settled>, ToolCalls)>,
+    channels: Res<BridgeChannels>,
+) {
+    for req in &started {
+        let name = req.call.function.name.as_str().to_owned();
+        let args = format_tool_args_compact(&req.call.function.arguments);
+        let _ = channels
+            .evt_tx
+            .send(AgentEvent::ToolStarted { name, args });
+    }
+    for (req, outcome) in &settled {
+        let name = req.call.function.name.as_str().to_owned();
+        let (ok, summary) = match outcome {
+            Some(Outcome(Ok(_))) => (true, "completed".to_owned()),
+            Some(Outcome(Err(report))) => (false, report.to_string()),
+            None => (false, "cancelled / interrupted".to_owned()),
+        };
+        let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
+            name,
+            ok,
+            summary,
+        });
     }
 }
 

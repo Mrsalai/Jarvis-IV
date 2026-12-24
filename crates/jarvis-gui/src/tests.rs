@@ -526,3 +526,67 @@ fn cloud_tool_context_flags_desktop_inspection_tools() {
     assert!(describe_cloud_tool_context("find_element").is_some());
     assert!(describe_cloud_tool_context("mouse_click").is_none());
 }
+
+#[test]
+fn agy_stream_json_parser_handles_tool_activity_steps() {
+    use crate::agy_backend::{AgyStreamEvent, parse_agy_stream_line};
+
+    assert_eq!(
+        parse_agy_stream_line(
+            r#"{"event":"step_update","step_update":{"step_type":"tool_call","tool_name":"list_windows","state":"ACTIVE"}}"#
+        ),
+        Some(AgyStreamEvent::ToolActivity {
+            name: "list_windows".to_owned(),
+            state: "ACTIVE".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_agy_stream_line(
+            r#"{"event":"step_update","step_update":{"step_type":"tool_call","tool_name":"list_windows","state":"DONE"}}"#
+        ),
+        Some(AgyStreamEvent::ToolActivity {
+            name: "list_windows".to_owned(),
+            state: "DONE".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn hud_caption_tail_collapses_whitespace_and_keeps_latest_chars() {
+    use crate::floating_hud::format_hud_caption_tail;
+
+    assert_eq!(
+        format_hud_caption_tail("Hello   \n  world!", 40),
+        "Hello world!"
+    );
+    let long = format_hud_caption_tail("one two three four five six", 12);
+    assert!(long.starts_with('…'));
+    assert!(long.ends_with("five six"));
+    assert_eq!(long.chars().count(), 12);
+}
+
+#[test]
+fn safety_presets_apply_and_detect_round_trip() {
+    use crate::settings_io::SafetyPreset;
+
+    let home = PortableHome::at(temp_home("safety-presets"));
+    let mut cfg = JarvisGuiConfig::default_for(&home);
+
+    for preset in SafetyPreset::ALL {
+        preset.apply(&mut cfg);
+        assert_eq!(
+            SafetyPreset::detect(
+                cfg.policy.allow_risky_actions,
+                cfg.llm.confirm_cloud_uploads,
+            ),
+            Some(*preset)
+        );
+        assert_eq!(cfg.desktop.allow_risky_actions, cfg.policy.allow_risky_actions);
+    }
+
+    assert_eq!(
+        SafetyPreset::detect(true, true),
+        None,
+        "custom mixed combination should not falsely match a preset"
+    );
+}

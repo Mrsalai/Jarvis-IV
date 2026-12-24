@@ -23,6 +23,10 @@ pub enum AgyStreamEvent {
         conversation_id: String,
     },
     TextDelta(String),
+    ToolActivity {
+        name: String,
+        state: String,
+    },
     Result {
         conversation_id: Option<String>,
         status: String,
@@ -93,14 +97,28 @@ pub fn parse_agy_stream_line(line: &str) -> Option<AgyStreamEvent> {
         "step_update" => {
             let step = val.get("step_update")?;
             let step_type = step.get("step_type").and_then(Value::as_str)?;
-            if step_type != "agent_response" {
+            if step_type == "agent_response" {
+                let delta = step
+                    .get("text_delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                return Some(AgyStreamEvent::TextDelta(delta.to_owned()));
+            }
+            if step_type == "user_input" {
                 return None;
             }
-            let delta = step
-                .get("text_delta")
+            let name = step
+                .get("tool_name")
+                .or_else(|| step.get("name"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?;
-            Some(AgyStreamEvent::TextDelta(delta.to_owned()))
+                .unwrap_or(step_type)
+                .to_owned();
+            let state = step
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("ACTIVE")
+                .to_owned();
+            Some(AgyStreamEvent::ToolActivity { name, state })
         }
         "result" => {
             let result = val.get("result")?;
@@ -297,6 +315,20 @@ impl AgyBackend {
                             Some(AgyStreamEvent::TextDelta(delta)) => {
                                 emitted_any_delta = true;
                                 let _ = evt_tx.send(AgentEvent::TextDelta(delta));
+                            }
+                            Some(AgyStreamEvent::ToolActivity { name, state }) => {
+                                if state.eq_ignore_ascii_case("ACTIVE") {
+                                    let _ = evt_tx.send(AgentEvent::ToolStarted {
+                                        name,
+                                        args: String::new(),
+                                    });
+                                } else if state.eq_ignore_ascii_case("DONE") {
+                                    let _ = evt_tx.send(AgentEvent::ToolFinished {
+                                        name,
+                                        ok: true,
+                                        summary: "completed".to_owned(),
+                                    });
+                                }
                             }
                             Some(AgyStreamEvent::Result {
                                 conversation_id: cid,

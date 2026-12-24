@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, canvas, checkbox, column, container, mouse_area, pick_list, row, scrollable,
+    Space, button, checkbox, column, container, pick_list, row, scrollable,
     slider, text, text_input,
 };
 use iced::window::{self, Position};
@@ -23,7 +23,7 @@ use jarvis_voice::{
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 use crate::arc_reactor::{ReactorPhase, reactor_canvas};
 use crate::floating_hud::{
-    FloatingOrbCanvas, HudPlacement, ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH,
+    FloatingOrbCanvas, HudPlacement,
     configure_hud_window_native, hud_window_settings, load_hud_placement, save_hud_placement,
 };
 use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
@@ -152,6 +152,7 @@ pub enum Message {
     ToggleShowApiKey,
     ConnectLlmProvider,
     ConfirmCloudUploadsToggled(bool),
+    ApplySafetyPreset(crate::settings_io::SafetyPreset),
     ConfirmCloudPrompt { allow: bool, remember_session: bool },
     FetchModels,
     FetchedModels(Result<Vec<String>, String>),
@@ -275,6 +276,8 @@ pub struct JarvisGuiApp {
     hud_hovered: bool,
     hud_controls_pinned: bool,
     hud_status_text: String,
+    hud_user_text: String,
+    hud_ai_text: String,
     reactor_phase: ReactorPhase,
     reactor_angle: f32,
     reactor_pulse: f32,
@@ -428,6 +431,8 @@ impl JarvisGuiApp {
             hud_hovered: false,
             hud_controls_pinned: false,
             hud_status_text: "Say \"Hey Jarvis\"".to_owned(),
+            hud_user_text: String::new(),
+            hud_ai_text: String::new(),
             reactor_phase: ReactorPhase::Standby,
             reactor_angle: 0.0,
             reactor_pulse: 0.0,
@@ -665,12 +670,48 @@ impl JarvisGuiApp {
                 self.fetched_models.clear();
                 self.fetching_models = false;
             }
+            Message::ApplySafetyPreset(preset) => {
+                preset.apply(&mut self.config);
+                self.confirm_cloud_uploads = self.config.llm.confirm_cloud_uploads;
+                if !self.confirm_cloud_uploads {
+                    self.cloud_prompt_session_approved = true;
+                    if let Some((text, _, _)) = self.pending_cloud_prompt.take() {
+                        self.dispatch_user_message(text, "approved-cloud");
+                    }
+                } else {
+                    self.cloud_prompt_session_approved = false;
+                }
+                let _ = save_gui_config(&self.home, &self.config);
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::UpdatePolicy(self.config.policy.clone()));
+                    if self.connected_model.is_some() {
+                        agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                    }
+                }
+                self.push_log(format!(
+                    "[SAFETY] Applied safety preset: {} ({})",
+                    preset.label(),
+                    preset.description()
+                ));
+                self.status_banner = Some((
+                    true,
+                    format!("Safety preset set to {}.", preset.label()),
+                ));
+            }
             Message::ConfirmCloudUploadsToggled(enabled) => {
                 self.confirm_cloud_uploads = enabled;
                 self.config.llm.confirm_cloud_uploads = enabled;
                 if enabled {
                     self.cloud_prompt_session_approved = false;
+                    self.push_log("[CLOUD GUARD] Cloud upload confirmations ENABLED.");
+                } else {
+                    self.cloud_prompt_session_approved = true;
+                    self.push_log("[CLOUD GUARD] Allow all cloud uploads ENABLED — prompts and desktop context will send to cloud without confirmation.");
+                    if let Some((text, _, _)) = self.pending_cloud_prompt.take() {
+                        self.dispatch_user_message(text, "approved-cloud");
+                    }
                 }
+                let _ = save_gui_config(&self.home, &self.config);
                 if let Some(agent) = &self.agent_bridge
                     && self.connected_model.is_some()
                 {
@@ -686,10 +727,15 @@ impl JarvisGuiApp {
                     if allow {
                         if remember_session {
                             self.cloud_prompt_session_approved = true;
+                            self.push_log("[CLOUD GUARD] Allowed cloud prompts for this session.");
+                        } else {
+                            self.push_log("[CLOUD GUARD] Allowed single cloud prompt.");
                         }
-                        self.dispatch_user_message(text);
+                        self.dispatch_user_message(text, "approved-cloud");
                     } else {
-                        self.push_log("Cancelled cloud upload — prompt kept local.".to_owned());
+                        self.push_log(
+                            "[CLOUD GUARD] Cancelled cloud upload — prompt kept local.".to_owned(),
+                        );
                     }
                 }
             }
@@ -1092,7 +1138,7 @@ impl JarvisGuiApp {
                 if let Some(worker) = &self.voice_worker {
                     worker.send(VoiceCommand::StopSpeaking);
                     self.reactor_phase = ReactorPhase::Standby;
-                    self.push_log("Speech playback stopped.");
+                    self.push_log("[INTERRUPT] User stopped speech playback.");
                 }
             }
             Message::ToggleEmergencyStop => {
@@ -1106,7 +1152,7 @@ impl JarvisGuiApp {
                         worker.send(VoiceCommand::StopSpeaking);
                     }
                     self.reactor_phase = ReactorPhase::EmergencyStop;
-                    self.push_log("EMERGENCY STOP ENGAGED.");
+                    self.push_log("[EMERGENCY STOP] ENGAGED — active turn cancelled, speech stopped, desktop actions blocked.");
                     self.status_banner = Some((
                         false,
                         "Emergency stop engaged: desktop actions are blocked.".to_owned(),
@@ -1117,7 +1163,7 @@ impl JarvisGuiApp {
                         agent.send(AgentCommand::SetEmergencyStop(false));
                     }
                     self.reactor_phase = ReactorPhase::Standby;
-                    self.push_log("Emergency stop cleared.");
+                    self.push_log("[EMERGENCY STOP] CLEARED — normal operation resumed.");
                     self.status_banner = Some((true, "Emergency stop cleared.".to_owned()));
                 }
             }
@@ -1147,10 +1193,14 @@ impl JarvisGuiApp {
                 let text = self.prompt_input.trim().to_owned();
                 if !text.is_empty() {
                     self.prompt_input.clear();
-                    self.submit_user_message(text);
+                    self.submit_user_message(text, "typed");
                 }
             }
             Message::AnswerAsk(allow) => {
+                self.push_log(format!(
+                    "[APPROVAL] User {} action via UI.",
+                    if allow { "ALLOWED" } else { "DENIED" }
+                ));
                 self.pending_ask = None;
                 if let Some(agent) = &self.agent_bridge {
                     agent.send(AgentCommand::AnswerAsk(allow));
@@ -1178,19 +1228,18 @@ impl JarvisGuiApp {
     }
 
     fn view_hud(&self) -> Element<'_, Message> {
-        let orb = canvas::Canvas::new(FloatingOrbCanvas {
-            anim: self.orb_anim,
-            time: self.orb_time,
-            presence: self.hud_presence,
-            appearing: true,
-        })
-        .width(ORB_VIEWPORT_WIDTH)
-        .height(ORB_VIEWPORT_HEIGHT);
-
-        mouse_area(orb)
-            .on_press(Message::HudStartDrag)
-            .on_double_click(Message::OpenControlCenter)
-            .into()
+        crate::floating_hud::view_hud_with_caption(
+            FloatingOrbCanvas {
+                anim: self.orb_anim,
+                time: self.orb_time,
+                presence: self.hud_presence,
+                appearing: true,
+            },
+            &self.hud_user_text,
+            &self.hud_ai_text,
+            Message::HudStartDrag,
+            Message::OpenControlCenter,
+        )
     }
 
     /// Main Iced Control Center view.
@@ -1387,6 +1436,10 @@ impl JarvisGuiApp {
                                 allow: true,
                                 remember_session: true,
                             })
+                            .padding([6, 12])
+                            .style(ghost_button),
+                        button(text("Allow All Cloud").size(12))
+                            .on_press(Message::ConfirmCloudUploadsToggled(false))
                             .padding([6, 12])
                             .style(ghost_button),
                         button(text("Cancel").size(12))
@@ -2061,6 +2114,7 @@ impl JarvisGuiApp {
         let safety_card = container(
             column![
                 text("Safety & Permissions").size(15).color(CYAN_CORE),
+                self.view_safety_presets(),
                 checkbox(self.config.desktop.enabled)
                     .label("Allow desktop control")
                     .on_toggle(Message::DesktopEnabledToggled),
@@ -2286,10 +2340,11 @@ impl JarvisGuiApp {
             );
         }
 
+        card = card.push(self.view_safety_presets());
         card = card.push(
-            checkbox(self.confirm_cloud_uploads)
-                .label("Confirm before sending local context to cloud (prompts, screenshots, window/UI lists)")
-                .on_toggle(Message::ConfirmCloudUploadsToggled),
+            checkbox(!self.confirm_cloud_uploads)
+                .label("Allow all data to go to the cloud (skip cloud upload confirmations)")
+                .on_toggle(|allow_all| Message::ConfirmCloudUploadsToggled(!allow_all)),
         );
 
         if !preset.sample_models.is_empty() {
@@ -2631,6 +2686,7 @@ impl JarvisGuiApp {
     fn greet_wake(&mut self) {
         let reply = self.wake_greeter.next_reply();
         self.hud_status_text = truncate_label(reply, 22);
+        self.hud_ai_text = reply.to_owned();
         self.push_log(format!("J.A.R.V.I.S.: {reply}"));
         if let Some(worker) = &self.voice_worker {
             worker.send(VoiceCommand::Speak(reply.to_owned()));
@@ -2898,13 +2954,17 @@ impl JarvisGuiApp {
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
-                    self.push_log(format!("Barge-in: {label}"));
+                    self.push_log(format!(
+                        "[INTERRUPT] User interrupted J.A.R.V.I.S. (barge-in: {label}) — cancelled active turn & speech."
+                    ));
                     tasks.push(self.ensure_hud_open());
                 }
                 VoiceEvent::Utterance(text) => {
                     self.hud_last_activity = Instant::now();
                     if is_sleep_phrase(&text) {
-                        self.push_log(format!("Sleep word detected: {text}"));
+                        self.push_log(format!(
+                            "[INTERRUPT] Sleep phrase \"{text}\" — stopped active turn & speech."
+                        ));
                         self.speech_chunker = SentenceChunker::new(48);
                         self.streaming_reply_idx = None;
                         self.turn_reply_text.clear();
@@ -2926,13 +2986,17 @@ impl JarvisGuiApp {
                         && let Some(allow) = parse_voice_approval(&text)
                     {
                         self.pending_ask = None;
+                        self.push_log(format!(
+                            "[APPROVAL] User {} action by voice (\"{text}\").",
+                            if allow { "ALLOWED" } else { "DENIED" }
+                        ));
                         if let Some(agent) = &self.agent_bridge {
                             agent.send(AgentCommand::AnswerAsk(allow));
                         }
                         self.transcript.push(("You".to_owned(), text));
                         continue;
                     }
-                    self.submit_user_message(text);
+                    self.submit_user_message(text, "voice");
                 }
                 VoiceEvent::Speaking(speaking) => {
                     self.hud_last_activity = Instant::now();
@@ -2966,7 +3030,7 @@ impl JarvisGuiApp {
         Task::batch(tasks)
     }
 
-    fn submit_user_message(&mut self, text: String) {
+    fn submit_user_message(&mut self, text: String, source: &str) {
         let boundary = self.config.llm.boundary(self.connected_model.as_deref());
         if self.confirm_cloud_uploads
             && boundary == crate::settings_io::ExecutionBoundary::Cloud
@@ -2983,13 +3047,19 @@ impl JarvisGuiApp {
             } else {
                 format!("Prompt: \"{preview}\" + J.A.R.V.I.S. persona")
             };
+            self.push_log(format!(
+                "[CLOUD GUARD] Paused {source} prompt for approval -> {destination}: \"{preview}\""
+            ));
             self.pending_cloud_prompt = Some((text, destination, context_summary));
             return;
         }
-        self.dispatch_user_message(text);
+        self.dispatch_user_message(text, source);
     }
 
-    fn dispatch_user_message(&mut self, text: String) {
+    fn dispatch_user_message(&mut self, text: String, source: &str) {
+        self.push_log(format!("[PROMPT ({source})] {text}"));
+        self.hud_user_text = text.clone();
+        self.hud_ai_text.clear();
         self.transcript.push(("You".to_owned(), text.clone()));
         self.streaming_reply_idx = None;
         self.turn_reply_text.clear();
@@ -3021,6 +3091,7 @@ impl JarvisGuiApp {
                 AgentEvent::Status(msg) => self.push_log(msg),
                 AgentEvent::TextDelta(delta) => {
                     self.turn_reply_text.push_str(&delta);
+                    self.hud_ai_text.push_str(&delta);
                     if let Some(idx) = self.streaming_reply_idx
                         && let Some((_, buf)) = self.transcript.get_mut(idx)
                     {
@@ -3037,7 +3108,24 @@ impl JarvisGuiApp {
                         }
                     }
                 }
+                AgentEvent::ToolStarted { name, args } => {
+                    if args.is_empty() {
+                        self.push_log(format!("[TOOL CALL] {name}"));
+                    } else {
+                        self.push_log(format!("[TOOL CALL] {name} {args}"));
+                    }
+                }
+                AgentEvent::ToolFinished { name, ok, summary } => {
+                    let tag = if ok { "TOOL OK" } else { "TOOL BLOCKED/ERR" };
+                    self.push_log(format!("[{tag}] {name} -> {summary}"));
+                    self.audit_entries = desktop_control::recent_desktop_audit(20);
+                }
                 AgentEvent::TurnFinished => {
+                    let reply_trimmed = self.turn_reply_text.trim();
+                    if !reply_trimmed.is_empty() {
+                        let preview: String = reply_trimmed.chars().take(240).collect();
+                        self.push_log(format!("[BOT] {preview}"));
+                    }
                     let expect_reply = reply_expects_follow_up(&self.turn_reply_text);
                     self.turn_reply_text.clear();
                     if let Some(tail) = self.speech_chunker.flush()
@@ -3053,6 +3141,7 @@ impl JarvisGuiApp {
                     }
                 }
                 AgentEvent::AskPrompt { title, body } => {
+                    self.push_log(format!("[APPROVAL REQUESTED] {title}: {body}"));
                     self.pending_ask = Some((title.clone(), body));
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::Speak(format!(
@@ -3079,11 +3168,59 @@ impl JarvisGuiApp {
         }
     }
 
+    fn view_safety_presets(&self) -> Element<'_, Message> {
+        use crate::settings_io::SafetyPreset;
+
+        let active = SafetyPreset::detect(
+            self.config.policy.allow_risky_actions,
+            self.confirm_cloud_uploads,
+        );
+        let mut btn_row = row![].spacing(8).align_y(Alignment::Center);
+        for &preset in SafetyPreset::ALL {
+            let is_active = active == Some(preset);
+            btn_row = btn_row.push(
+                button(text(preset.label()).size(12))
+                    .on_press(Message::ApplySafetyPreset(preset))
+                    .padding([6, 12])
+                    .style(pill_tab_button(is_active)),
+            );
+        }
+        let desc = match active {
+            Some(preset) => preset.description(),
+            None => "Custom mix of safety settings — pick a preset above to apply.",
+        };
+        column![
+            text("Safety Preset").size(12).color(TEXT_MUTED),
+            btn_row,
+            text(desc).size(11).color(TEXT_MUTED),
+        ]
+        .spacing(6)
+        .into()
+    }
+
     fn push_log(&mut self, msg: impl Into<String>) {
-        self.logs.push(msg.into());
-        if self.logs.len() > 200 {
-            let excess = self.logs.len() - 200;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let h = (secs / 3600) % 24;
+        let m = (secs / 60) % 60;
+        let s = secs % 60;
+        let line = format!("[{h:02}:{m:02}:{s:02}] {}", msg.into());
+        self.logs.push(line.clone());
+        if self.logs.len() > 500 {
+            let excess = self.logs.len() - 500;
             self.logs.drain(..excess);
+        }
+        let log_dir = self.home.logs_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("jarvis_activity.log"))
+        {
+            let _ = writeln!(file, "{line}");
         }
     }
 }

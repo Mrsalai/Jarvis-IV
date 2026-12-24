@@ -252,6 +252,68 @@ pub enum ExecutionBoundary {
     Cloud,
 }
 
+/// High-level safety presets controlling cloud upload confirmations and risky PC actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyPreset {
+    /// Confirm both cloud uploads (prompts, screenshots, UI trees) and risky PC actions.
+    VerySafe,
+    /// Allow cloud uploads without confirmation, but still confirm risky/destructive PC actions.
+    LessSafe,
+    /// Full autonomy: no cloud upload confirmations and no risky-action gates (Emergency Stop still works).
+    CompleteTrust,
+}
+
+impl SafetyPreset {
+    pub const ALL: &[Self] = &[Self::VerySafe, Self::LessSafe, Self::CompleteTrust];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VerySafe => "Very Safe",
+            Self::LessSafe => "Less Safe",
+            Self::CompleteTrust => "Complete Trust",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::VerySafe => {
+                "Asks before sending prompts/screenshots/UI lists to cloud AND before risky PC actions."
+            }
+            Self::LessSafe => {
+                "Allows cloud uploads automatically, but still confirms risky/destructive PC actions."
+            }
+            Self::CompleteTrust => {
+                "Full autonomy: skips cloud upload & risky-action prompts (Emergency Stop still works)."
+            }
+        }
+    }
+
+    pub fn allow_risky_actions(self) -> bool {
+        matches!(self, Self::CompleteTrust)
+    }
+
+    pub fn confirm_cloud_uploads(self) -> bool {
+        matches!(self, Self::VerySafe)
+    }
+
+    pub fn detect(allow_risky_actions: bool, confirm_cloud_uploads: bool) -> Option<Self> {
+        match (allow_risky_actions, confirm_cloud_uploads) {
+            (false, true) => Some(Self::VerySafe),
+            (false, false) => Some(Self::LessSafe),
+            (true, false) => Some(Self::CompleteTrust),
+            (true, true) => None,
+        }
+    }
+
+    pub fn apply(self, cfg: &mut JarvisGuiConfig) {
+        let risky = self.allow_risky_actions();
+        let confirm_cloud = self.confirm_cloud_uploads();
+        cfg.policy.allow_risky_actions = risky;
+        cfg.desktop.allow_risky_actions = risky;
+        cfg.llm.confirm_cloud_uploads = confirm_cloud;
+    }
+}
+
 /// Returns true when `base_url` points to a loopback host (`localhost`, `127.0.0.1`, `::1`).
 pub fn is_loopback_base_url(base_url: &str) -> bool {
     let trimmed = base_url.trim();

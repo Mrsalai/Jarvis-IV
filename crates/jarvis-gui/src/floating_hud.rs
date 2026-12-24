@@ -8,9 +8,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::canvas::{self, Frame, Geometry, Program};
-use iced::widget::mouse_area;
+use iced::widget::{column, container, mouse_area, text};
 use iced::window::{self, Level, Position};
-use iced::{Color, Element, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, mouse, time};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Size,
+    Subscription, Task, Theme, mouse, time,
+};
 use jarvis_desktop::desktop_control;
 use jarvis_voice::worker::spawn_voice_worker;
 use jarvis_voice::{
@@ -30,8 +33,100 @@ use crate::wake_reply::{WakeGreeter, is_sleep_phrase};
 pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 /// Compact frameless viewport height (logical px), ~20% smaller than the original 180 px orb.
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
+/// Full frameless transparent HUD window width (orb centered above floating caption).
+pub const HUD_WINDOW_WIDTH: f32 = 340.0;
+/// Full frameless transparent HUD window height (orb + floating caption area below).
+pub const HUD_WINDOW_HEIGHT: f32 = 248.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
+
+/// Collapses whitespace/newlines and keeps the trailing `max_chars` so streaming
+/// replies stay readable inside the compact floating caption below the orb.
+pub fn format_hud_caption_tail(input: &str, max_chars: usize) -> String {
+    let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars || max_chars <= 1 {
+        return collapsed;
+    }
+    let skip = count - (max_chars - 1);
+    let mut out = String::with_capacity(max_chars + 3);
+    out.push('…');
+    for ch in collapsed.chars().skip(skip) {
+        out.push(ch);
+    }
+    out
+}
+
+/// Shared transparent floating orb + live caption layout used by both the main
+/// Control Center HUD window and the standalone `--hud` mode.
+pub fn view_hud_with_caption<'a, M: Clone + 'a>(
+    orb_canvas: FloatingOrbCanvas,
+    user_text: &'a str,
+    ai_text: &'a str,
+    on_drag: M,
+    on_double_click: M,
+) -> Element<'a, M> {
+    let alpha = orb_canvas.presence.clamp(0.0, 1.0);
+    let orb = canvas::Canvas::new(orb_canvas)
+        .width(ORB_VIEWPORT_WIDTH)
+        .height(ORB_VIEWPORT_HEIGHT);
+
+    let interactive_orb = mouse_area(orb)
+        .on_press(on_drag)
+        .on_double_click(on_double_click);
+
+    let mut content = column![interactive_orb]
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .width(Length::Fill);
+
+    let user_trimmed = user_text.trim();
+    let ai_trimmed = ai_text.trim();
+    if !user_trimmed.is_empty() || !ai_trimmed.is_empty() {
+        let mut lines = column![].spacing(3).width(Length::Fill);
+        if !user_trimmed.is_empty() {
+            lines = lines.push(
+                text(format!("You: {}", format_hud_caption_tail(user_trimmed, 100)))
+                    .size(11)
+                    .color(Color::from_rgba(0.75, 0.88, 0.96, alpha)),
+            );
+        }
+        if !ai_trimmed.is_empty() {
+            lines = lines.push(
+                text(format!(
+                    "J.A.R.V.I.S.: {}",
+                    format_hud_caption_tail(ai_trimmed, 160)
+                ))
+                .size(12)
+                .color(Color::from_rgba(0.92, 0.98, 1.0, alpha)),
+            );
+        }
+        let caption = container(lines)
+            .padding([8, 12])
+            .max_width(HUD_WINDOW_WIDTH - 16.0)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.03,
+                    0.07,
+                    0.13,
+                    0.82 * alpha,
+                ))),
+                border: Border {
+                    color: Color::from_rgba(0.18, 0.78, 1.0, 0.38 * alpha),
+                    width: 1.0,
+                    radius: 12.0.into(),
+                },
+                ..container::Style::default()
+            });
+        content = content.push(caption);
+    }
+
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+}
 
 /// Uniform 360-degree radial scale factor while listening or speaking.
 /// Every phase rests at the same baseline size (1.0) so the orb never changes
@@ -115,7 +210,7 @@ pub fn save_hud_placement(home: &PortableHome, placement: HudPlacement) -> Resul
 /// Builds the frameless, transparent, taskbar-free floating HUD window settings.
 pub fn hud_window_settings(position: Position, visible: bool) -> window::Settings {
     let mut settings = window::Settings {
-        size: Size::new(ORB_VIEWPORT_WIDTH, ORB_VIEWPORT_HEIGHT),
+        size: Size::new(HUD_WINDOW_WIDTH, HUD_WINDOW_HEIGHT),
         position,
         visible,
         decorations: false,
@@ -222,6 +317,8 @@ pub struct FloatingHudApp {
     controls_pinned: bool,
     emergency_stop: bool,
     status_text: String,
+    last_user_text: String,
+    last_ai_text: String,
     wake_greeter: WakeGreeter,
     last_position: Option<Point>,
 }
@@ -262,6 +359,8 @@ impl FloatingHudApp {
             controls_pinned: false,
             emergency_stop: desktop_control::emergency_stop_requested(),
             status_text,
+            last_user_text: String::new(),
+            last_ai_text: String::new(),
             wake_greeter: WakeGreeter::new(),
             last_position,
         };
@@ -444,19 +543,18 @@ impl FloatingHudApp {
     }
 
     pub fn view(&self) -> Element<'_, HudMessage> {
-        let orb = canvas::Canvas::new(FloatingOrbCanvas {
-            anim: self.anim,
-            time: self.time,
-            presence: self.presence,
-            appearing: true,
-        })
-        .width(ORB_VIEWPORT_WIDTH)
-        .height(ORB_VIEWPORT_HEIGHT);
-
-        mouse_area(orb)
-            .on_press(HudMessage::StartDrag)
-            .on_double_click(HudMessage::ListenNow)
-            .into()
+        view_hud_with_caption(
+            FloatingOrbCanvas {
+                anim: self.anim,
+                time: self.time,
+                presence: self.presence,
+                appearing: true,
+            },
+            &self.last_user_text,
+            &self.last_ai_text,
+            HudMessage::StartDrag,
+            HudMessage::ListenNow,
+        )
     }
 
     fn poll_voice_events(&mut self) -> Task<HudMessage> {
@@ -497,6 +595,8 @@ impl FloatingHudApp {
                 VoiceEvent::Sleep(_) => {
                     self.speech_chunker = SentenceChunker::new(48);
                     self.turn_reply_text.clear();
+                    self.last_user_text.clear();
+                    self.last_ai_text.clear();
                     self.pending_ask = None;
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
@@ -535,6 +635,8 @@ impl FloatingHudApp {
                     if is_sleep_phrase(&heard) {
                         self.speech_chunker = SentenceChunker::new(48);
                         self.turn_reply_text.clear();
+                        self.last_user_text.clear();
+                        self.last_ai_text.clear();
                         self.pending_ask = None;
                         if let Some(agent) = &self.agent_bridge {
                             agent.send(AgentCommand::StopTurn);
@@ -567,6 +669,8 @@ impl FloatingHudApp {
                     self.phase = ReactorPhase::Thinking;
                     self.speech_chunker = SentenceChunker::new(48);
                     self.turn_reply_text.clear();
+                    self.last_user_text = heard.clone();
+                    self.last_ai_text.clear();
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::SendMessage(heard.clone()));
                     }
@@ -608,6 +712,7 @@ impl FloatingHudApp {
     fn greet_wake(&mut self) {
         let reply = self.wake_greeter.next_reply();
         self.status_text = truncate_pill(reply, 24);
+        self.last_ai_text = reply.to_owned();
         if let Some(worker) = &self.voice_worker {
             worker.send(VoiceCommand::Speak(reply.to_owned()));
             worker.send(VoiceCommand::TurnFinished {
@@ -629,6 +734,7 @@ impl FloatingHudApp {
                 AgentEvent::Status(_) => {}
                 AgentEvent::TextDelta(delta) => {
                     self.turn_reply_text.push_str(&delta);
+                    self.last_ai_text.push_str(&delta);
                     if let Some(worker) = &self.voice_worker {
                         for sentence in self.speech_chunker.push(&delta) {
                             worker.send(VoiceCommand::Speak(sentence));
@@ -650,6 +756,10 @@ impl FloatingHudApp {
                         self.phase = ReactorPhase::Standby;
                     }
                 }
+                AgentEvent::ToolStarted { name, .. } => {
+                    self.status_text = truncate_pill(&format!("Running {name}..."), 24);
+                }
+                AgentEvent::ToolFinished { .. } => {}
                 AgentEvent::AskPrompt { title, .. } => {
                     self.pending_ask = Some(title.clone());
                     if let Some(worker) = &self.voice_worker {
