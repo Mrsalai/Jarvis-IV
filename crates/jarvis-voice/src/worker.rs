@@ -270,6 +270,7 @@ impl WakePromptController {
         };
     }
 
+    #[cfg(test)]
     pub(crate) fn arm_awaiting_transcript(&mut self) {
         self.state = WakePromptState::AwaitingTranscript;
     }
@@ -734,21 +735,6 @@ fn next_stt_job(hi: &Receiver<SttJob>, lo: &Receiver<SttJob>) -> Option<SttJob> 
     }
 }
 
-fn seed_recorder_pre_roll(recorder: &mut UtteranceRecorder, recent_audio: &VecDeque<f32>) {
-    let skip = recent_audio.len().saturating_sub(5_600);
-    let (a, b) = recent_audio.as_slices();
-    if skip < a.len() && b.is_empty() {
-        if let Some(slice) = a.get(skip..) {
-            recorder.seed_pre_roll(slice);
-        }
-    } else {
-        let buf: Vec<f32> = recent_audio.iter().skip(skip).copied().collect();
-        if !buf.is_empty() {
-            recorder.seed_pre_roll(&buf);
-        }
-    }
-}
-
 fn run_audio_loop(
     settings: JarvisVoiceSettings,
     paths: ModelPaths,
@@ -1201,20 +1187,13 @@ fn run_audio_loop(
                         if let Some(det) = wake_detector.as_mut() {
                             det.mark_triggered();
                         }
-                        let prior_audio = if standby_recorder.is_recording() {
-                            standby_recorder.current_audio().to_vec()
-                        } else {
-                            Vec::new()
-                        };
                         standby_recorder.reset();
                         standby_peeks_done = 0;
                         standby_visual_wake_emitted = false;
                         vad_buf.clear();
-                        if prior_audio.is_empty() {
-                            wake_prompt.arm_grace(now, wake_prompt_grace);
-                        } else {
-                            wake_prompt.arm_awaiting_transcript();
-                        }
+                        // Start fresh right after the wake phrase so "Hey Jarvis" itself
+                        // is never copied into `recorder`, transcribed, or sent to the AI.
+                        wake_prompt.arm_grace(now, wake_prompt_grace);
                         emit(&evt_tx, &wake, VoiceEvent::Wake { label, score_pct });
                         set_listen_state(
                             &mut state,
@@ -1225,13 +1204,9 @@ fn run_audio_loop(
                             &wake,
                         );
                         recorder.reset();
-                        if !prior_audio.is_empty() {
-                            recorder.seed_from_ongoing(&prior_audio);
-                        } else {
-                            seed_recorder_pre_roll(&mut recorder, &recent_audio);
-                            recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
-                            vad.reset_state();
-                        }
+                        listen_peeks_done = 0;
+                        recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                        vad.reset_state();
                         follow_up_deadline =
                             Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
                         arm_follow_up_after_speech = false;
@@ -2052,17 +2027,12 @@ fn run_audio_loop(
                 let score_pct = (event.score.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let now = Instant::now();
                 last_wake_at = Some(now);
-                let prior_audio = if !is_speaking && standby_recorder.is_recording() {
-                    standby_recorder.current_audio().to_vec()
-                } else {
-                    Vec::new()
-                };
                 standby_recorder.reset();
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
                 vad_buf.clear();
+                wake_prompt.arm_grace(now, wake_prompt_grace);
                 if is_speaking {
-                    wake_prompt.arm_grace(now, wake_prompt_grace);
                     tts_generation.fetch_add(1, Ordering::AcqRel);
                     player.stop();
                     last_speaking = false;
@@ -2080,11 +2050,6 @@ fn run_audio_loop(
                 } else {
                     // Visual-only wake: do not play a chime here so we never flip
                     // `player.is_speaking` or interrupt the user's speech mid-sentence.
-                    if prior_audio.is_empty() {
-                        wake_prompt.arm_grace(now, wake_prompt_grace);
-                    } else {
-                        wake_prompt.arm_awaiting_transcript();
-                    }
                     emit(
                         &evt_tx,
                         &wake,
@@ -2102,16 +2067,14 @@ fn run_audio_loop(
                     &evt_tx,
                     &wake,
                 );
+                // Always start `recorder` clean after the wake phrase so "Hey Jarvis"
+                // is never transcribed and sent to the AI as a user prompt.
                 recorder.reset();
-                if !prior_audio.is_empty() {
-                    recorder.seed_from_ongoing(&prior_audio);
-                } else {
-                    seed_recorder_pre_roll(&mut recorder, &recent_audio);
-                    vad_buf.clear();
-                    recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
-                    vad.reset_state();
-                    skip_samples_for_listen = true;
-                }
+                listen_peeks_done = 0;
+                vad_buf.clear();
+                recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                vad.reset_state();
+                skip_samples_for_listen = true;
                 follow_up_deadline =
                     Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
                 arm_follow_up_after_speech = false;

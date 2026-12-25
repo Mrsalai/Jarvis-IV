@@ -1,19 +1,16 @@
-# J.A.R.V.I.S. IV v0.5.4
+# J.A.R.V.I.S. IV v0.5.5
 
-Faster `"goodbye"` / sleep-phrase closing and unclipped floating HUD captions.
+Fixes the bug where saying `"Hey Jarvis"` caused the wake phrase itself to be transcribed and sent to the AI as a prompt.
 
 ## Highlights
 
-- **Faster `"goodbye"` Detection**
-  - Capped standby trailing silence (`standby_vad_cfg.silence_ms`) at `350 ms` (down from up to `700 ms`).
-  - Removed the wake-cooldown gate from `StandbyPeek` sleep-phrase checks so `"goodbye"` closes immediately even right after waking.
-  - Added early `ListenPeek` sleep-phrase checks while actively listening (on short utterances) so `"goodbye"` doesn't have to wait for the full 800 ms end-of-speech silence.
-- **Unclipped Floating HUD Captions**
-  - Enlarged the floating HUD window from `420 × 380` to **`460 × 460`**.
-  - Raised caption limits: `YOU` `84 → 180` chars and `J.A.R.V.I.S.` `160 → 320` chars.
-  - Switched the `YOU` bubble from a squeezed horizontal row to a stacked full-width card matching the `J.A.R.V.I.S.` readout.
+- **Clean Wake-to-Listen Handoff**
+  - Stopped copying standby `prior_audio` / `recent_audio` into the active `recorder` when `openWakeWord` or `SoftVerify` triggers, so `"Hey Jarvis"` is never sent to Whisper and forwarded to the AI on wake.
+  - Always arms the normal `wake_prompt` grace timer (`prompt_delay_ms`) and resets `recorder` / VAD cleanly right after the wake phrase.
+- **Fused Wake Phrase Matching**
+  - Added `"heyjarvis"` to `TARGET_PHRASES` so fused Whisper variants like `"Hejaris"` are also recognized and stripped cleanly if they appear in a transcript.
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.5.4-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.5.5-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).

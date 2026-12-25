@@ -40,6 +40,14 @@ fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
         Some(WakePhraseMatch::WakeOnly)
     );
     assert_eq!(
+        match_wake_phrase("Hejaris"),
+        Some(WakePhraseMatch::WakeOnly)
+    );
+    assert_eq!(
+        match_wake_phrase("Hejaris, what time is it"),
+        Some(WakePhraseMatch::WakeWithCommand("what time is it".to_owned()))
+    );
+    assert_eq!(
         match_wake_phrase("Jarvis open a notepad"),
         Some(WakePhraseMatch::WakeWithCommand("open a notepad".to_owned()))
     );

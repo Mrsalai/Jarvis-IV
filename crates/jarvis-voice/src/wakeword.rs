@@ -143,7 +143,7 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
     }
 
     // Check longer phrases first so multi-word wakes like "Hey Jarvis" take precedence over "Jarvis".
-    const TARGET_PHRASES: &[&[&str]] = &[&["hey", "jarvis"], &["jarvis"]];
+    const TARGET_PHRASES: &[&[&str]] = &[&["hey", "jarvis"], &["heyjarvis"], &["jarvis"]];
 
     for target_words in TARGET_PHRASES {
         let m = target_words.len();
