@@ -253,16 +253,9 @@ fn damp_rgb(cur: &mut [f32; 3], target: [f32; 3], k: f32) {
     }
 }
 
-fn dynamics_for_phase(phase: ReactorPhase, energy: f32) -> (f32, f32, f32) {
+fn dynamics_for_phase(_phase: ReactorPhase, energy: f32) -> (f32, f32, f32) {
     let e = energy.clamp(0.0, 1.0);
-    match phase {
-        ReactorPhase::Thinking => (1.85, 1.45, 0.85),
-        ReactorPhase::Speaking => (1.25, 1.15, 0.65 + e * 0.35),
-        ReactorPhase::Listening => (1.15, 1.05, 0.55 + e * 0.45),
-        ReactorPhase::Error | ReactorPhase::EmergencyStop => (1.55, 1.30, 0.75),
-        ReactorPhase::Muted => (0.28, 0.25, 0.12),
-        ReactorPhase::Standby => (0.55, 0.42, 0.30),
-    }
+    (0.85, 0.85, 0.55 + e * 0.25)
 }
 
 /// Continuously interpolated state for the floating holographic orb so phase switches
@@ -324,12 +317,8 @@ impl OrbAnimState {
     /// Advances the animation by `dt` seconds with current phase and mic/TTS levels.
     pub fn update(&mut self, dt: f32, phase: ReactorPhase, in_level: f32, out_level: f32) {
         let dt = dt.clamp(0.0, 0.1);
-        if phase != self.last_phase {
-            self.last_phase = phase;
-            self.transition_burst = 1.0;
-        } else {
-            self.transition_burst = (self.transition_burst - dt / 0.55).max(0.0);
-        }
+        self.last_phase = phase;
+        self.transition_burst = 0.0;
 
         // Fast-attack, smooth-release voice envelope shared between user mic and Jarvis TTS.
         let raw_voice = match phase {
@@ -341,15 +330,9 @@ impl OrbAnimState {
         let k_env = 1.0 - (-dt * env_rate).exp();
         self.voice_pulse += (raw_voice - self.voice_pulse) * k_env;
 
-        let target_energy = match phase {
-            ReactorPhase::Listening | ReactorPhase::Speaking => self.voice_pulse,
-            ReactorPhase::Thinking => 0.48,
-            ReactorPhase::Error | ReactorPhase::EmergencyStop => 0.40,
-            _ => 0.10,
-        };
+        let target_energy = self.voice_pulse;
         let k_smooth = 1.0 - (-dt * 7.5).exp();
-        let k_color = 1.0 - (-dt * 5.2).exp();
-        let k_scale = 1.0 - (-dt * 10.0).exp();
+        let k_color = 1.0 - (-dt * 2.8).exp();
 
         let pal = palette_for_phase(phase);
         damp_rgb(&mut self.primary, color_to_rgb_f32(pal.primary), k_color);
@@ -375,8 +358,8 @@ impl OrbAnimState {
         self.voice_active += (voice_target - self.voice_active) * k_smooth;
         self.thinking_active += (think_target - self.thinking_active) * k_smooth;
 
-        let target_scale = speaking_scale_factor(phase, self.voice_pulse);
-        self.orb_scale += (target_scale - self.orb_scale) * k_scale;
+        // Keep orb size constant across mode switches; only colors cross-fade.
+        self.orb_scale = 1.0;
 
         self.spin_phase = (self.spin_phase + dt * self.spin_mult) % (TAU * 1000.0);
         self.pulse_phase = (self.pulse_phase + dt * self.pulse_speed) % (TAU * 1000.0);
@@ -425,13 +408,11 @@ pub fn draw_floating_orb(
     let base_radius = width.min(height) * ORB_RADIUS_FRACTION;
     let max_radius = half * 0.82;
     let burst = anim.transition_burst.clamp(0.0, 1.0);
-    let kick = 1.0 + 0.045 * burst * (1.0 - burst) * 4.0;
     let bob = (time * 1.55).sin() * 1.15 * presence;
     let center = Point::new(width * 0.5, height * 0.5 + bob);
     let radius = (base_radius
         * orb_presence_radius_factor(presence, appearing)
-        * anim.orb_scale
-        * kick)
+        * anim.orb_scale)
         .min(max_radius);
     let (primary, secondary, hot_core) = anim.palette_colors();
     let hover_boost = if hovered { 1.18 } else { 1.0 };
@@ -487,82 +468,6 @@ pub fn draw_floating_orb(
                 (35.0 + depth * 95.0) * twinkle * (0.75 + burst * 0.5),
                 alpha,
             ),
-        );
-    }
-
-    // Open: ignition flash + expanding bloom ring as the orb materializes.
-    if appearing && presence < 0.995 {
-        let p = presence.clamp(0.0, 1.0);
-        let ring_r = (base_radius * (0.38 + 0.98 * p.powf(0.72))).min(half * 0.95);
-        let ring_a = (1.0 - p).powf(1.35) * 185.0 * (p * 5.0).clamp(0.0, 1.0);
-        frame.stroke(
-            &Path::circle(center, ring_r),
-            Stroke::default()
-                .with_color(with_alpha(hot_core, ring_a, alpha))
-                .with_width(1.3 + (1.0 - p) * 1.4),
-        );
-        frame.stroke(
-            &Path::circle(center, ring_r * 0.94),
-            Stroke::default()
-                .with_color(with_alpha(primary, ring_a * 0.55, alpha))
-                .with_width(0.8),
-        );
-        let flash = (1.0 - p).powf(2.2) * 105.0 * (p * 8.0).clamp(0.0, 1.0);
-        frame.fill(
-            &Path::circle(center, radius * 0.52),
-            with_alpha(hot_core, flash, alpha),
-        );
-    }
-
-    // Close: expanding dissolve ring while the core contracts and fades.
-    if !appearing && presence > 0.005 {
-        let p = presence.clamp(0.0, 1.0);
-        let q = 1.0 - p;
-        let ring_r = (base_radius * (0.98 + 0.36 * q.powf(0.75))).min(half * 0.95);
-        let ring_a = p.powf(1.25) * 155.0;
-        frame.stroke(
-            &Path::circle(center, ring_r),
-            Stroke::default()
-                .with_color(with_alpha(hot_core, ring_a, alpha))
-                .with_width(1.0 + p * 1.2),
-        );
-        frame.stroke(
-            &Path::circle(center, ring_r * 0.90),
-            Stroke::default()
-                .with_color(with_alpha(primary, ring_a * 0.55, alpha))
-                .with_width(0.8),
-        );
-    }
-
-    // Mode switch: counter-rotating sweep arcs synchronized with the phase burst.
-    if burst > 0.005 {
-        let e = 1.0 - burst;
-        let sweep_r = (radius * 1.30).min(half * 0.965);
-        let base_ang = anim.spin_phase * 1.05 + e * 2.4;
-        let arc_a = burst.powf(1.15) * 225.0;
-        draw_arc(
-            frame,
-            center,
-            sweep_r,
-            base_ang,
-            0.95,
-            2.4,
-            with_alpha(hot_core, arc_a, alpha),
-        );
-        draw_arc(
-            frame,
-            center,
-            sweep_r,
-            base_ang + PI,
-            0.95,
-            2.4,
-            with_alpha(primary, arc_a * 0.8, alpha),
-        );
-        frame.stroke(
-            &Path::circle(center, sweep_r),
-            Stroke::default()
-                .with_color(with_alpha(primary, arc_a * 0.35, alpha))
-                .with_width(0.9),
         );
     }
 
@@ -787,18 +692,6 @@ fn draw_matrix(
             );
         }
 
-        // Smooth mode-transition shockwave burst ring.
-        if burst > 0.005 {
-            let eased_burst = 1.0 - burst;
-            let ring_r = (radius * (0.45 + eased_burst * 0.72)).min(radius * 1.19);
-            let ring_a = burst.powf(1.3) * 210.0;
-            frame.stroke(
-                &Path::circle(center, ring_r),
-                Stroke::default()
-                    .with_color(with_alpha(pal.hot_core, ring_a, alpha))
-                    .with_width(1.2 + burst * 1.4),
-            );
-        }
     }
 
     if (e > 0.06 || voice_active > 0.08) && is_full {
