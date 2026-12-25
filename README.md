@@ -29,20 +29,22 @@ Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `m
 
 > **Built with AI — not a one-prompter.** This project was coded with AI, but getting J.A.R.V.I.S. IV to this point took sustained, iterative human-in-the-loop engineering: architecture design, real-world testing on Windows, debugging tricky native integrations (DirectComposition transparent HUD, WASAPI loopback AEC barge-in, wake-word/VAD/Whisper tuning, Win32 UI Automation, and safety policy hardening), and many rounds of refinement, bug fixing, and optimization.
 
+> **Hands-Free First.** In everyday use, J.A.R.V.I.S. runs quietly in your Windows system tray and is **primarily used hands-free with the `"Hey Jarvis"` / `"Jarvis"` wake word and the Floating Holographic Orb HUD** — the Control Center is just the optional companion panel for setup, tuning settings, reviewing logs/chat, or typing commands.
+
 ## Showcase
 
-### Control Center — Holographic Orb & Live Conversation
-<p align="center">
-  <img src="docs/images/control-center-home.png" alt="J.A.R.V.I.S. IV Control Center Home Dashboard" width="100%" />
-  <br />
-  <sub><em>Animated 3D holographic neural-matrix orb, one-click voice controls, live system vitals, local/cloud execution boundary indicator, and persistent conversation history.</em></sub>
-</p>
-
-### Floating Holographic Orb HUD
+### Floating Holographic Orb HUD *(Primary Everyday Interface)*
 <p align="center">
   <img src="docs/images/floating-orb-hud.png" alt="J.A.R.V.I.S. IV Floating Holographic Orb HUD in Standby and Active Voice modes" width="100%" />
   <br />
-  <sub><em>Frameless, transparent, always-on-top DirectComposition 3D Fibonacci neural-matrix orb — shifts dynamically across Standby, Listening, Thinking, and Speaking states with voice-reactive resonance and live captions.</em></sub>
+  <sub><em>Say <strong>"Hey Jarvis"</strong> or <strong>"Jarvis"</strong> anytime to summon the frameless, transparent, always-on-top DirectComposition 3D neural-matrix orb over any app — with voice-reactive resonance, live wrapped captions, and auto-hide when done.</em></sub>
+</p>
+
+### Control Center — Companion Dashboard & Settings
+<p align="center">
+  <img src="docs/images/control-center-home.png" alt="J.A.R.V.I.S. IV Control Center Home Dashboard" width="100%" />
+  <br />
+  <sub><em>Optional companion window for setup, voice/provider tuning, live system vitals, local/cloud execution boundary indicator, and persistent conversation history — featuring the same animated 3D holographic orb.</em></sub>
 </p>
 
 ### Voice Pipeline & AI Provider Controls
@@ -113,9 +115,11 @@ Everything runs from a single portable folder (`jarvis.exe`, `settings.toml`, `m
 - **Separate AI Cursor Mode**: Choose between sharing your cursor or displaying a dedicated cyan AI cursor that restores your real pointer after every action.
 - **Built-in Stdio MCP Server**: Run `jarvis.exe --mcp-desktop` to expose J.A.R.V.I.S.'s desktop automation tools to any MCP-compatible client.
 
-### Markdown Skills & Voice-First Persona
-- Drop `*.md` or `<name>/SKILL.md` files into `skills/` beside `jarvis.exe` to extend J.A.R.V.I.S.'s system prompt automatically (with live reload in Settings).
-- Toggle concise spoken-first J.A.R.V.I.S. persona or supply a custom system prompt override.
+### Conversational Memory, Skills & Persona
+- **In-session multi-turn memory**: Powered by `rig-memory` (`SessionStore` + `MemoryStore`), so J.A.R.V.I.S. remembers context across follow-up voice and text turns during your session.
+- **Persistent chat transcript**: Saves recent conversation history to `logs/chat_history.json` (up to the latest 100 entries) across restarts.
+- **Persistent Markdown skills**: Drop `*.md` or `<name>/SKILL.md` files into `skills/` beside `jarvis.exe` to extend J.A.R.V.I.S.'s system prompt automatically (with live reload in Settings).
+- **Voice-first persona**: Toggle the concise spoken-first J.A.R.V.I.S. persona or supply a custom system prompt override.
 
 ## Quick Start
 
