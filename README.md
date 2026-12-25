@@ -73,9 +73,9 @@ Drop plain Markdown files (`*.md` or `<name>/SKILL.md`) into the `skills/` folde
 
 ### Floating Holographic Orb HUD *(Your Everyday Interface)*
 <p align="center">
-  <img src="docs/images/floating-orb-hud.png" alt="J.A.R.V.I.S. IV Floating Holographic Orb HUD in Standby and Active Voice modes" width="100%" />
+  <img src="docs/images/floating-orb-hud.png" alt="J.A.R.V.I.S. IV Floating Holographic Orb HUD — 6-State Stark Color Palette" width="100%" />
   <br />
-  <sub><em>Say <strong>"Hey Jarvis"</strong> or <strong>"Jarvis"</strong> anytime to summon the frameless, transparent 3D orb over any app — with voice-reactive resonance, live wrapped captions, active tool status pill, inline approvals, and auto-hide when done.</em></sub>
+  <sub><em>Say <strong>"Hey Jarvis"</strong> or <strong>"Jarvis"</strong> anytime to summon the frameless, transparent 3D orb over any app — with smooth color cross-fades across all 6 states (Standby, Listening, Thinking, Speaking, Muted, Error), voice-reactive resonance, auto-fading captions, inline approvals, and auto-hide when done.</em></sub>
 </p>
 
 ### Control Center *(Optional Setup, Vitals & Chat Panel)*
