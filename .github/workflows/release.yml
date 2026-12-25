@@ -56,7 +56,7 @@ jobs:
           prompt_delay_ms = 550
 
           [jarvis_voice.stt]
-          repo_id = "openai/whisper-small.en"
+          repo_id = "distil-whisper/distil-medium.en"
           language = "en"
           compute_device = "auto"
           low_latency = false

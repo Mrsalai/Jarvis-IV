@@ -303,13 +303,16 @@ impl OrbAnimState {
     pub fn update(&mut self, dt: f32, phase: ReactorPhase, in_level: f32, out_level: f32) {
         let dt = dt.clamp(0.0, 0.1);
 
-        // Fast-attack, smooth-release voice envelope shared between user mic and Jarvis TTS.
+        // Fast-attack, crisp-release voice envelope shared between user mic and Jarvis TTS.
+        // Shapes normal speaking RMS levels into a wide, expressive breathing range.
         let raw_voice = match phase {
-            ReactorPhase::Speaking => out_level.clamp(0.0, 1.0),
-            ReactorPhase::Listening => in_level.clamp(0.0, 1.0).powf(0.75),
+            ReactorPhase::Speaking => (out_level.clamp(0.0, 1.0) * 2.5).clamp(0.0, 1.0).powf(0.65),
+            ReactorPhase::Listening => ((in_level.clamp(0.0, 1.0) - 0.012).max(0.0) * 3.4)
+                .clamp(0.0, 1.0)
+                .powf(0.65),
             _ => 0.0,
         };
-        let env_rate = if raw_voice > self.voice_pulse { 26.0 } else { 11.0 };
+        let env_rate = if raw_voice > self.voice_pulse { 32.0 } else { 13.0 };
         let k_env = 1.0 - (-dt * env_rate).exp();
         self.voice_pulse += (raw_voice - self.voice_pulse) * k_env;
 
@@ -393,20 +396,68 @@ pub fn draw_floating_orb(
     }
     let half = width.min(height) * 0.5;
     let base_radius = width.min(height) * ORB_RADIUS_FRACTION;
-    let max_radius = half * 0.82;
+    let max_radius = half * 0.90;
     let bob = (time * 1.55).sin() * 1.15 * presence;
     let center = Point::new(width * 0.5, height * 0.5 + bob);
-    let radius = (base_radius * orb_presence_radius_factor(presence, appearing)).min(max_radius);
+    // Subtle contraction during quiet pauses (~0.92x) and strong expansion on vocal peaks (~1.28x).
+    let speech_scale = 1.0 + anim.voice_active.clamp(0.0, 1.0) * (-0.08 + anim.voice_pulse.clamp(0.0, 1.0) * 0.36);
+    let presence_scale = orb_presence_radius_factor(presence, appearing);
+    let radius = (base_radius * presence_scale * speech_scale).clamp(1.0, max_radius);
     let (primary, secondary, hot_core) = anim.palette_colors();
     let hover_boost = if hovered { 1.18 } else { 1.0 };
+    let transition_swirl = if presence < 0.999 {
+        let rem = (1.0 - presence).powi(2);
+        if appearing { rem * 3.2 } else { -rem * 2.8 }
+    } else {
+        0.0
+    };
 
-    // Stark-style segmented orbital arcs framing the sphere.
-    let ring_r = (radius * 1.24).min(half * 0.955);
-    let spin = anim.spin_phase * 0.44 + time * 0.12;
+    // Pop-in shockwave ring & ignition core bloom.
+    if appearing && presence < 0.95 {
+        let ring_t = presence;
+        let wave_r = (base_radius * (0.25 + ring_t * 1.13)).min(half * 0.97);
+        let wave_a = (1.0 - ring_t).powf(1.5) * 195.0;
+        frame.stroke(
+            &Path::circle(center, wave_r),
+            Stroke::default()
+                .with_color(with_alpha(hot_core, wave_a, 1.0))
+                .with_width(2.6 * (1.0 - ring_t) + 0.6),
+        );
+        if presence < 0.48 {
+            let flash_t = 1.0 - presence / 0.48;
+            frame.fill(
+                &Path::circle(center, base_radius * (0.14 + (1.0 - flash_t) * 0.34)),
+                with_alpha(hot_core, flash_t * 210.0, 1.0),
+            );
+        }
+    } else if !appearing && presence < 0.85 {
+        // Pop-out implosion ring collapsing into the core.
+        let t = (presence / 0.85).clamp(0.0, 1.0);
+        let ring_r = (base_radius * (0.10 + t * 1.15)).min(half * 0.97);
+        let ring_a = (1.0 - t) * 175.0 * t.sqrt();
+        frame.stroke(
+            &Path::circle(center, ring_r),
+            Stroke::default()
+                .with_color(with_alpha(hot_core, ring_a, 1.0))
+                .with_width(2.2),
+        );
+        if (0.15..=0.35).contains(&presence) {
+            let mid = 1.0 - ((presence - 0.25).abs() / 0.10);
+            frame.fill(
+                &Path::circle(center, base_radius * (0.18 + mid * 0.14)),
+                with_alpha(hot_core, mid * 185.0, 1.0),
+            );
+        }
+    }
+
+    // Stark-style segmented orbital arcs framing the sphere (sweep open on pop-in).
+    let arc_open = if appearing { presence.sqrt() } else { 1.0 };
+    let ring_r = (radius * 1.24).min(half * 0.96);
+    let spin = anim.spin_phase * 0.44 + time * 0.12 + transition_swirl;
     for i in 0..3 {
         let start = spin * (1.0 + i as f32 * 0.23) + i as f32 * 2.094_395;
-        let sweep = 0.58 + 0.22 * (time * 1.15 + i as f32 * 1.7).sin().abs();
-        let ring_a = (42.0 + anim.energy * 58.0) * hover_boost;
+        let sweep = (0.58 + 0.22 * (time * 1.15 + i as f32 * 1.7).sin().abs()) * arc_open;
+        let ring_a = (42.0 + anim.energy * 68.0) * hover_boost;
         let arc_r = ring_r * (1.0 - i as f32 * 0.045);
         let arc_col = if i == 1 { secondary } else { primary };
         draw_arc(
@@ -434,8 +485,8 @@ pub fn draw_floating_orb(
         let seed = i as f32 * 0.618_034 + 0.37;
         let frac = (seed * 3.17).fract();
         let speed = 0.16 + frac * 0.28;
-        let ang = time * speed * 1.9 + seed * TAU;
-        let orbit_r = (radius * (1.10 + 0.16 * frac)).min(half * 0.94);
+        let ang = time * speed * 1.9 + seed * TAU + transition_swirl * 0.6;
+        let orbit_r = (radius * (1.10 + 0.16 * frac)).min(half * 0.95);
         let p = Point::new(
             center.x + ang.cos() * orbit_r,
             center.y + ang.sin() * orbit_r,
@@ -450,7 +501,16 @@ pub fn draw_floating_orb(
         );
     }
 
-    draw_matrix(frame, center, radius, time, anim, hovered, alpha);
+    draw_matrix(
+        frame,
+        center,
+        radius,
+        time,
+        anim,
+        hovered,
+        alpha,
+        transition_swirl,
+    );
 }
 
 fn draw_arc(
@@ -494,6 +554,7 @@ fn draw_matrix(
     anim: &OrbAnimState,
     hovered: bool,
     alpha: f32,
+    transition_swirl: f32,
 ) {
     let is_full = radius >= 34.0;
     let topo = if is_full {
@@ -504,7 +565,7 @@ fn draw_matrix(
     let pal = anim.palette();
     let e = anim.energy.clamp(0.0, 1.0);
     let activity = anim.activity;
-    let spin_phase = anim.spin_phase;
+    let spin_phase = anim.spin_phase + transition_swirl;
     let pulse_phase = anim.pulse_phase;
     let voice_active = anim.voice_active.clamp(0.0, 1.0);
     let voice_pulse = anim.voice_pulse.clamp(0.0, 1.0);
@@ -514,7 +575,7 @@ fn draw_matrix(
     let rot_z = (spin_phase * 0.17).cos() * 0.15;
     let fov = 3.2;
 
-    let speech_expand = voice_active * voice_pulse * 0.16;
+    let speech_expand = voice_active * voice_pulse * 0.24;
     let scan_y = (spin_phase * 1.15).sin() * 0.95;
 
     let outer_len = topo.outer_verts.len().min(MAX_OUTER_VERTS);
@@ -590,7 +651,7 @@ fn draw_matrix(
 
     // Layer 3: Three tilted 3D orbital HUD gyro rings (full LOD).
     if is_full {
-        let gyro_scale = 1.0 + speech_expand * 0.55;
+        let gyro_scale = 1.0 + speech_expand * 0.80;
         draw_gyro_ring(
             frame,
             center,
@@ -639,7 +700,7 @@ fn draw_matrix(
     }
 
     // Layer 4: Inner molten plasma core, holographic star flare & counter-rotating icosahedron.
-    let core_pulse = 0.92 + 0.08 * (time * 3.8).sin() + e * 0.34;
+    let core_pulse = 0.90 + 0.08 * (time * 3.8).sin() + e * 0.44;
     frame.stroke(
         &Path::circle(center, radius * 0.34 * core_pulse),
         Stroke::default()
@@ -915,7 +976,7 @@ fn draw_matrix(
 
         let bars = 48usize;
         let inner_r = radius * 1.03;
-        let max_bar_r = radius * 1.195;
+        let max_bar_r = radius * 1.24;
         for i in 0..bars {
             let frac = i as f32 / bars as f32;
             let angle = frac * TAU + spin_phase * 0.14;
@@ -923,8 +984,8 @@ fn draw_matrix(
                 + (frac * TAU * 13.0 + time * 5.2).sin().abs() * 0.45;
             let harmonic_wave = (frac * TAU * 9.0 + time * 2.9).cos().abs();
             let wave = primary_wave * 0.72 + harmonic_wave * 0.28;
-            let bar_len = radius * (0.020 + wave * (0.028 + e * 0.115));
-            let r_in = (inner_r - wave * e * radius * 0.015).max(radius * 0.99);
+            let bar_len = radius * (0.020 + wave * (0.032 + e * 0.175));
+            let r_in = (inner_r - wave * e * radius * 0.022).max(radius * 0.98);
             let r_out = (inner_r + bar_len).min(max_bar_r);
             let (s, c) = angle.sin_cos();
             let p0 = Point::new(center.x + c * r_in, center.y + s * r_in);

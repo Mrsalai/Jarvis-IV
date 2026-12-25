@@ -59,6 +59,7 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     cfg.policy.app_denylist = vec!["regedit".to_owned()];
     cfg.desktop.screenshot_max_width = 1280;
     cfg.desktop.cursor_mode = jarvis_desktop::CursorMode::Separate;
+    cfg.desktop.interrupt_keybind = "F12".to_owned();
     cfg.persona.voice_concise = false;
     cfg.hud.auto_hide_seconds = 25;
 
@@ -76,6 +77,7 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     assert!(loaded.policy.allow_risky_actions);
     assert_eq!(loaded.desktop.screenshot_max_width, 1280);
     assert_eq!(loaded.desktop.cursor_mode, jarvis_desktop::CursorMode::Separate);
+    assert_eq!(loaded.desktop.interrupt_keybind, "F12");
     assert!(!loaded.persona.voice_concise);
     assert_eq!(loaded.hud.auto_hide_seconds, 25);
 }
@@ -110,7 +112,10 @@ fn model_health_detects_missing_and_present_models() {
 
     let oww = dir.path().join("openwakeword");
     let vad = dir.path().join("vad");
-    let whisper = dir.path().join("whisper").join("openai__whisper-small.en");
+    let whisper = dir
+        .path()
+        .join("whisper")
+        .join(jarvis_voice::whisper_slug(&settings.stt.repo_id));
     let whisper_onnx = whisper.join("onnx");
     let piper = dir.path().join("piper");
     for folder in [&oww, &vad, &whisper, &whisper_onnx, &piper] {

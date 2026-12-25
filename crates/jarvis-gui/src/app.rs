@@ -385,6 +385,7 @@ pub enum Message {
     TtsVolumeChanged(f32),
     DesktopEnabledToggled(bool),
     CursorModeSelected(CursorMode),
+    InterruptKeybindChanged(String),
     VoiceConciseToggled(bool),
     AllowRiskyToggled(bool),
     ScreenshotWidthChanged(f32),
@@ -534,6 +535,7 @@ pub struct JarvisGuiApp {
     app_allowlist_text: String,
     app_denylist_text: String,
     url_denylist_text: String,
+    interrupt_keybind_text: String,
     custom_prompt_text: String,
     wake_greeter: WakeGreeter,
 }
@@ -545,6 +547,7 @@ impl JarvisGuiApp {
         jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
         let config = load_gui_config(&home);
         jarvis_desktop::set_cursor_mode(config.desktop.cursor_mode);
+        jarvis_desktop::set_interrupt_keybind(&config.desktop.interrupt_keybind);
         let configured = is_jarvis_configured(&home);
         let resolved_models = config.voice.resolve_models_dir(Some(home.root()));
         let model_health = ModelHealth::inspect(&resolved_models, &config.voice);
@@ -565,6 +568,7 @@ impl JarvisGuiApp {
         let app_allowlist_text = format_csv_list(&config.policy.app_allowlist);
         let app_denylist_text = format_csv_list(&config.policy.app_denylist);
         let url_denylist_text = format_csv_list(&config.desktop.url_denylist);
+        let interrupt_keybind_text = config.desktop.interrupt_keybind.clone();
         let custom_prompt_text = config.persona.system_prompt.clone().unwrap_or_default();
         let llm_provider = config.llm.normalized_provider();
         let llm_model_text = config.llm.model.clone();
@@ -727,6 +731,7 @@ impl JarvisGuiApp {
             app_allowlist_text,
             app_denylist_text,
             url_denylist_text,
+            interrupt_keybind_text,
             custom_prompt_text,
             wake_greeter: WakeGreeter::new(),
         };
@@ -794,14 +799,14 @@ impl JarvisGuiApp {
                                 tasks.push(window::set_mode(id, window::Mode::Hidden));
                             }
                         } else {
-                            self.hud_presence = (self.hud_presence - dt / 0.18).max(0.0);
+                            self.hud_presence = (self.hud_presence - dt / 0.24).max(0.0);
                             if self.hud_presence <= 0.001 {
                                 self.hud_presence = 0.0;
                                 self.hud_hide_after_clear_frame = true;
                             }
                         }
                     } else {
-                        self.hud_presence = (self.hud_presence + dt / 0.22).min(1.0);
+                        self.hud_presence = (self.hud_presence + dt / 0.34).min(1.0);
                         if now.duration_since(self.last_topmost_refresh) >= Duration::from_secs(1)
                             && let Some(raw_id) = self.hud_raw_id
                         {
@@ -1538,6 +1543,17 @@ impl JarvisGuiApp {
                     cursor_mode_label(mode)
                 ));
             }
+            Message::InterruptKeybindChanged(val) => {
+                self.interrupt_keybind_text = val.clone();
+                let trimmed = val.trim();
+                if trimmed.is_empty() || desktop_control::parse_key_combo(trimmed).is_ok() {
+                    self.config.desktop.interrupt_keybind = trimmed.to_owned();
+                    desktop_control::set_interrupt_keybind(trimmed);
+                    if let Some(agent) = &self.agent_bridge {
+                        agent.send(AgentCommand::UpdateDesktop(self.config.desktop.clone()));
+                    }
+                }
+            }
             Message::VoiceConciseToggled(enabled) => {
                 self.config.persona.voice_concise = enabled;
             }
@@ -1570,6 +1586,11 @@ impl JarvisGuiApp {
             Message::UrlDenylistChanged(val) => {
                 self.url_denylist_text = val;
                 self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
+        let kb_trimmed = self.interrupt_keybind_text.trim();
+        if kb_trimmed.is_empty() || desktop_control::parse_key_combo(kb_trimmed).is_ok() {
+            self.config.desktop.interrupt_keybind = kb_trimmed.to_owned();
+            desktop_control::set_interrupt_keybind(kb_trimmed);
+        }
             }
             Message::CustomPromptChanged(val) => {
                 self.custom_prompt_text = val.clone();
@@ -2181,7 +2202,7 @@ impl JarvisGuiApp {
                 ReactorPhase::Thinking => "Working on your request…",
                 ReactorPhase::Speaking => "Speaking reply… say \"Jarvis\" to interrupt.",
                 ReactorPhase::Paused => {
-                    "Paused — say \"Resume\" or \"Continue\" to keep going (mouse moved / Alt+Tab)."
+                    "Paused — say \"Resume\" or \"Continue\" to keep going."
                 }
                 ReactorPhase::Error => "Check the banner or Activity Logs for details.",
                 ReactorPhase::Muted => "Microphone is muted. Click Unmute Mic to listen.",
@@ -2847,6 +2868,53 @@ impl JarvisGuiApp {
                     .width(Length::Fill),
                 ]
                 .spacing(5),
+                {
+                    let trimmed_kb = self.interrupt_keybind_text.trim();
+                    let (hint_text, hint_color) = if trimmed_kb.is_empty() {
+                        (
+                            "Disabled — no keybind pauses desktop actions",
+                            TEXT_MUTED,
+                        )
+                    } else if desktop_control::parse_key_combo(trimmed_kb).is_err() {
+                        (
+                            "Invalid keybind (try Escape, F12, Pause, or Ctrl+Shift+Esc)",
+                            AMBER,
+                        )
+                    } else {
+                        (
+                            "Press this keybind anytime while J.A.R.V.I.S. is controlling your PC to pause.",
+                            TEXT_MUTED,
+                        )
+                    };
+                    let mut quick_row = row![].spacing(6).align_y(Alignment::Center);
+                    for &preset_kb in &["Escape", "F12", "Pause", "Ctrl+Shift+Esc"] {
+                        let is_active = trimmed_kb.eq_ignore_ascii_case(preset_kb);
+                        quick_row = quick_row.push(
+                            button(text(preset_kb).size(11))
+                                .on_press(Message::InterruptKeybindChanged(preset_kb.to_owned()))
+                                .padding([4, 10])
+                                .style(if is_active {
+                                    primary_button
+                                } else {
+                                    ghost_button
+                                }),
+                        );
+                    }
+                    column![
+                        text("Desktop Interrupt Keybind (pauses AI actions)")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                        text_input(
+                            "Escape, F12, Pause, Ctrl+Shift+Esc...",
+                            &self.interrupt_keybind_text,
+                        )
+                        .on_input(Message::InterruptKeybindChanged)
+                        .padding(8),
+                        quick_row,
+                        text(hint_text).size(11).color(hint_color),
+                    ]
+                    .spacing(5)
+                },
                 checkbox(self.config.policy.allow_risky_actions)
                     .label("Skip confirmation for risky actions")
                     .on_toggle(Message::AllowRiskyToggled),
@@ -3893,6 +3961,11 @@ impl JarvisGuiApp {
         self.config.policy.app_denylist = deny.clone();
         self.config.desktop.app_denylist = deny;
         self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
+        let kb_trimmed = self.interrupt_keybind_text.trim();
+        if kb_trimmed.is_empty() || desktop_control::parse_key_combo(kb_trimmed).is_ok() {
+            self.config.desktop.interrupt_keybind = kb_trimmed.to_owned();
+            desktop_control::set_interrupt_keybind(kb_trimmed);
+        }
 
         let prompt_trimmed = self.custom_prompt_text.trim();
         self.config.persona.system_prompt = if prompt_trimmed.is_empty() {

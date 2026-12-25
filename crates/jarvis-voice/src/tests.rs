@@ -242,7 +242,11 @@ fn whisper_slug_and_onnx_repo_mapping() {
     );
     assert_eq!(
         whisper_onnx_repo("distil-whisper/distil-small.en").as_deref(),
-        Some("onnx-community/distil-small.en")
+        Some("distil-whisper/distil-small.en")
+    );
+    assert_eq!(
+        whisper_onnx_repo("distil-whisper/distil-medium.en").as_deref(),
+        Some("distil-whisper/distil-medium.en")
     );
     assert_eq!(
         whisper_onnx_repo("onnx-community/whisper-base.en").as_deref(),

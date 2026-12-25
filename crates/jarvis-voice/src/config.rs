@@ -192,7 +192,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
-            repo_id: "openai/whisper-small.en".to_owned(),
+            repo_id: "distil-whisper/distil-medium.en".to_owned(),
             language: "en".to_owned(),
             compute_device: SttComputeDevice::Auto,
             low_latency: false,

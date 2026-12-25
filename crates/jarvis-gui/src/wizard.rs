@@ -96,10 +96,11 @@ pub const TTS_VOICES: &[&str] = &[
 
 /// Supported Whisper STT models downloadable from Hugging Face.
 pub const WHISPER_MODELS: &[&str] = &[
+    "distil-whisper/distil-medium.en",
     "openai/whisper-small.en",
+    "distil-whisper/distil-small.en",
     "openai/whisper-base.en",
     "openai/whisper-tiny.en",
-    "distil-whisper/distil-small.en",
 ];
 
 /// Cursor mode options shown in pick lists.

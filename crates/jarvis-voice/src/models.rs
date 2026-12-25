@@ -135,12 +135,8 @@ pub fn whisper_onnx_repo(repo_id: &str) -> Option<String> {
     {
         return Some(format!("onnx-community/whisper-{model_name}"));
     }
-    if let Some(model_name) = trimmed.strip_prefix("distil-whisper/distil-")
-        && !model_name.is_empty()
-    {
-        return Some(format!("onnx-community/distil-{model_name}"));
-    }
-    if trimmed.starts_with("onnx-community/whisper-")
+    if trimmed.starts_with("distil-whisper/distil-")
+        || trimmed.starts_with("onnx-community/whisper-")
         || trimmed.starts_with("onnx-community/distil-")
     {
         return Some(trimmed.to_owned());
@@ -160,7 +156,7 @@ pub fn build_download_specs(
     let kokoro_dir = models_dir.join("kokoro");
     let repo = settings.stt.repo_id.trim();
     let whisper_repo = if repo.is_empty() {
-        "openai/whisper-small.en"
+        "distil-whisper/distil-medium.en"
     } else {
         repo
     };

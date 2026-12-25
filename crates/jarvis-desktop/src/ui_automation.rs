@@ -567,7 +567,6 @@ mod windows_impl {
     }
 
     fn perform_click(element: &IUIAutomationElement, info: &UiElement) -> Result<String> {
-        crate::desktop_control::suppress_foreground_watch(600);
         unsafe {
             if let Ok(invoke) =
                 element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -607,7 +606,6 @@ mod windows_impl {
     /// UI Automation patterns (Invoke / Select / Toggle / Expand) without moving the
     /// user's physical mouse cursor. Returns `Ok(true)` if activated cursor-free.
     pub fn click_at_point_cursor_free(x: i32, y: i32) -> Result<bool> {
-        crate::desktop_control::suppress_foreground_watch(600);
         let session = UiaSession::open()?;
         let element = match unsafe { session.api.ElementFromPoint(POINT { x, y }) } {
             Ok(el) => el,
@@ -714,7 +712,6 @@ mod windows_impl {
         }
         let char_count = text.chars().count();
         let value = BSTR::from(text);
-        crate::desktop_control::suppress_foreground_watch(600);
         unsafe {
             if let Ok(pattern) = target
                 .element

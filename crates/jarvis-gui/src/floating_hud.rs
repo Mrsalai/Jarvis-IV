@@ -348,14 +348,24 @@ pub fn orb_reveal_alpha(presence: f32) -> f32 {
     1.0 - (1.0 - p).powf(2.2)
 }
 
-/// Scale curve for the orb presence transition: smooth ease-out on open and gentle shrink on close.
+/// Scale curve for the orb presence transition:
+/// - Pop-in (`appearing == true`): elastic holographic bloom from a compact core (0.18),
+///   overshooting gently past 1.0 (~1.12) before settling cleanly at 1.0.
+/// - Pop-out (`appearing == false`): brief anticipation swell (~1.06 near 0.85) followed
+///   by a snappy cubic implosion down to a pinpoint (0.08).
 pub fn orb_presence_radius_factor(presence: f32, appearing: bool) -> f32 {
     let p = presence.clamp(0.0, 1.0);
     if appearing {
-        let eased = 1.0 - (1.0 - p).powi(3);
-        0.68 + 0.32 * eased
+        const C1: f32 = 1.95;
+        const C3: f32 = C1 + 1.0;
+        let eased = 1.0 + C3 * (p - 1.0).powi(3) + C1 * (p - 1.0).powi(2);
+        0.18 + 0.82 * eased
+    } else if p >= 0.80 {
+        let t = (1.0 - p) / 0.20;
+        1.0 + 0.06 * (t * std::f32::consts::PI).sin()
     } else {
-        0.72 + 0.28 * p.powf(1.4)
+        let t = p / 0.80;
+        0.08 + 0.92 * t.powf(1.3)
     }
 }
 

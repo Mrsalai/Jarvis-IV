@@ -34,6 +34,9 @@ pub struct DesktopControlConfig {
     pub allow_risky_actions: bool,
     /// Whether AI mouse actions share the user's cursor or use a separate AI cursor.
     pub cursor_mode: CursorMode,
+    /// Key or `+`-separated shortcut that pauses active desktop actions (e.g. `"Escape"`, `"F12"`, `"Pause"`).
+    /// Empty string disables the keybind.
+    pub interrupt_keybind: String,
     /// If non-empty, only matching application/window names may be launched or targeted.
     pub app_allowlist: Vec<String>,
     /// Applications/windows that may never be launched or targeted.
@@ -52,6 +55,7 @@ impl Default for DesktopControlConfig {
             listen_seconds: 12,
             allow_risky_actions: false,
             cursor_mode: CursorMode::Shared,
+            interrupt_keybind: "Escape".to_owned(),
             app_allowlist: Vec::new(),
             app_denylist: Vec::new(),
             url_allowlist: Vec::new(),
