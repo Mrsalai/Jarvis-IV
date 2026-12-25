@@ -670,6 +670,10 @@ enum SttJob {
         audio: Vec<f32>,
         epoch: u64,
     },
+    ListenPeek {
+        clip: Vec<f32>,
+        epoch: u64,
+    },
     ListenUtterance {
         audio: Vec<f32>,
         was_awaiting_wake_prompt: bool,
@@ -698,6 +702,10 @@ enum SttResult {
         epoch: u64,
     },
     BargeInFinal {
+        text: String,
+        epoch: u64,
+    },
+    ListenPeek {
         text: String,
         epoch: u64,
     },
@@ -892,6 +900,24 @@ fn run_audio_loop(
                             }
                         }
                     }
+                    SttJob::ListenPeek { clip, epoch } => {
+                        if epoch == wake_epoch_t.load(Ordering::Acquire) && stt_hi_rx.is_empty() {
+                            peek_cancel_t.store(false, Ordering::Release);
+                            if let Ok(raw) =
+                                engine.transcribe_cancellable(&clip, Some(&peek_cancel_t))
+                                && !peek_cancel_t.load(Ordering::Acquire)
+                                && epoch == wake_epoch_t.load(Ordering::Acquire)
+                            {
+                                let text = raw.trim();
+                                if !text.is_empty() {
+                                    let _ = stt_res_tx.send(SttResult::ListenPeek {
+                                        text: text.to_owned(),
+                                        epoch,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     SttJob::StandbyFinal {
                         audio,
                         already_woke_visually,
@@ -1022,9 +1048,7 @@ fn run_audio_loop(
     let wake_prompt_grace =
         Duration::from_millis(settings.wake_word.prompt_delay_ms.clamp(200, 1500));
     let mut standby_vad_cfg = vad_cfg.clone();
-    standby_vad_cfg.silence_ms = vad_cfg
-        .silence_ms
-        .min(settings.wake_word.prompt_delay_ms.clamp(350, 700));
+    standby_vad_cfg.silence_ms = vad_cfg.silence_ms.min(350);
     standby_vad_cfg.min_speech_ms = vad_cfg.min_speech_ms.min(180);
     standby_vad_cfg.pre_roll_ms = vad_cfg.pre_roll_ms.max(300);
     standby_vad_cfg.max_utterance_secs = vad_cfg.max_utterance_secs.min(12);
@@ -1040,10 +1064,12 @@ fn run_audio_loop(
     let mut standby_recorder = UtteranceRecorder::new(&standby_vad_cfg);
     let mut barge_in_recorder = UtteranceRecorder::new(&barge_in_vad_cfg);
     let standby_pre_roll_samples = ((standby_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
+    let listen_pre_roll_samples = ((vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
     let barge_in_pre_roll_samples =
         ((barge_in_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
     let mut standby_peeks_done: u8 = 0;
     let mut standby_visual_wake_emitted = false;
+    let mut listen_peeks_done: u8 = 0;
     let mut barge_in_peeks_done: u8 = 0;
     let mut wake_prompt = WakePromptController::new();
     let mut last_wake_at: Option<Instant> = None;
@@ -1231,12 +1257,16 @@ fn run_audio_loop(
                         standby_peeks_done = 0;
                         standby_visual_wake_emitted = false;
                         recorder.reset();
+                        listen_peeks_done = 0;
                         wake_prompt.cancel();
                         vad.reset_state();
                         emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
                         continue;
                     }
-                    if let Some(peek_match) = match_wake_phrase(text) {
+                    let cooldown_ok = last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
+                    if cooldown_ok
+                        && let Some(peek_match) = match_wake_phrase(text)
+                    {
                         let is_sleep = matches!(
                             &peek_match,
                             WakePhraseMatch::WakeWithCommand(cmd) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
@@ -1252,6 +1282,36 @@ fn run_audio_loop(
                                 },
                             );
                         }
+                    }
+                }
+                SttResult::ListenPeek { text, epoch } => {
+                    if epoch != wake_epoch.load(Ordering::Acquire)
+                        || state != ListenState::Listening
+                    {
+                        continue;
+                    }
+                    let text = text.trim();
+                    if is_sleep_phrase_with_threshold(text, goodbye_threshold) {
+                        peek_cancel.store(true, Ordering::Release);
+                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
+                        wake_buf.clear();
+                        vad_buf.clear();
+                        recorder.reset();
+                        listen_peeks_done = 0;
+                        wake_prompt.cancel();
+                        vad.reset_state();
+                        set_listen_state(
+                            &mut state,
+                            &mut last_listening_emitted,
+                            &listening_flag,
+                            ListenState::Standby,
+                            &evt_tx,
+                            &wake,
+                        );
+                        emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
                     }
                 }
                 SttResult::StandbyFinal {
@@ -2165,13 +2225,9 @@ fn run_audio_loop(
                                 let partial = standby_recorder.current_audio();
                                 if partial.len() >= target {
                                     standby_peeks_done = standby_peeks_done.saturating_add(1);
-                                    let cooldown_ok =
-                                        last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
                                     let peek_start = partial.len().saturating_sub(40_000);
                                     let peek_slice = partial.get(peek_start..).unwrap_or(partial);
-                                    if cooldown_ok
-                                        && crate::audio::rms_level(peek_slice) >= 0.001
-                                    {
+                                    if crate::audio::rms_level(peek_slice) >= 0.001 {
                                         let _ = stt_lo_tx.send(SttJob::StandbyPeek {
                                             clip: peek_slice.to_vec(),
                                             epoch: wake_epoch.load(Ordering::Acquire),
@@ -2220,8 +2276,28 @@ fn run_audio_loop(
                 min_speech_samples,
             );
             match event {
-                None => {}
+                None => {
+                    if !recorder.is_recording() {
+                        listen_peeks_done = 0;
+                    } else if listen_peeks_done < 4 && !stt_busy.load(Ordering::Acquire) {
+                        let target = listen_pre_roll_samples
+                            + 6_400
+                            + usize::from(listen_peeks_done) * 5_600;
+                        let max_len = listen_pre_roll_samples + 32_000;
+                        let partial = recorder.current_audio();
+                        if partial.len() >= target && partial.len() <= max_len {
+                            listen_peeks_done = listen_peeks_done.saturating_add(1);
+                            if crate::audio::rms_level(partial) >= 0.001 {
+                                let _ = stt_lo_tx.send(SttJob::ListenPeek {
+                                    clip: partial.to_vec(),
+                                    epoch: wake_epoch.load(Ordering::Acquire),
+                                });
+                            }
+                        }
+                    }
+                }
                 Some(UtteranceEvent::TimedOutNoSpeech) => {
+                    listen_peeks_done = 0;
                     wake_prompt.cancel();
                     set_listen_state(
                         &mut state,
@@ -2237,6 +2313,7 @@ fn run_audio_loop(
                     break;
                 }
                 Some(UtteranceEvent::Completed(audio)) => {
+                    listen_peeks_done = 0;
                     let was_awaiting_wake_prompt = wake_prompt.take_awaiting_transcript();
                     set_listen_state(
                         &mut state,

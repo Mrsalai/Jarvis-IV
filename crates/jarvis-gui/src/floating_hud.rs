@@ -24,9 +24,9 @@ pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 /// Compact frameless viewport height (logical px), ~20% smaller than the original 180 px orb.
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Full frameless transparent HUD window width (orb centered above floating caption).
-pub const HUD_WINDOW_WIDTH: f32 = 420.0;
+pub const HUD_WINDOW_WIDTH: f32 = 460.0;
 /// Full frameless transparent HUD window height (orb + tool pill + approvals + caption area).
-pub const HUD_WINDOW_HEIGHT: f32 = 380.0;
+pub const HUD_WINDOW_HEIGHT: f32 = 460.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
 /// Seconds a completed floating HUD caption remains fully visible before fading.
@@ -228,20 +228,23 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
 
     if !user_trimmed.is_empty() && cap_alpha > 0.01 {
         let user_pill = container(
-            row![
+            column![
                 text("YOU")
                     .size(9)
                     .color(Color::from_rgba(0.35, 0.82, 1.0, 0.88 * cap_alpha)),
-                text(format_hud_caption_tail(user_trimmed, 84))
+                text(format_hud_caption_tail(user_trimmed, 180))
                     .size(11)
+                    .line_height(1.3)
                     .wrapping(text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
                     .color(Color::from_rgba(0.86, 0.94, 1.0, 0.94 * cap_alpha)),
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            .spacing(3)
+            .width(Length::Fill),
         )
-        .padding([6, 12])
-        .max_width(HUD_WINDOW_WIDTH - 28.0)
+        .padding([7, 12])
+        .width(Length::Fill)
+        .max_width(HUD_WINDOW_WIDTH - 24.0)
         .style(move |_theme: &Theme| container::Style {
             background: Some(Background::Color(Color::from_rgba(
                 0.04,
@@ -286,7 +289,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                text(format_hud_caption_tail(ai_trimmed, 160))
+                text(format_hud_caption_tail(ai_trimmed, 320))
                     .size(13)
                     .line_height(1.35)
                     .wrapping(text::Wrapping::WordOrGlyph)
