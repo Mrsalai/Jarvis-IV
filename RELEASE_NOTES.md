@@ -1,22 +1,24 @@
-# J.A.R.V.I.S. IV v0.2.1
+# J.A.R.V.I.S. IV v0.3.0
 
-Fixes **floating/opening text clipping**, makes **PC-action replies shorter and faster**, adds **instant visual-only mid-sentence orb summon**, upgrades **bare `"Jarvis"` wake detection** with two-stage Whisper verification, and enables **`"goodbye"` / sleep detection even while J.A.R.V.I.S. is speaking**.
+Introduces **hybrid cross-session long-term memory** (`SQLite FTS5` + optional local **ONNX semantic embeddings**), **zero-latency local auto-learning**, **zero-quality-loss RAM optimizations**, and the **unified 3D holographic orb** in the Control Center.
 
 ## Highlights
 
-- **Always-On `"Goodbye"` & Sleep Detection (Even While Speaking)**
-  - Added an AEC-cleaned barge-in VAD + Whisper sleep listener while J.A.R.V.I.S. is speaking, removed wake-cooldown blocking on sleep phrases, and expanded recognized variants (`"good boy"`, `"buh bye"`, `"stop"`, `"stop talking"`, `"be quiet"`, `"cancel that"`, etc.) without false-triggering on commands like `"stop spotify"`.
-- **Two-Stage Whisper-Verified Bare `"Jarvis"` Wake Detection**
-  - Bare `"Jarvis"` soft candidates are now confirmed with local Whisper over a rolling 1.5s AEC buffer — dramatically improving bare `"Jarvis"` recall while rejecting similar-sounding words (`"service"`, `"nervous"`, `"harvest"`, `"surface"`, `"travis"`).
-- **Instant Visual-Only Mid-Sentence Orb Summon**
-  - Saying `"Jarvis"` anywhere in a sentence pops the orb up immediately without playing an interrupting wake chime or dropping speech before/after `"Jarvis"`.
-- **Shorter, Snappier Replies (Especially for PC Actions)**
-  - Tightened voice and text prompts so PC actions execute silently and confirm in one brief sentence, with faster TTS chunking (`32` chars).
-- **Fixed Opening & Floating Text Box Clipping**
-  - Enlarged the floating HUD window (`420×380`), replaced the pill-clipping layout with clean wrapped readouts, and made the Home dashboard left column scrollable so `Quick Overview` and `System Vitals` never clip.
+- **Hybrid Cross-Session Long-Term Memory (`memory/jarvis.db`)**
+  - Crash-safe SQLite WAL database with **FTS5 BM25** full-text search (Porter stemmer) and automatic triggers.
+  - Optional local **ONNX semantic embeddings** (`all-MiniLM-L6-v2` INT8, ~23 MB one-click download in **Settings → Memory**) for meaning-based recall, with seamless automatic fallback to FTS5.
+  - One-time automatic migration from legacy `memory/memories.json` if present.
+- **Zero-Latency Local Auto-Learning & Memory Tools**
+  - Automatically learns user identity, preferences, standing rules/corrections, and repeated app/window habits across sessions — with strict filtering to block API keys, tokens, and passwords.
+  - Adds native safe tools (`remember_fact`, `recall_memories`, `forget_memory`), verbal/natural `"forget ..."` support, and a **Settings → Memory** management UI (pin, delete, clear, quick-add).
+- **Zero-Quality-Loss RAM Optimizations**
+  - Shared ONNX Runtime environment allocators (`session.use_env_allocators`), disabled per-session CPU memory arenas (`DisableCpuMemArena`), and lean single-threaded inter-op execution.
+  - Idle auto-unload for Piper/Kokoro TTS (5 min) and the lazy-loaded ONNX embedder (3 min), plus lean SQLite page cache (`~1 MB`) and column projection.
+- **Unified 3D Holographic Orb in Control Center**
+  - The Control Center **Home** tab now renders the same real-time 3D Fibonacci neural-matrix orb used by the Floating Holographic Orb HUD.
 
 ## Getting Started
 
-1. Download `Jarvis-IV-v0.2.1-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.3.0-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
 3. Run `jarvis.exe` to complete the Setup Wizard (or replace `jarvis.exe` in your existing portable folder).

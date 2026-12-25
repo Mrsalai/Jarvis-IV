@@ -33,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           $stage = "release_stage"
-          New-Item -ItemType Directory -Force -Path $stage, "$stage\skills", "$stage\models", "$stage\logs" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, "$stage\skills", "$stage\models", "$stage\logs", "$stage\memory" | Out-Null
           Copy-Item "target\release\jarvis.exe" "$stage\jarvis.exe" -Force
           Copy-Item "LICENSE" "$stage\LICENSE" -Force
           Copy-Item "NOTICE" "$stage\NOTICE" -Force
@@ -87,6 +87,11 @@ jobs:
 
           [jarvis_hud]
           auto_hide_seconds = 10
+
+          [jarvis_memory]
+          enabled = true
+          auto_learn = true
+          max_entries = 120
           "@ | Set-Content -Path "$stage\settings.toml" -Encoding UTF8
 
           @"
