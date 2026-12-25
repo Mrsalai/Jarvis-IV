@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, row, scrollable,
+    Space, button, canvas, checkbox, column, container, pick_list, row, scrollable,
     slider, text, text_input,
 };
 use iced::window::{self, Position};
@@ -21,7 +21,7 @@ use jarvis_voice::{
 };
 
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
-use crate::arc_reactor::{ReactorPhase, reactor_canvas};
+use crate::arc_reactor::ReactorPhase;
 use crate::floating_hud::{
     FloatingOrbCanvas, HudPlacement,
     configure_hud_window_native, hud_window_settings, load_hud_placement, save_hud_placement,
@@ -377,8 +377,6 @@ pub struct JarvisGuiApp {
     hud_active_tool: Option<String>,
     hud_position_dirty: Option<Instant>,
     reactor_phase: ReactorPhase,
-    reactor_angle: f32,
-    reactor_pulse: f32,
     voice_worker: Option<VoiceHandle>,
     agent_bridge: Option<AgentHandle>,
     connected_model: Option<String>,
@@ -552,8 +550,6 @@ impl JarvisGuiApp {
             hud_active_tool: None,
             hud_position_dirty: None,
             reactor_phase: ReactorPhase::Standby,
-            reactor_angle: 0.0,
-            reactor_pulse: 0.0,
             voice_worker: None,
             agent_bridge,
             connected_model: None,
@@ -650,11 +646,12 @@ impl JarvisGuiApp {
                     .as_secs_f32()
                     .clamp(0.001, 0.1);
                 self.last_frame = now;
-                self.reactor_angle =
-                    (self.reactor_angle + dt * self.reactor_phase.rotation_speed()) % std::f32::consts::TAU;
-                self.reactor_pulse = (self.reactor_pulse + dt * 2.6) % std::f32::consts::TAU;
                 if self.hud_visible {
                     self.hud_presence = (self.hud_presence + dt / 0.16).min(1.0);
+                }
+                if self.hud_visible
+                    || (self.control_window.is_some() && self.active_tab == Tab::Dashboard)
+                {
                     self.orb_time = (self.orb_time + dt) % (std::f32::consts::TAU * 1000.0);
                 }
                 let in_level = self
@@ -1787,9 +1784,14 @@ impl JarvisGuiApp {
 
         let voice_card = container(
             column![
-                reactor_canvas(self.reactor_phase, self.reactor_angle, self.reactor_pulse)
-                    .width(Length::Fill)
-                    .height(180),
+                canvas::Canvas::new(FloatingOrbCanvas {
+                    anim: self.orb_anim,
+                    time: self.orb_time,
+                    presence: 1.0,
+                    appearing: true,
+                })
+                .width(Length::Fill)
+                .height(180),
                 text(if self.emergency_stop {
                     "STOPPED"
                 } else {
