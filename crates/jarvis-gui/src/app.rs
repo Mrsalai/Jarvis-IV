@@ -45,8 +45,10 @@ use crate::theme::{
 use crate::tray::{TrayEvent, TrayHandle};
 use crate::wake_reply::WakeGreeter;
 use crate::wizard::{
-    COMPUTE_DEVICES, CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES, WizardStep,
-    compute_device_label, cursor_mode_label, parse_compute_device, parse_cursor_mode, view_wizard,
+    COMPUTE_DEVICES, CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES,
+    WHISPER_MODEL_LABELS, WizardStep, compute_device_label, cursor_mode_label,
+    parse_compute_device, parse_cursor_mode, parse_whisper_model, view_wizard,
+    whisper_model_label,
 };
 
 /// Startup launch mode for the unified system tray application.
@@ -2580,6 +2582,68 @@ impl JarvisGuiApp {
                     .width(Length::Fill),
                 ]
                 .spacing(16),
+                {
+                    let selected_whisper = whisper_model_label(&self.config.voice.stt.repo_id);
+                    let transfer_active = self.model_transfer.handle.is_some();
+                    let status_action: Element<'_, Message> = if transfer_active {
+                        row![
+                            container(text("DOWNLOADING...").size(10).color(CYAN_CORE))
+                                .padding([5, 10])
+                                .style(badge_style(CYAN_CORE)),
+                            button(text("Cancel").size(12))
+                                .on_press(Message::CancelModelDownload)
+                                .padding([7, 12])
+                                .style(danger_button),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into()
+                    } else if self.model_transfer.missing_count > 0 {
+                        button(
+                            text(format!(
+                                "Download Missing ({})",
+                                self.model_transfer.missing_count
+                            ))
+                            .size(12),
+                        )
+                        .on_press(Message::DownloadMissingModels)
+                        .padding([8, 14])
+                        .style(primary_button)
+                        .into()
+                    } else {
+                        container(text("READY").size(10).color(GREEN_OK))
+                            .padding([5, 10])
+                            .style(badge_style(GREEN_OK))
+                            .into()
+                    };
+                    column![
+                        text("Speech Recognition Model (Whisper STT)")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                        row![
+                            if transfer_active {
+                                Element::from(
+                                    container(text(selected_whisper).size(13).color(TEXT_MUTED))
+                                        .padding([8, 12])
+                                        .width(Length::Fill)
+                                        .style(elevated_style),
+                                )
+                            } else {
+                                pick_list(WHISPER_MODEL_LABELS, Some(selected_whisper), |label| {
+                                    Message::WhisperModelSelected(
+                                        parse_whisper_model(label).to_owned(),
+                                    )
+                                })
+                                .width(Length::Fill)
+                                .into()
+                            },
+                            status_action,
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(6)
+                },
                 row![
                     button(text("Test Voice").size(12))
                         .on_press(Message::TestVoice)

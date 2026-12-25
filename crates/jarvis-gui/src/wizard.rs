@@ -103,6 +103,31 @@ pub const WHISPER_MODELS: &[&str] = &[
     "openai/whisper-tiny.en",
 ];
 
+/// Display labels for [`WHISPER_MODELS`], highlighting the recommended default.
+pub const WHISPER_MODEL_LABELS: &[&str] = &[
+    "distil-whisper/distil-medium.en (Recommended)",
+    "openai/whisper-small.en",
+    "distil-whisper/distil-small.en",
+    "openai/whisper-base.en",
+    "openai/whisper-tiny.en",
+];
+
+/// Maps a Hugging Face Whisper repo ID to its UI display label.
+pub fn whisper_model_label(repo_id: &str) -> &str {
+    match repo_id {
+        "distil-whisper/distil-medium.en" => "distil-whisper/distil-medium.en (Recommended)",
+        other => other,
+    }
+}
+
+/// Maps a UI display label back to its canonical Hugging Face Whisper repo ID.
+pub fn parse_whisper_model(label: &str) -> &str {
+    label
+        .strip_suffix(" (Recommended)")
+        .unwrap_or(label)
+        .trim()
+}
+
 /// Cursor mode options shown in pick lists.
 pub const CURSOR_MODES: &[&str] = &[
     "Use my cursor",
@@ -577,15 +602,17 @@ fn view_models<'a>(
                 text("Whisper STT Model").size(12).color(TEXT_MUTED),
                 if transfer.active {
                     Element::from(
-                        container(text(selected_whisper).size(13).color(TEXT_MUTED))
+                        container(text(whisper_model_label(selected_whisper)).size(13).color(TEXT_MUTED))
                             .padding([8, 12])
                             .width(Length::Fill)
                             .style(elevated_style),
                     )
                 } else {
-                    pick_list(WHISPER_MODELS, Some(selected_whisper), |repo| {
-                        Message::WhisperModelSelected(repo.to_owned())
-                    })
+                    pick_list(
+                        WHISPER_MODEL_LABELS,
+                        Some(whisper_model_label(selected_whisper)),
+                        |label| Message::WhisperModelSelected(parse_whisper_model(label).to_owned()),
+                    )
                     .width(Length::Fill)
                     .into()
                 },
