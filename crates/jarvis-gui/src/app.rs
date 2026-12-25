@@ -229,6 +229,13 @@ pub(crate) fn is_desktop_action_tool(name: &str) -> bool {
             | "system_power"
             | "set_timer"
             | "cancel_timer"
+            | "draw_strokes"
+            | "draw_shapes"
+            | "render_picture"
+            | "generate_image"
+            | "arrange_workspace"
+            | "spawn_background_task"
+            | "cancel_background_task"
     )
 }
 
@@ -267,6 +274,11 @@ pub(crate) fn format_desktop_confirmation(tool: &str, ok: bool, summary: &str) -
         "set_clipboard" => "Clipboard updated, sir.",
         "set_timer" | "cancel_timer" => "Timer updated, sir.",
         "undo_last_action" => "Undone, sir.",
+        "draw_strokes" | "draw_shapes" => "Finished drawing, sir.",
+        "render_picture" | "generate_image" => "Your picture is ready, sir.",
+        "arrange_workspace" => "Workspace arranged, sir.",
+        "spawn_background_task" => "Started that task in the background, sir.",
+        "cancel_background_task" => "Background task cancelled, sir.",
         _ => "Done, sir.",
     }
     .to_owned()
@@ -368,6 +380,7 @@ pub enum Message {
     WakePromptDelayChanged(f32),
     ComputeDeviceSelected(SttComputeDevice),
     LowLatencyToggled(bool),
+    FollowUpEnabledToggled(bool),
     TtsVoiceSelected(String),
     TtsSpeedChanged(f32),
     TtsVolumeChanged(f32),
@@ -474,6 +487,7 @@ pub struct JarvisGuiApp {
     hud_caption_alpha: f32,
     hud_active_tool: Option<String>,
     turn_desktop_action_outcome: Option<(String, bool, String)>,
+    ignore_agent_turn_output: bool,
     hud_position_dirty: Option<Instant>,
     reactor_phase: ReactorPhase,
     voice_worker: Option<VoiceHandle>,
@@ -671,6 +685,7 @@ impl JarvisGuiApp {
             hud_caption_alpha: 1.0,
             hud_active_tool: None,
             turn_desktop_action_outcome: None,
+            ignore_agent_turn_output: false,
             hud_position_dirty: None,
             reactor_phase: ReactorPhase::Standby,
             voice_worker: None,
@@ -748,10 +763,15 @@ impl JarvisGuiApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let animating = self.hud_visible
             || (self.control_window.is_some() && self.active_tab == Tab::Dashboard);
-        let interval = if animating || self.voice_worker.is_some() {
+        let interval = if animating {
             Duration::from_millis(16)
+        } else if self.voice_worker.is_some()
+            || self.model_transfer.handle.is_some()
+            || self.embedding_download.is_some()
+        {
+            Duration::from_millis(50)
         } else {
-            Duration::from_millis(150)
+            Duration::from_millis(200)
         };
         let tick = time::every(interval).map(|_| Message::Tick);
         let closes = window::close_requests().map(Message::WindowCloseRequested);
@@ -825,12 +845,13 @@ impl JarvisGuiApp {
                     self.last_vitals_refresh = now;
                 }
                 let voice_task = self.poll_voice_events();
-                self.poll_agent_events();
+                let agent_task = self.poll_agent_events();
                 self.poll_model_transfer_events();
                 self.poll_embedding_download();
                 self.memory.unload_idle_embedder();
                 let tray_task = self.poll_tray_events();
                 tasks.push(voice_task);
+                tasks.push(agent_task);
                 tasks.push(tray_task);
                 for due in jarvis_desktop::system_tools::take_due_timers() {
                     let msg = format!("Timer finished: {}.", due.label);
@@ -887,7 +908,7 @@ impl JarvisGuiApp {
                         || self
                             .voice_worker
                             .as_ref()
-                            .is_some_and(VoiceHandle::is_speaking);
+                            .is_some_and(|w| w.is_speaking() || w.is_listening());
                     if active {
                         self.hud_last_activity = now;
                     } else if now.duration_since(self.hud_last_activity)
@@ -978,6 +999,12 @@ impl JarvisGuiApp {
             }
             Message::QuitApp => {
                 self.persist_hud_position();
+                if let Some(handle) = self.model_transfer.handle.take() {
+                    handle.cancel();
+                }
+                if let Some(handle) = self.embedding_download.take() {
+                    handle.cancel();
+                }
                 if let Some(mut agent) = self.agent_bridge.take() {
                     agent.shutdown();
                 }
@@ -1018,9 +1045,7 @@ impl JarvisGuiApp {
                 let _ = save_gui_config(&self.home, &self.config);
                 if let Some(agent) = &self.agent_bridge {
                     agent.send(AgentCommand::UpdatePolicy(self.config.policy.clone()));
-                    if self.connected_model.is_some() {
-                        agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
-                    }
+                    agent.send(AgentCommand::UpdateCloudConfirm(self.confirm_cloud_uploads));
                 }
                 self.push_log(format!(
                     "[SAFETY] Applied safety preset: {} ({})",
@@ -1046,10 +1071,8 @@ impl JarvisGuiApp {
                     }
                 }
                 let _ = save_gui_config(&self.home, &self.config);
-                if let Some(agent) = &self.agent_bridge
-                    && self.connected_model.is_some()
-                {
-                    agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::UpdateCloudConfirm(self.confirm_cloud_uploads));
                 }
             }
             Message::ConfirmCloudPrompt {
@@ -1250,11 +1273,15 @@ impl JarvisGuiApp {
                         self.push_log(&msg);
                         self.status_banner = Some((true, msg));
                         self.active_tab = Tab::Dashboard;
-                        if let Some(agent) = &self.agent_bridge
-                            && (self.config.llm.effective_model_ref().is_some()
-                                || !self.config.llm.api_key.trim().is_empty())
-                        {
-                            agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                        if let Some(agent) = &self.agent_bridge {
+                            agent.send(AgentCommand::UpdatePolicy(self.config.policy.clone()));
+                            agent.send(AgentCommand::UpdateCloudConfirm(self.confirm_cloud_uploads));
+                            agent.send(AgentCommand::UpdatePersona(self.config.persona.clone()));
+                            if self.config.llm.effective_model_ref().is_some()
+                                || !self.config.llm.api_key.trim().is_empty()
+                            {
+                                agent.send(AgentCommand::ConfigureProvider(self.config.llm.clone()));
+                            }
                         }
                         if self.model_health.all_required_present() {
                             self.ensure_voice_worker_started();
@@ -1416,6 +1443,12 @@ impl JarvisGuiApp {
             Message::LowLatencyToggled(enabled) => {
                 self.config.voice.stt.low_latency = enabled;
             }
+            Message::FollowUpEnabledToggled(enabled) => {
+                self.config.voice.follow_up_enabled = enabled;
+                if let Some(worker) = &self.voice_worker {
+                    worker.send(VoiceCommand::SetFollowUp(enabled));
+                }
+            }
             Message::TtsVoiceSelected(voice) => {
                 self.config.voice.tts.voice = voice.clone();
                 if let Some(worker) = &self.voice_worker {
@@ -1513,6 +1546,8 @@ impl JarvisGuiApp {
                 self.sync_text_fields_into_config();
                 if let Some(agent) = &self.agent_bridge {
                     agent.send(AgentCommand::UpdatePolicy(self.config.policy.clone()));
+                    agent.send(AgentCommand::UpdatePersona(self.config.persona.clone()));
+                    agent.send(AgentCommand::UpdateCloudConfirm(self.confirm_cloud_uploads));
                 }
                 match save_gui_config(&self.home, &self.config) {
                     Ok(path) => {
@@ -1549,6 +1584,10 @@ impl JarvisGuiApp {
                 }
             }
             Message::ListenNow => {
+                if self.emergency_stop {
+                    self.push_log("[VOICE] ListenNow ignored while Emergency Stop is active.");
+                    return Task::none();
+                }
                 if self.voice_worker.is_none() {
                     self.ensure_voice_worker_started();
                 }
@@ -1575,6 +1614,11 @@ impl JarvisGuiApp {
                 }
             }
             Message::StopSpeaking => {
+                self.ignore_agent_turn_output = true;
+                self.speech_chunker = SentenceChunker::new(10);
+                self.streaming_reply_idx = None;
+                self.turn_reply_text.clear();
+                self.hud_active_tool = None;
                 if let Some(worker) = &self.voice_worker {
                     worker.send(VoiceCommand::StopSpeaking);
                     self.reactor_phase = ReactorPhase::Standby;
@@ -2445,6 +2489,9 @@ impl JarvisGuiApp {
                 checkbox(self.config.voice.stt.low_latency)
                     .label("Faster response (shorter silence pause after you speak)")
                     .on_toggle(Message::LowLatencyToggled),
+                checkbox(self.config.voice.follow_up_enabled)
+                    .label("Auto-listen for follow-up after every reply (otherwise only when asked)")
+                    .on_toggle(Message::FollowUpEnabledToggled),
                 row![
                     text(format!(
                         "\"Hey Jarvis\" sensitivity: {:.2}",
@@ -3217,7 +3264,6 @@ impl JarvisGuiApp {
         )
         .padding(20)
         .width(Length::Fill)
-        .height(Length::Fill)
         .style(section_card_style)
         .into()
     }
@@ -3455,6 +3501,13 @@ impl JarvisGuiApp {
 
     fn hide_hud_window(&mut self) -> Task<Message> {
         self.persist_hud_position();
+        if let Some(worker) = &self.voice_worker {
+            worker.send(VoiceCommand::CancelListening);
+        }
+        if !self.emergency_stop && self.reactor_phase == ReactorPhase::Listening {
+            self.reactor_phase = ReactorPhase::Standby;
+            self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+        }
         if !self.hud_visible || self.hud_closing {
             return Task::none();
         }
@@ -3519,13 +3572,18 @@ impl JarvisGuiApp {
                     tasks.push(self.toggle_hud_window());
                 }
                 TrayEvent::ListenNow => {
-                    if self.voice_worker.is_none() {
-                        self.ensure_voice_worker_started();
-                    }
-                    if let Some(worker) = &self.voice_worker {
-                        worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
-                        self.reactor_phase = ReactorPhase::Listening;
-                        self.hud_status_text = "Listening...".to_owned();
+                    if self.emergency_stop {
+                        self.push_log("[TRAY] ListenNow ignored while Emergency Stop is active.");
+                    } else {
+                        if self.voice_worker.is_none() {
+                            self.ensure_voice_worker_started();
+                        }
+                        if let Some(worker) = &self.voice_worker {
+                            worker.send(VoiceCommand::ListenNow { timeout_ms: 8000 });
+                            self.reactor_phase = ReactorPhase::Listening;
+                            self.hud_status_text = "Listening...".to_owned();
+                            tasks.push(self.ensure_hud_open());
+                        }
                     }
                 }
                 TrayEvent::ToggleMute => {
@@ -3741,6 +3799,18 @@ impl JarvisGuiApp {
                     self.greet_wake();
                 }
                 VoiceEvent::Sleep(text) => {
+                    let already_idle = !self.hud_visible
+                        && self.reactor_phase == ReactorPhase::Standby
+                        && self.streaming_reply_idx.is_none()
+                        && self.pending_ask.is_none()
+                        && self.pending_cloud_prompt.is_none()
+                        && !self
+                            .voice_worker
+                            .as_ref()
+                            .is_some_and(|w| w.is_speaking() || w.is_listening());
+                    if already_idle {
+                        continue;
+                    }
                     self.hud_last_activity = Instant::now();
                     self.push_log(format!(
                         "[INTERRUPT] Sleep phrase \"{text}\" — stopped active turn & speech."
@@ -3758,7 +3828,7 @@ impl JarvisGuiApp {
                         agent.send(AgentCommand::StopTurn);
                     }
                     if let Some(worker) = &self.voice_worker {
-                        worker.send(VoiceCommand::StopSpeaking);
+                        worker.send(VoiceCommand::GoToStandby);
                     }
                     if !self.emergency_stop {
                         self.reactor_phase = ReactorPhase::Standby;
@@ -3767,6 +3837,7 @@ impl JarvisGuiApp {
                     tasks.push(self.hide_hud_window());
                 }
                 VoiceEvent::BargeIn { label } => {
+                    self.ignore_agent_turn_output = true;
                     self.reactor_phase = ReactorPhase::Listening;
                     self.hud_last_activity = Instant::now();
                     self.speech_chunker = SentenceChunker::new(10);
@@ -3800,7 +3871,7 @@ impl JarvisGuiApp {
                             agent.send(AgentCommand::StopTurn);
                         }
                         if let Some(worker) = &self.voice_worker {
-                            worker.send(VoiceCommand::StopSpeaking);
+                            worker.send(VoiceCommand::GoToStandby);
                         }
                         if !self.emergency_stop {
                             self.reactor_phase = ReactorPhase::Standby;
@@ -3841,29 +3912,30 @@ impl JarvisGuiApp {
                 VoiceEvent::Speaking(speaking) => {
                     self.hud_last_activity = Instant::now();
                     if !self.emergency_stop {
-                        self.reactor_phase = if speaking {
-                            ReactorPhase::Speaking
-                        } else {
-                            ReactorPhase::Standby
-                        };
-                        self.hud_status_text = if speaking {
-                            "Speaking...".to_owned()
-                        } else {
-                            "Say \"Hey Jarvis\"".to_owned()
-                        };
+                        if speaking {
+                            if self.hud_visible && self.hud_closing {
+                                tasks.push(self.ensure_hud_open());
+                            }
+                            self.reactor_phase = ReactorPhase::Speaking;
+                            self.hud_status_text = "Speaking...".to_owned();
+                        } else if self.reactor_phase == ReactorPhase::Speaking {
+                            self.reactor_phase = ReactorPhase::Standby;
+                            self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                        }
                     }
                 }
                 VoiceEvent::Listening(listening) => {
+                    self.hud_last_activity = Instant::now();
                     if !self.emergency_stop {
                         if listening {
                             self.reactor_phase = ReactorPhase::Listening;
                             self.hud_status_text = "Listening...".to_owned();
+                            tasks.push(self.ensure_hud_open());
                         } else if self.reactor_phase == ReactorPhase::Listening {
                             self.reactor_phase = ReactorPhase::Standby;
                             self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
                         }
                     }
-                    self.hud_last_activity = Instant::now();
                 }
             }
         }
@@ -3907,6 +3979,7 @@ impl JarvisGuiApp {
     }
 
     fn dispatch_user_message(&mut self, text: String, source: &str) {
+        self.ignore_agent_turn_output = false;
         self.push_log(format!("[PROMPT ({source})] {text}"));
         self.hud_user_text = text.clone();
         self.hud_ai_text.clear();
@@ -3980,11 +4053,12 @@ impl JarvisGuiApp {
         }
     }
 
-    fn poll_agent_events(&mut self) {
+    fn poll_agent_events(&mut self) -> Task<Message> {
         let events = match &self.agent_bridge {
             Some(agent) => agent.drain_events(),
-            None => return,
+            None => return Task::none(),
         };
+        let mut tasks: Vec<Task<Message>> = Vec::new();
         for event in events {
             match event {
                 AgentEvent::Connected(model) => {
@@ -3995,6 +4069,9 @@ impl JarvisGuiApp {
                 }
                 AgentEvent::Status(msg) => self.push_log(msg),
                 AgentEvent::TextDelta(delta) => {
+                    if self.ignore_agent_turn_output {
+                        continue;
+                    }
                     self.turn_reply_text.push_str(&delta);
                     self.hud_ai_text.push_str(&delta);
                     self.hud_caption_updated_at = Some(Instant::now());
@@ -4030,9 +4107,20 @@ impl JarvisGuiApp {
                     }
                     let tag = if ok { "TOOL OK" } else { "TOOL BLOCKED/ERR" };
                     self.push_log(format!("[{tag}] {name} -> {summary}"));
-                    self.audit_entries = desktop_control::recent_desktop_audit(20);
+                    if self.active_tab == Tab::Desktop {
+                        self.audit_entries = desktop_control::recent_desktop_audit(20);
+                    }
                 }
                 AgentEvent::TurnFinished => {
+                    if self.ignore_agent_turn_output {
+                        self.ignore_agent_turn_output = false;
+                        self.hud_active_tool = None;
+                        self.turn_desktop_action_outcome = None;
+                        self.turn_reply_text.clear();
+                        self.streaming_reply_idx = None;
+                        self.speech_chunker = SentenceChunker::new(10);
+                        continue;
+                    }
                     self.hud_active_tool = None;
                     let desktop_outcome = self.turn_desktop_action_outcome.take();
                     let reply_trimmed = self.turn_reply_text.trim();
@@ -4067,8 +4155,14 @@ impl JarvisGuiApp {
                             queued_tail = true;
                         }
                     }
+                    if self.transcript.len() > 200 {
+                        let excess = self.transcript.len() - 200;
+                        self.transcript.drain(..excess);
+                    }
                     save_chat_history(&self.home, &self.transcript);
-                    if let Some(worker) = &self.voice_worker {
+                    if (self.hud_visible || expect_reply)
+                        && let Some(worker) = &self.voice_worker
+                    {
                         worker.send(VoiceCommand::TurnFinished { expect_reply });
                     }
                     let still_speaking = queued_tail
@@ -4080,9 +4174,13 @@ impl JarvisGuiApp {
                         self.reactor_phase = ReactorPhase::Standby;
                     }
                 }
+                AgentEvent::MemoryChanged => {
+                    self.refresh_memory_cache();
+                }
                 AgentEvent::AskPrompt { title, body } => {
                     self.push_log(format!("[APPROVAL REQUESTED] {title}: {body}"));
                     self.pending_ask = Some((title.clone(), body));
+                    tasks.push(self.show_hud_window());
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Approval));
                         worker.send(VoiceCommand::Speak(format!(
@@ -4100,6 +4198,35 @@ impl JarvisGuiApp {
                     self.refresh_memory_cache();
                     self.push_log(format!("[MEMORY] Learned: {text}"));
                 }
+                AgentEvent::BackgroundTaskFinished {
+                    id,
+                    title,
+                    ok,
+                    summary,
+                } => {
+                    let status = if ok { "DONE" } else { "FAILED" };
+                    self.push_log(format!("[TASK #{id} {status}] {title} -> {summary}"));
+                    let spoken = if ok {
+                        format!("Sir, your background task '{title}' is complete.")
+                    } else {
+                        format!("Sir, your background task '{title}' failed.")
+                    };
+                    self.transcript
+                        .push(("J.A.R.V.I.S.".to_owned(), format!("Task #{id} ({title}): {summary}")));
+                    if self.transcript.len() > 200 {
+                        let excess = self.transcript.len() - 200;
+                        self.transcript.drain(..excess);
+                    }
+                    save_chat_history(&self.home, &self.transcript);
+                    self.hud_ai_text = spoken.clone();
+                    self.hud_caption_updated_at = Some(Instant::now());
+                    self.hud_caption_alpha = 1.0;
+                    self.status_banner = Some((ok, format!("Task #{id} ({title}): {summary}")));
+                    tasks.push(self.show_hud_window());
+                    if let Some(worker) = &self.voice_worker {
+                        worker.send(VoiceCommand::Speak(spoken));
+                    }
+                }
                 AgentEvent::Error(err) => {
                     self.push_log(format!("AGENT ERROR: {err}"));
                     self.llm_error = Some(err.clone());
@@ -4111,6 +4238,7 @@ impl JarvisGuiApp {
                 }
             }
         }
+        Task::batch(tasks)
     }
 
     fn view_safety_presets(&self) -> Element<'_, Message> {
@@ -4144,9 +4272,10 @@ impl JarvisGuiApp {
     }
 
     fn refresh_memory_cache(&mut self) {
-        self.cached_memory_count = self.memory.len();
-        self.cached_memory_entries = self.memory.snapshot_entries();
-        self.cached_memory_semantic_active = self.memory.is_semantic_active();
+        let (entries, semantic_active) = self.memory.snapshot_ui_state();
+        self.cached_memory_count = entries.len();
+        self.cached_memory_entries = entries;
+        self.cached_memory_semantic_active = semantic_active;
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {

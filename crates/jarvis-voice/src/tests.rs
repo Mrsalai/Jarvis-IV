@@ -1,14 +1,5 @@
-#[cfg(feature = "harness")]
-use rig_harness::prelude::*;
-
 use super::*;
 use crate::wakeword::{WakePhraseMatch, match_wake_phrase};
-
-#[cfg(feature = "harness")]
-#[test]
-fn stages_are_ordered() {
-    rig_defaults_test_support::assert_stages_ordered(JarvisVoicePlugin);
-}
 
 #[test]
 fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
@@ -109,7 +100,6 @@ fn sleep_phrase_matching_handles_natural_closings() {
         "goodbye everyone",
         "thank, goodbye",
         "all good",
-        "bye",
         "stop",
     ] {
         assert!(
@@ -182,91 +172,6 @@ fn parse_voice_approval_classifies_yes_no_and_ambiguous() {
     assert_eq!(parse_voice_approval("No, cancel that."), Some(false));
     assert_eq!(parse_voice_approval("don't do it"), Some(false));
     assert_eq!(parse_voice_approval("maybe later"), None);
-}
-
-#[cfg(feature = "harness")]
-#[test]
-fn voice_events_deliver_utterance_and_resolve_ask() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, rig_harness::ask::AskPlugin, CurrentAgentPlugin))
-        .add_plugins(JarvisVoicePlugin);
-    app.insert_resource(VoiceActive(true));
-
-    let agent = spawn_root(app.world_mut(), Name::new("jarvis")).id();
-
-    app.world_mut()
-        .resource_mut::<VoiceEventQueue>()
-        .0
-        .push(VoiceEvent::Utterance("what windows are open".to_owned()));
-    app.update();
-
-    let delivered = app
-        .world_mut()
-        .query::<&Incoming>()
-        .iter(app.world())
-        .any(|msg| msg.text() == "what windows are open")
-        || app.world().get::<Conversation>(agent).is_some_and(|conv| {
-            conv.messages()
-                .iter()
-                .any(|msg| format!("{msg:?}").contains("what windows are open"))
-        });
-    assert!(delivered);
-
-    let ask = app
-        .world_mut()
-        .spawn((Ask::yes_no("Close Notepad?"), ForAgent(agent)))
-        .id();
-    app.update();
-
-    app.world_mut()
-        .resource_mut::<VoiceEventQueue>()
-        .0
-        .push(VoiceEvent::Utterance("yes".to_owned()));
-    app.update();
-
-    let pending_ask_after = app.world().resource::<PendingVoiceAsk>().entity;
-    let pending_ans_after = app.world().resource::<PendingVoiceAnswer>().0;
-    let outcome_after = app.world().get::<Outcome>(ask).cloned();
-    let decision_after = app.world().get::<Decision>(ask).map(Decision::is_decided);
-    let resolved = outcome_after
-        .as_ref()
-        .is_some_and(|o| Answer::of(o).is_some_and(|a| a.is("yes")))
-        || decision_after == Some(true);
-    assert!(
-        resolved,
-        "pending_ask={pending_ask_after:?} pending_ans={pending_ans_after:?} outcome={outcome_after:?} decision={decision_after:?}"
-    );
-}
-
-#[cfg(feature = "harness")]
-#[test]
-fn barge_in_clears_speech_buffer_and_stops_active_turn() {
-    let mut app = App::new();
-    app.add_plugins((AgentPlugin, rig_harness::ask::AskPlugin, CurrentAgentPlugin))
-        .add_plugins(JarvisVoicePlugin);
-    app.insert_resource(VoiceActive(true));
-    app.world_mut()
-        .resource_mut::<VoiceSpeechBuffer>()
-        .0
-        .push("partial sentence without punctuation");
-
-    let _agent = spawn_root(app.world_mut(), Name::new("jarvis")).id();
-
-    app.world_mut()
-        .resource_mut::<VoiceEventQueue>()
-        .0
-        .push(VoiceEvent::BargeIn {
-            label: "Jarvis".to_owned(),
-        });
-    app.update();
-
-    assert!(
-        app.world_mut()
-            .resource_mut::<VoiceSpeechBuffer>()
-            .0
-            .flush()
-            .is_none()
-    );
 }
 
 #[test]
@@ -554,8 +459,15 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
     for phrase in [
         "goodbye",
         "good bye",
+        "goodby",
+        "good by",
         "goodbye now",
         "all right goodbye",
+        "bye",
+        "bye bye",
+        "bye now",
+        "see you later",
+        "goodnight",
         "that will be all",
         "stop talking",
         "be quiet",
@@ -570,13 +482,12 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
     assert!(!is_sleep_phrase("what does stop mean"));
     for non_sleep in [
         "what does goodbye mean",
+        "I think goodbye.",
         "open notepad",
         "tell me about good buys",
         "good buy",
-        "good by",
         "good boy",
         "good vibes",
-        "bye now",
     ] {
         assert!(
             !is_sleep_phrase(non_sleep),
@@ -584,16 +495,56 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
         );
     }
 
-    // Interrupt & standby checks must ignore bare "thank you"/"thanks" hallucinations.
-    assert!(is_interrupt_sleep_phrase("goodbye"));
-    assert!(is_interrupt_sleep_phrase("stop talking"));
-    assert!(!is_interrupt_sleep_phrase("thank you"));
-    assert!(!is_interrupt_sleep_phrase("thanks"));
+    // Interrupt & standby checks must ignore bare "thank you"/"thanks" hallucinations
+    // while reliably catching explicit farewells even without "jarvis".
+    for phrase in [
+        "goodbye",
+        "good bye",
+        "goodbye now",
+        "goodby",
+        "bye bye",
+        "dismiss",
+        "never mind",
+        "stop talking",
+    ] {
+        assert!(
+            is_interrupt_sleep_phrase(phrase),
+            "expected `{phrase}` to be recognized as an interrupt sleep phrase"
+        );
+    }
+    for non_interrupt in ["thank you", "thanks", "bye", "good boy", "good buy"] {
+        assert!(
+            !is_interrupt_sleep_phrase(non_interrupt),
+            "expected `{non_interrupt}` NOT to be an interrupt sleep phrase"
+        );
+    }
 
-    assert!(is_standby_sleep_phrase("goodbye jarvis"));
-    assert!(is_standby_sleep_phrase("stop listening"));
-    assert!(!is_standby_sleep_phrase("goodbye"));
-    assert!(!is_standby_sleep_phrase("thank you"));
+    for phrase in [
+        "goodbye",
+        "good bye",
+        "goodby",
+        "bye bye",
+        "goodnight",
+        "goodbye jarvis",
+        "bye jarvis",
+        "stop listening",
+    ] {
+        assert!(
+            is_standby_sleep_phrase(phrase),
+            "expected `{phrase}` to be recognized as a standby sleep phrase"
+        );
+    }
+    for non_standby in ["thank you", "thanks", "bye", "good boy", "good buy"] {
+        assert!(
+            !is_standby_sleep_phrase(non_standby),
+            "expected `{non_standby}` NOT to be a standby sleep phrase"
+        );
+    }
+}
+
+#[test]
+fn follow_up_listening_defaults_to_false() {
+    assert!(!JarvisVoiceSettings::default().follow_up_enabled);
 }
 
 #[test]

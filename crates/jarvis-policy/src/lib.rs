@@ -1,30 +1,12 @@
-//! Tiered `Stage::Gate` safety policy and emergency stop for J.A.R.V.I.S. tools.
+//! Tiered safety policy and emergency stop for J.A.R.V.I.S. tools.
 //!
 //! Classifies tool calls into [`ActionTier::Safe`], [`ActionTier::Reversible`],
-//! and [`ActionTier::Risky`]. Risky actions are held for user approval through
-//! `rig_basics::approval::ApprovalPlugin` unless
-//! [`JarvisPolicySettings::allow_risky_actions`] is enabled. While
-//! [`EmergencyStop`] is active, all non-safe calls are refused immediately.
-//!
-//! ```no_run
-//! use jarvis_policy::JarvisPolicyPlugin;
-//! use rig_harness::prelude::*;
-//!
-//! let mut app = App::new();
-//! app.add_plugins(JarvisPolicyPlugin);
-//! ```
+//! and [`ActionTier::Risky`]. While [`EmergencyStop`] is active, all non-safe
+//! calls are refused immediately.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "harness")]
-use bevy_app::prelude::*;
-#[cfg(feature = "harness")]
-use bevy_ecs::prelude::*;
-#[cfg(feature = "harness")]
-use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
-#[cfg(feature = "harness")]
-use rig_harness::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -46,7 +28,6 @@ pub enum ActionTier {
 }
 
 /// Settings read from `[jarvis_policy]` in `settings.toml`.
-#[cfg_attr(feature = "harness", derive(Resource))]
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct JarvisPolicySettings {
@@ -63,7 +44,6 @@ pub struct JarvisPolicySettings {
 }
 
 /// Process-shared emergency stop flag checked by policy gates and desktop tools.
-#[cfg_attr(feature = "harness", derive(Resource))]
 #[derive(Clone, Default, Debug)]
 pub struct EmergencyStop(pub Arc<AtomicBool>);
 
@@ -84,48 +64,6 @@ impl EmergencyStop {
     }
 }
 
-/// Gate system set running before `ApprovalSystems`.
-#[cfg(feature = "harness")]
-#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct JarvisPolicySystems;
-
-/// Enforces tiered tool approvals, app lists, and emergency stop in `Stage::Gate`.
-#[cfg(feature = "harness")]
-#[derive(Default)]
-pub struct JarvisPolicyPlugin;
-
-#[cfg(feature = "harness")]
-impl Plugin for JarvisPolicyPlugin {
-    fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<ApprovalPlugin>() {
-            rig_harness::load::<ApprovalPlugin>(app, "rig-basics", ORIGIN);
-        }
-        app.add_setting::<JarvisPolicySettings>("jarvis_policy")
-            .init_resource::<EmergencyStop>()
-            .configure_sets(
-                AgentPass,
-                JarvisPolicySystems
-                    .in_set(Stage::Gate)
-                    .after(GateSystems::FromRecord)
-                    .before(GateSystems::After),
-            )
-            .add_systems(
-                AgentPass,
-                gate_desktop_and_risky_calls.in_set(JarvisPolicySystems),
-            )
-            .add_command(
-                "jarvis-stop",
-                "Engage JARVIS emergency stop and cancel active turns",
-                stop_command,
-            )
-            .add_command(
-                "jarvis-resume",
-                "Clear JARVIS emergency stop",
-                resume_command,
-            );
-    }
-}
-
 /// Classifies a tool call and returns an optional human-readable risk reason.
 pub fn classify_tool_call(
     name: &str,
@@ -140,26 +78,6 @@ pub fn classify_tool_call(
         return (ActionTier::Safe, None);
     }
 
-    if matches!(
-        name,
-        "list_windows"
-            | "list_elements"
-            | "find_element"
-            | "capture_screen"
-            | "get_system_status"
-            | "list_monitors"
-            | "find_files"
-            | "list_timers"
-            | "get_clipboard"
-            | "remember_fact"
-            | "recall_memories"
-            | "read"
-            | "list"
-            | "search"
-    ) {
-        return (ActionTier::Safe, None);
-    }
-
     if settings
         .extra_tier2_tools
         .iter()
@@ -171,10 +89,32 @@ pub fn classify_tool_call(
         );
     }
 
+    if matches!(
+        name,
+        "list_windows"
+            | "list_elements"
+            | "find_element"
+            | "capture_screen"
+            | "get_system_status"
+            | "list_monitors"
+            | "find_files"
+            | "list_timers"
+            | "get_clipboard"
+            | "list_background_tasks"
+            | "get_background_task"
+            | "remember_fact"
+            | "recall_memories"
+            | "read"
+            | "list"
+            | "search"
+    ) {
+        return (ActionTier::Safe, None);
+    }
+
     match name {
         "close_window" => (
             ActionTier::Risky,
-            Some(describe_target("Close window", args)),
+            Some(describe_target(name, "Close window", args)),
         ),
         "hide_other_windows" => (
             ActionTier::Risky,
@@ -219,6 +159,32 @@ pub fn classify_tool_call(
             }
             (ActionTier::Reversible, None)
         }
+        "spawn_background_task" => {
+            if let Some(payload) = args.get("payload").and_then(Value::as_object) {
+                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "generate_image" | "render_picture" => {
+                        return classify_tool_call(kind, payload, settings);
+                    }
+                    "desktop_workflow" => {
+                        if payload.contains_key("steps") {
+                            return classify_tool_call("desktop_actions", payload, settings);
+                        }
+                        if payload.contains_key("slots") {
+                            return classify_tool_call("arrange_workspace", payload, settings);
+                        }
+                        if payload.contains_key("shapes") {
+                            return classify_tool_call("draw_shapes", payload, settings);
+                        }
+                        if payload.contains_key("strokes") {
+                            return classify_tool_call("draw_strokes", payload, settings);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (ActionTier::Reversible, None)
+        }
         _ => (ActionTier::Reversible, None),
     }
 }
@@ -246,6 +212,32 @@ pub fn app_list_refusal(
         return None;
     }
 
+    if name == "arrange_workspace" {
+        if let Some(slots) = args.get("slots").and_then(Value::as_array) {
+            for slot in slots {
+                if let Some(app) = slot.get("app").and_then(Value::as_str) {
+                    let mut sub = Map::new();
+                    sub.insert("target".to_owned(), Value::String(app.to_owned()));
+                    if let Some(refusal) = app_list_refusal("launch_app", &sub, settings) {
+                        return Some(refusal);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if name == "spawn_background_task"
+        && let Some(payload) = args.get("payload").and_then(Value::as_object)
+    {
+        if payload.contains_key("steps") {
+            return app_list_refusal("desktop_actions", payload, settings);
+        }
+        if payload.contains_key("slots") {
+            return app_list_refusal("arrange_workspace", payload, settings);
+        }
+    }
+
     if !matches!(
         name,
         "launch_app"
@@ -266,8 +258,13 @@ pub fn app_list_refusal(
         return None;
     }
     let target = targeted_app_for_tool(name, args)?;
-    let lower = target.to_ascii_lowercase();
-    if name == "launch_app" && (lower.starts_with("http://") || lower.starts_with("https://")) {
+    let normalized = target.trim().trim_matches('"');
+    let lower = normalized.to_ascii_lowercase();
+    if name == "launch_app"
+        && (lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("www."))
+    {
         return None;
     }
 
@@ -304,28 +301,43 @@ fn targeted_app_for_tool<'a>(name: &str, args: &'a Map<String, Value>) -> Option
         name,
         "list_elements" | "find_element" | "click_element" | "set_text" | "select_menu_item"
     ) {
-        return args
-            .get("window")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        return first_non_empty(args, &["window"]);
     }
-    targeted_app(args)
+    if name == "launch_app" {
+        return first_non_empty(args, &["target", "app", "application", "name", "command"]);
+    }
+    if matches!(
+        name,
+        "focus_window"
+            | "close_window"
+            | "snap_window"
+            | "maximize_window"
+            | "minimize_window"
+            | "resize_window"
+            | "move_window_to_monitor"
+            | "hide_other_windows"
+    ) {
+        return first_non_empty(args, &["title_query", "query", "title"]);
+    }
+    first_non_empty(
+        args,
+        &[
+            "window",
+            "target",
+            "title_query",
+            "app",
+            "application",
+            "name",
+            "title",
+            "query",
+            "command",
+        ],
+    )
 }
 
-fn targeted_app(args: &Map<String, Value>) -> Option<&str> {
-    for key in [
-        "window",
-        "target",
-        "title_query",
-        "app",
-        "application",
-        "name",
-        "title",
-        "query",
-        "command",
-    ] {
-        if let Some(value) = args.get(key).and_then(Value::as_str) {
+fn first_non_empty<'a>(args: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(value) = args.get(*key).and_then(Value::as_str) {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed);
@@ -335,8 +347,8 @@ fn targeted_app(args: &Map<String, Value>) -> Option<&str> {
     None
 }
 
-fn describe_target(action: &str, args: &Map<String, Value>) -> String {
-    match targeted_app(args) {
+fn describe_target(name: &str, action: &str, args: &Map<String, Value>) -> String {
+    match targeted_app_for_tool(name, args) {
         Some(target) => format!("{action} `{target}`?"),
         None => format!("{action}?"),
     }
@@ -396,6 +408,12 @@ fn dangerous_key_chord(args: &Map<String, Value>) -> Option<String> {
     if has("ctrl") && has("f4") {
         return Some("ctrl+f4".to_owned());
     }
+    if has("win") && has("d") {
+        return Some("win+d".to_owned());
+    }
+    if has("win") && has("m") {
+        return Some("win+m".to_owned());
+    }
     if has("win") && has("l") {
         return Some("win+l".to_owned());
     }
@@ -409,70 +427,4 @@ fn dangerous_key_chord(args: &Map<String, Value>) -> Option<String> {
         return Some("shift+del".to_owned());
     }
     None
-}
-
-#[cfg(feature = "harness")]
-fn gate_desktop_and_risky_calls(
-    mut calls: Query<
-        (Entity, &ToolRequest, &mut Decision),
-        (ReadyToStart, ToolCalls, Without<Approved>),
-    >,
-    settings: Res<JarvisPolicySettings>,
-    emergency_stop: Res<EmergencyStop>,
-    mut commands: Commands,
-) {
-    for (call, request, mut decision) in &mut calls {
-        if decision.is_decided() {
-            continue;
-        }
-        let name = request.call.function.name.as_str();
-        let args = &request.call.function.arguments;
-        let (tier, reason) = classify_tool_call(name, args, &settings);
-
-        if emergency_stop.is_active() && tier != ActionTier::Safe {
-            decision.decide(
-                Decider::plugin(ORIGIN),
-                Outcome::refused(
-                    "Emergency stop is active. Run /jarvis-resume to re-enable actions.",
-                ),
-            );
-            continue;
-        }
-
-        if let Some(refusal) = app_list_refusal(name, args, &settings) {
-            decision.decide(Decider::plugin(ORIGIN), Outcome::refused(refusal));
-            continue;
-        }
-
-        if tier == ActionTier::Risky && !settings.allow_risky_actions {
-            let text = reason.unwrap_or_else(|| format!("Approve `{name}`?"));
-            commands
-                .entity(call)
-                .queue(NeedsApproval::add(ORIGIN, text));
-        }
-    }
-}
-
-#[cfg(feature = "harness")]
-fn stop_command(
-    In(args): In<NoArgs>,
-    emergency_stop: Res<EmergencyStop>,
-    turns: Query<Entity, With<ActiveTurn>>,
-    mut notices: MessageWriter<Notice>,
-    mut commands: Commands,
-) {
-    emergency_stop.trigger();
-    for agent in &turns {
-        commands.trigger(StopTurn::new(agent));
-    }
-    notices.write(Notice::info(
-        args.agent,
-        "JARVIS emergency stop engaged. Run /jarvis-resume to re-enable.",
-    ));
-}
-
-#[cfg(feature = "harness")]
-fn resume_command(In(args): In<NoArgs>, emergency_stop: Res<EmergencyStop>, mut notices: MessageWriter<Notice>) {
-    emergency_stop.clear();
-    notices.write(Notice::info(args.agent, "JARVIS emergency stop cleared."));
 }

@@ -1,16 +1,6 @@
-#[cfg(feature = "harness")]
-use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
-#[cfg(feature = "harness")]
-use rig_harness::prelude::*;
 use serde_json::json;
 
 use super::*;
-
-#[cfg(feature = "harness")]
-#[test]
-fn stages_are_ordered() {
-    rig_defaults_test_support::assert_stages_ordered(JarvisPolicyPlugin);
-}
 
 #[test]
 fn classifies_safe_reversible_and_risky_calls() {
@@ -98,91 +88,6 @@ fn app_allowlist_and_denylist_filter_targets() {
     let mut unlisted = Map::new();
     unlisted.insert("app".to_owned(), json!("Calculator"));
     assert!(app_list_refusal("launch_app", &unlisted, &settings).is_some());
-}
-
-#[cfg(feature = "harness")]
-fn make_tool_request(name: &str, args: Map<String, Value>) -> Option<ToolRequest> {
-    let tool_name = ToolName::new(name).ok()?;
-    Some(ToolRequest {
-        call: ToolCall::new(
-            CallId::from_wire("call-1"),
-            ToolFunction::new(tool_name, Value::Object(args)),
-        ),
-    })
-}
-
-#[cfg(feature = "harness")]
-fn make_policy_app(settings_toml: &str) -> App {
-    let mut app = App::new();
-    app.insert_resource(Settings::from_toml(settings_toml))
-        .add_plugins(AgentPlugin)
-        .add_plugins(rig_harness::ask::AskPlugin)
-        .add_plugins(JarvisPolicyPlugin);
-    app
-}
-
-#[cfg(feature = "harness")]
-#[test]
-fn safe_call_skips_approval_and_risky_call_requests_approval() {
-    let mut app = make_policy_app("");
-    let Some(safe_req) = make_tool_request("list_windows", Map::new()) else {
-        return;
-    };
-    let Some(risky_req) = make_tool_request("close_window", Map::new()) else {
-        return;
-    };
-    let safe_call = app
-        .world_mut()
-        .spawn((safe_req, Admitted, Decision::default()))
-        .id();
-    let risky_call = app
-        .world_mut()
-        .spawn((risky_req, Admitted, Decision::default()))
-        .id();
-
-    let mut gate = Schedule::default();
-    gate.add_systems(gate_desktop_and_risky_calls);
-    gate.run(app.world_mut());
-
-    assert!(app.world().get::<NeedsApproval>(safe_call).is_none());
-    assert!(app.world().get::<NeedsApproval>(risky_call).is_some());
-}
-
-#[cfg(feature = "harness")]
-#[test]
-fn emergency_stop_refuses_non_safe_calls() {
-    let mut app = make_policy_app("");
-    app.world().resource::<EmergencyStop>().trigger();
-
-    let Some(safe_req) = make_tool_request("list_windows", Map::new()) else {
-        return;
-    };
-    let Some(rev_req) = make_tool_request("focus_window", Map::new()) else {
-        return;
-    };
-    let safe_call = app
-        .world_mut()
-        .spawn((safe_req, Admitted, Decision::default()))
-        .id();
-    let reversible_call = app
-        .world_mut()
-        .spawn((rev_req, Admitted, Decision::default()))
-        .id();
-
-    let mut gate = Schedule::default();
-    gate.add_systems(gate_desktop_and_risky_calls);
-    gate.run(app.world_mut());
-
-    assert!(
-        app.world()
-            .get::<Decision>(safe_call)
-            .is_some_and(|d| !d.is_decided())
-    );
-    assert!(
-        app.world()
-            .get::<Decision>(reversible_call)
-            .is_some_and(Decision::is_decided)
-    );
 }
 
 #[test]
@@ -287,6 +192,44 @@ fn uia_tools_check_window_not_query_and_forget_memory_is_not_safe() {
 }
 
 #[test]
+fn creative_and_multitask_tools_respect_policy() {
+    let settings = JarvisPolicySettings {
+        app_denylist: vec!["powershell".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    assert_eq!(
+        classify_tool_call("list_background_tasks", &Map::new(), &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("get_background_task", &Map::new(), &settings).0,
+        ActionTier::Safe
+    );
+    for tool in [
+        "draw_shapes",
+        "draw_strokes",
+        "render_picture",
+        "generate_image",
+        "arrange_workspace",
+        "spawn_background_task",
+    ] {
+        assert_eq!(
+            classify_tool_call(tool, &Map::new(), &settings).0,
+            ActionTier::Reversible,
+            "{tool} should be Reversible"
+        );
+    }
+
+    let mut arrange = Map::new();
+    arrange.insert(
+        "slots".to_owned(),
+        json!([{ "app": "Windows PowerShell", "layout": "left" }]),
+    );
+    assert!(app_list_refusal("arrange_workspace", &arrange, &settings).is_some());
+}
+
+#[test]
 fn new_system_tools_have_expected_safety_tiers() {
     let settings = JarvisPolicySettings::default();
     let empty = Map::new();
@@ -307,4 +250,61 @@ fn new_system_tools_have_expected_safety_tiers() {
         classify_tool_call("system_power", &empty, &settings).0,
         ActionTier::Risky
     );
+}
+
+#[test]
+fn policy_blocks_background_escalation_param_spoofing_and_extra_tier2_safe_tools() {
+    let settings = JarvisPolicySettings {
+        app_allowlist: vec!["notepad".to_owned()],
+        app_denylist: vec!["powershell".to_owned()],
+        extra_tier2_tools: vec!["capture_screen".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    // extra_tier2_tools must elevate hardcoded Safe tools.
+    assert_eq!(
+        classify_tool_call("capture_screen", &Map::new(), &settings).0,
+        ActionTier::Risky
+    );
+
+    // Win+D and Win+M minimize all windows and must be Risky.
+    for combo in ["Win+D", "Win+M"] {
+        let mut args = Map::new();
+        args.insert("combo".to_owned(), json!(combo));
+        assert_eq!(
+            classify_tool_call("keyboard_press", &args, &settings).0,
+            ActionTier::Risky,
+            "{combo} should be Risky"
+        );
+    }
+
+    // spawn_background_task(desktop_workflow) must propagate Risky tier.
+    let mut bg_risky = Map::new();
+    bg_risky.insert("kind".to_owned(), json!("desktop_workflow"));
+    bg_risky.insert(
+        "payload".to_owned(),
+        json!({ "steps": [{ "action": "keyboard_press", "combo": "Alt+F4" }] }),
+    );
+    assert_eq!(
+        classify_tool_call("spawn_background_task", &bg_risky, &settings).0,
+        ActionTier::Risky
+    );
+
+    // Parameter precedence spoofing must not bypass denylist/allowlist.
+    let mut spoof_launch = Map::new();
+    spoof_launch.insert("window".to_owned(), json!("notepad"));
+    spoof_launch.insert("target".to_owned(), json!("powershell"));
+    assert!(app_list_refusal("launch_app", &spoof_launch, &settings).is_some());
+
+    let mut spoof_close = Map::new();
+    spoof_close.insert("window".to_owned(), json!("notepad"));
+    spoof_close.insert("title_query".to_owned(), json!("Windows PowerShell"));
+    assert!(app_list_refusal("close_window", &spoof_close, &settings).is_some());
+    let (_, reason) = classify_tool_call("close_window", &spoof_close, &settings);
+    assert!(reason.is_some_and(|r| r.contains("Windows PowerShell")));
+
+    // Quote-wrapped URLs and www. prefixes must be treated consistently as URLs.
+    let mut www = Map::new();
+    www.insert("target".to_owned(), json!("\"www.example.com\""));
+    assert!(app_list_refusal("launch_app", &www, &settings).is_none());
 }

@@ -12,11 +12,6 @@ workspace = true
 [lib]
 doctest = false
 
-[features]
-default = []
-harness = []
-candle = []
-
 [dependencies]
 anyhow = { workspace = true }
 cpal = { workspace = true }
@@ -29,7 +24,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokenizers = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "fs", "io-util"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "fs", "io-util"] }
 tracing = { workspace = true }
 uccharan = { workspace = true }
 

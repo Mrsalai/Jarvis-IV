@@ -99,3 +99,27 @@ pub fn audit_logs_dir() -> PathBuf {
     }
     std::env::temp_dir().join("jarvis-desktop-logs")
 }
+
+static PICTURES_DIR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+/// Sets the directory where rendered or AI-generated pictures are saved.
+pub fn set_pictures_dir(dir: PathBuf) {
+    let cell = PICTURES_DIR.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = cell.write() {
+        *guard = Some(dir);
+    }
+}
+
+/// Directory holding rendered or AI-generated pictures.
+pub fn pictures_dir() -> PathBuf {
+    if let Some(cell) = PICTURES_DIR.get()
+        && let Ok(guard) = cell.read()
+        && let Some(dir) = guard.as_ref()
+    {
+        return dir.clone();
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Pictures").join("JARVIS");
+    }
+    std::env::temp_dir().join("jarvis-pictures")
+}

@@ -69,13 +69,20 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
                 "id": id_val,
                 "result": {}
             }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id_val,
-                "result": {
-                    "tools": desktop_control::tool_definitions_mcp()
-                }
-            }),
+            "tools/list" => {
+                let tools = if cfg.enabled {
+                    desktop_control::tool_definitions_mcp()
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "tools": tools
+                    }
+                })
+            }
             "tools/call" => handle_tools_call(id_val, &params, &cfg, &policy),
             _ => json!({
                 "jsonrpc": "2.0",
@@ -113,6 +120,10 @@ fn handle_tools_call(
         .unwrap_or_else(|| json!({}));
     let args_map: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
 
+    if !cfg.enabled {
+        return tool_error_result(id, "Desktop control is disabled in Settings.".to_owned());
+    }
+    jarvis_desktop::set_cursor_mode(cfg.cursor_mode);
     if let Some(refusal) = app_list_refusal(name, &args_map, policy) {
         return tool_error_result(id, refusal);
     }
@@ -126,7 +137,10 @@ fn handle_tools_call(
         );
     }
 
-    match desktop_control::execute_tool_with_config(name, &args, cfg) {
+    let mut effective_cfg = cfg.clone();
+    // Policy already verified Risky/auto_allow_tools above.
+    effective_cfg.allow_risky_actions = true;
+    match desktop_control::execute_tool_with_config(name, &args, &effective_cfg) {
         Ok(output) => {
             let mut content = vec![json!({
                 "type": "text",

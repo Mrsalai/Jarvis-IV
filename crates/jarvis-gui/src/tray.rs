@@ -117,7 +117,6 @@ mod win32_tray {
         RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
-        WM_LBUTTONDBLCLK,
         WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
@@ -305,7 +304,7 @@ mod win32_tray {
             WM_TRAYICON => {
                 let mouse_msg = (lparam & 0xFFFF) as u32;
                 match mouse_msg {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    WM_LBUTTONUP => {
                         TRAY_CTX.with(|cell| {
                             if let Some(ctx) = cell.borrow().as_ref() {
                                 let _ = ctx.tx.send(TrayEvent::OpenControlCenter);
@@ -413,13 +412,6 @@ mod win32_tray {
             if hwnd == 0 {
                 return;
             }
-            if hwnd_out
-                .compare_exchange(0, hwnd, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                let _ = DestroyWindow(hwnd);
-                return;
-            }
             // Register global Alt+J summon hotkey (best effort; ignore if already bound).
             let _ = RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, b'J' as u32);
 
@@ -445,11 +437,11 @@ mod win32_tray {
             nid.hIcon = hicon;
             nid.szTip = tip_buf;
 
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
             let taskbar_msg_name = to_wide("TaskbarCreated");
             let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
 
+            // Populate TRAY_CTX before Shell_NotifyIconW and before publishing hwnd
+            // so WM_DESTROY can always remove the icon and free custom_icon cleanly.
             TRAY_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(TrayContext {
                     tx,
@@ -458,6 +450,16 @@ mod win32_tray {
                     taskbar_created_msg,
                 });
             });
+
+            if hwnd_out
+                .compare_exchange(0, hwnd, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {

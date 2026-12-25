@@ -860,3 +860,44 @@ fn desktop_action_confirmation_helpers_work() {
         "Window updated, sir."
     );
 }
+
+#[test]
+fn background_task_manager_renders_picture_concurrently() {
+    use crate::multitask::{BackgroundTaskManager, ProviderSnapshot};
+
+    let dir = std::env::temp_dir().join("jarvis_bg_task_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    jarvis_desktop::config::set_pictures_dir(dir.clone());
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mgr = BackgroundTaskManager::new(
+        tx,
+        ProviderSnapshot::new(crate::settings_io::LlmProviderConfig::default()),
+        jarvis_desktop::config::DesktopControlConfig::default(),
+        jarvis_policy::EmergencyStop::default(),
+        dir.clone(),
+    );
+
+    let id = mgr
+        .spawn_task(
+            "Test art".to_owned(),
+            "render_picture".to_owned(),
+            serde_json::json!({
+                "width": 128,
+                "height": 128,
+                "filename": "bg_test",
+                "open_after": false,
+                "layers": [{ "type": "circle", "cx": 64, "cy": 64, "r": 40, "fill": "#00D4FF" }]
+            }),
+        )
+        .ok();
+    assert!(id.is_some());
+
+    let evt = rx.recv_timeout(std::time::Duration::from_secs(5)).ok();
+    assert!(matches!(
+        evt,
+        Some(AgentEvent::BackgroundTaskFinished { ok: true, .. })
+    ));
+    assert!(dir.join("bg_test.png").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}

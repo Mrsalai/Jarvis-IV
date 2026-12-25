@@ -120,6 +120,12 @@ fn wake_word_matches(heard: &str, target: &str) -> bool {
         .strip_suffix("'s")
         .or_else(|| heard.strip_suffix("\u{2019}s"))
         .unwrap_or(heard);
+    // Apostrophes are stripped during normalization, so "Jarvis's" -> "jarviss".
+    let heard = if heard.ends_with("ss") && target.ends_with('s') {
+        heard.strip_suffix('s').unwrap_or(heard)
+    } else {
+        heard
+    };
     if heard == target {
         return true;
     }
@@ -206,6 +212,16 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
     None
 }
 
+/// Strips a trailing `"now"` filler word when it is not part of `"for now"`.
+fn strip_trailing_now(words: &mut Vec<&str>) {
+    while words.len() > 1
+        && words.last() == Some(&"now")
+        && words.get(words.len() - 2) != Some(&"for")
+    {
+        words.pop();
+    }
+}
+
 /// Returns true when a transcript is a closing/sleep phrase that should stop listening
 /// and dismiss the floating HUD (e.g. "goodbye", "thank you", "okay thanks a lot, Jarvis").
 pub fn is_sleep_phrase(input: &str) -> bool {
@@ -243,12 +259,7 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         }
         break;
     }
-    while words.len() > 1
-        && words.last() == Some(&"now")
-        && words.get(words.len() - 2) != Some(&"for")
-    {
-        words.pop();
-    }
+    strip_trailing_now(&mut words);
     if words.is_empty() {
         return false;
     }
@@ -258,10 +269,21 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         phrase.as_str(),
         "goodbye"
             | "good bye"
+            | "goodby"
+            | "good by"
+            | "goodbyes"
+            | "good byes"
             | "goodbye for now"
             | "good bye for now"
+            | "bye"
             | "bye bye"
+            | "byebye"
+            | "buh bye"
+            | "buhbye"
             | "bye for now"
+            | "see you"
+            | "see ya"
+            | "see you later"
             | "goodnight"
             | "good night"
             | "thank you"
@@ -296,7 +318,9 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "nevermind"
             | "stand down"
             | "thank you goodbye"
+            | "thank you bye"
             | "thanks goodbye"
+            | "thanks bye"
             | "thank you thats all"
             | "thanks thats all"
             | "thats all thank you"
@@ -336,6 +360,7 @@ pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
     {
         words.remove(0);
     }
+    strip_trailing_now(&mut words);
     if words.is_empty() {
         return false;
     }
@@ -345,6 +370,18 @@ pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
         phrase.as_str(),
         "goodbye"
             | "good bye"
+            | "goodby"
+            | "good by"
+            | "goodbyes"
+            | "good byes"
+            | "bye bye"
+            | "byebye"
+            | "buh bye"
+            | "buhbye"
+            | "goodbye for now"
+            | "good bye for now"
+            | "goodnight"
+            | "good night"
             | "stop talking"
             | "stop listening"
             | "be quiet"
@@ -352,11 +389,18 @@ pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
             | "go to sleep"
             | "stand down"
             | "cancel that"
+            | "dismiss"
+            | "dismissed"
+            | "never mind"
+            | "nevermind"
+            | "thats enough"
+            | "that is enough"
     )
 }
 
-/// Strict sleep check used in standby (background room audio).
-/// Accepts explicit multi-word sleep commands, or "goodbye" only when paired with "jarvis".
+/// Strict sleep check used in standby (background room audio, Thinking, or open HUD after follow-up).
+/// Accepts unambiguous farewell/sleep commands without requiring "jarvis", while still rejecting
+/// bare "thank you", "thanks", "bye", and "stop".
 pub fn is_standby_sleep_phrase(input: &str) -> bool {
     let raw_words: Vec<String> = tokenize_with_spans(input)
         .into_iter()
@@ -386,6 +430,7 @@ pub fn is_standby_sleep_phrase(input: &str) -> bool {
     {
         words.remove(0);
     }
+    strip_trailing_now(&mut words);
     if words.is_empty() {
         return false;
     }
@@ -393,8 +438,39 @@ pub fn is_standby_sleep_phrase(input: &str) -> bool {
     let phrase = words.join(" ");
     matches!(
         phrase.as_str(),
-        "stop talking" | "stop listening" | "go to sleep" | "stand down"
-    ) || (has_jarvis && matches!(phrase.as_str(), "goodbye" | "good bye"))
+        "goodbye"
+            | "good bye"
+            | "goodby"
+            | "good by"
+            | "goodbyes"
+            | "good byes"
+            | "bye bye"
+            | "byebye"
+            | "buh bye"
+            | "buhbye"
+            | "goodbye for now"
+            | "good bye for now"
+            | "goodnight"
+            | "good night"
+            | "stop talking"
+            | "stop listening"
+            | "go to sleep"
+            | "stand down"
+    ) || (has_jarvis
+        && matches!(
+            phrase.as_str(),
+            "bye"
+                | "dismiss"
+                | "dismissed"
+                | "never mind"
+                | "nevermind"
+                | "thats all"
+                | "that is all"
+                | "all done"
+                | "be quiet"
+                | "shut up"
+                | "cancel that"
+        ))
 }
 
 /// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.

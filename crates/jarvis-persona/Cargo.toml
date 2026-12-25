@@ -12,9 +12,5 @@ workspace = true
 [lib]
 doctest = false
 
-[features]
-default = []
-harness = []
-
 [dependencies]
 serde = { workspace = true, features = ["derive"] }

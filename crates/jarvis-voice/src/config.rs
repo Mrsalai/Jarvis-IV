@@ -2,13 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-#[cfg(feature = "harness")]
-use bevy_ecs::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
 /// Settings read from `[jarvis_voice]` in `settings.toml`.
-#[cfg_attr(feature = "harness", derive(Resource))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JarvisVoiceSettings {
     /// Directory containing `openwakeword/`, `vad/`, `whisper/`, `piper/`, and `kokoro/`.
@@ -25,20 +22,6 @@ pub struct JarvisVoiceSettings {
     pub tts: TtsConfig,
     /// Keep listening briefly after a spoken reply for follow-up utterances.
     pub follow_up_enabled: bool,
-}
-
-impl Default for JarvisVoiceSettings {
-    fn default() -> Self {
-        Self {
-            models_dir: None,
-            audio: AudioConfig::default(),
-            wake_word: WakeWordConfig::default(),
-            vad: VadConfig::default(),
-            stt: SttConfig::default(),
-            tts: TtsConfig::default(),
-            follow_up_enabled: true,
-        }
-    }
 }
 
 impl JarvisVoiceSettings {

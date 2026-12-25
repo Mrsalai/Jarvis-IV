@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $stage = "release_stage"
-          New-Item -ItemType Directory -Force -Path $stage, "$stage\skills", "$stage\models", "$stage\logs", "$stage\memory" | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, "$stage\skills", "$stage\models", "$stage\logs", "$stage\memory", "$stage\pictures" | Out-Null
           Copy-Item "target\release\jarvis.exe" "$stage\jarvis.exe" -Force
           Copy-Item "LICENSE" "$stage\LICENSE" -Force
           Copy-Item "NOTICE" "$stage\NOTICE" -Force
@@ -45,7 +45,7 @@ jobs:
           configured = false
 
           [jarvis_voice]
-          follow_up_enabled = true
+          follow_up_enabled = false
 
           [jarvis_voice.wake_word]
           enabled = true

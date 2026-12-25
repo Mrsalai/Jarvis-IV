@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 /// Maximum characters returned or written by clipboard tools.
 pub const MAX_CLIPBOARD_CHARS: usize = 8_000;
@@ -93,14 +93,15 @@ pub fn cancel_timer(query: &str) -> usize {
         return 0;
     };
     let before = store.timers.len();
-    store.timers.retain(|t| {
-        if let Some(id) = query_id
-            && t.id == id
-        {
-            return false;
-        }
-        !t.label.to_ascii_lowercase().contains(&lower)
-    });
+    if let Some(id) = query_id
+        && store.timers.iter().any(|t| t.id == id)
+    {
+        store.timers.retain(|t| t.id != id);
+    } else {
+        store
+            .timers
+            .retain(|t| !t.label.to_ascii_lowercase().contains(&lower));
+    }
     before.saturating_sub(store.timers.len())
 }
 
@@ -342,11 +343,13 @@ pub fn find_user_files(query: &str, max_results: Option<usize>) -> Vec<PathBuf> 
     ];
 
     let mut matches = Vec::new();
+    const MAX_VISITED_ENTRIES: usize = 20_000;
+    let mut visited = 0usize;
     for root in &roots {
-        if matches.len() >= limit {
+        if matches.len() >= limit || visited >= MAX_VISITED_ENTRIES {
             break;
         }
-        search_dir_recursive(root, &needle, 0, limit, &mut matches);
+        search_dir_recursive(root, &needle, 0, limit, &mut visited, &mut matches);
     }
     matches
 }
@@ -356,23 +359,37 @@ fn search_dir_recursive(
     needle: &str,
     depth: usize,
     limit: usize,
+    visited: &mut usize,
     matches: &mut Vec<PathBuf>,
 ) {
-    if depth > MAX_SEARCH_DEPTH || matches.len() >= limit {
+    const MAX_VISITED_ENTRIES: usize = 20_000;
+    if depth > MAX_SEARCH_DEPTH
+        || matches.len() >= limit
+        || *visited >= MAX_VISITED_ENTRIES
+        || crate::desktop_control::emergency_stop_requested()
+    {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if matches.len() >= limit {
+        if matches.len() >= limit
+            || *visited >= MAX_VISITED_ENTRIES
+            || crate::desktop_control::emergency_stop_requested()
+        {
             return;
         }
+        *visited = visited.saturating_add(1);
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
         if name.starts_with('.')
             || name.eq_ignore_ascii_case("node_modules")
             || name.eq_ignore_ascii_case("target")
+            || name.eq_ignore_ascii_case("venv")
+            || name.eq_ignore_ascii_case("__pycache__")
+            || name.eq_ignore_ascii_case("build")
+            || name.eq_ignore_ascii_case("dist")
         {
             continue;
         }
@@ -385,7 +402,7 @@ fn search_dir_recursive(
             && !ft.is_symlink()
             && depth < MAX_SEARCH_DEPTH
         {
-            search_dir_recursive(&path, needle, depth.saturating_add(1), limit, matches);
+            search_dir_recursive(&path, needle, depth.saturating_add(1), limit, visited, matches);
         }
     }
 }
@@ -397,10 +414,10 @@ pub fn system_power_action(action: &str) -> Result<String> {
     {
         match normalized.as_str() {
             "lock" => {
-                std::process::Command::new("rundll32.exe")
-                    .args(["user32.dll,LockWorkStation"])
-                    .spawn()
-                    .context("failed to invoke LockWorkStation")?;
+                let ok = unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() };
+                if ok == 0 {
+                    bail!("LockWorkStation failed");
+                }
                 Ok("Workstation locked.".to_owned())
             }
             "display_off" => {

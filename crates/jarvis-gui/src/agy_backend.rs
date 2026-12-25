@@ -231,10 +231,11 @@ impl AgyBackend {
 
     /// Resets the active `agy` conversation ID and cancels any in-flight turn.
     pub fn reset_conversation(&self) {
+        self.cancel();
+        self.turn_seq.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.conversation_id.lock() {
             *guard = None;
         }
-        self.cancel();
     }
 
     /// Terminates any in-flight `agy` turn.
@@ -265,6 +266,7 @@ impl AgyBackend {
         let persona_prompt = self.persona_prompt.clone();
         let conversation_id = Arc::clone(&self.conversation_id);
         let active_child = Arc::clone(&self.active_child);
+        let turn_seq = Arc::clone(&self.turn_seq);
 
         let _ = thread::Builder::new()
             .name("jarvis-agy-turn".to_owned())
@@ -324,7 +326,21 @@ impl AgyBackend {
                         .ok()
                 });
                 if let Ok(mut guard) = active_child.lock() {
-                    *guard = Some((turn_id, child));
+                    if cancelled.load(Ordering::Acquire)
+                        || turn_seq.load(Ordering::Acquire) != turn_id
+                    {
+                        drop(guard);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(Some(handle)) = stderr_handle {
+                            let _ = handle.join();
+                        }
+                        return;
+                    }
+                    if let Some((_, mut prev)) = guard.replace((turn_id, child)) {
+                        let _ = prev.kill();
+                        let _ = prev.wait();
+                    }
                 }
 
                 let mut emitted_any_delta = false;
@@ -338,7 +354,10 @@ impl AgyBackend {
                             Some(AgyStreamEvent::Init {
                                 conversation_id: cid,
                             }) => {
-                                if let Ok(mut guard) = conversation_id.lock() {
+                                if !cancelled.load(Ordering::Acquire)
+                                    && turn_seq.load(Ordering::Acquire) == turn_id
+                                    && let Ok(mut guard) = conversation_id.lock()
+                                {
                                     *guard = Some(cid);
                                 }
                             }
@@ -366,7 +385,9 @@ impl AgyBackend {
                                 response,
                                 error,
                             }) => {
-                                if let Some(c) = cid
+                                if !cancelled.load(Ordering::Acquire)
+                                    && turn_seq.load(Ordering::Acquire) == turn_id
+                                    && let Some(c) = cid
                                     && let Ok(mut guard) = conversation_id.lock()
                                 {
                                     *guard = Some(c);

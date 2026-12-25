@@ -12,10 +12,6 @@ workspace = true
 [lib]
 doctest = false
 
-[features]
-default = []
-harness = []
-
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
@@ -45,6 +41,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
+    "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

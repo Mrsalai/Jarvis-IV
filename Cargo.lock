@@ -2708,6 +2708,7 @@ dependencies = [
 name = "jarvis-gui"
 version = "0.47.2"
 dependencies = [
+ "base64 0.23.1",
  "bevy_app",
  "bevy_ecs",
  "crossbeam-channel",
@@ -2719,6 +2720,7 @@ dependencies = [
  "jarvis-voice",
  "open",
  "ort",
+ "reqwest",
  "rfd",
  "rig-core",
  "rig-ecs",
@@ -2727,6 +2729,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "tokio",
  "toml",
  "windows-sys 0.52.0",
  "winreg",

@@ -46,6 +46,10 @@ pub enum AgentCommand {
     ConfigureProvider(LlmProviderConfig),
     /// Update safety policy settings live without restarting.
     UpdatePolicy(JarvisPolicySettings),
+    /// Update cloud-upload confirmation flag live without restarting `AgyBackend`.
+    UpdateCloudConfirm(bool),
+    /// Update persona settings live without restarting.
+    UpdatePersona(JarvisPersonaSettings),
     /// Reload custom skills Markdown prompt live without restarting.
     ReloadSkills(String),
     /// Update cross-session memory configuration live without restarting.
@@ -79,6 +83,15 @@ pub enum AgentEvent {
     AskCleared,
     /// A new or reinforced cross-session memory entry was learned.
     MemoryLearned(String),
+    /// Cross-session memories changed (e.g. forgotten via tool or auto-learn).
+    MemoryChanged,
+    /// A concurrent background task finished (completed or failed).
+    BackgroundTaskFinished {
+        id: u64,
+        title: String,
+        ok: bool,
+        summary: String,
+    },
     /// Notice-level error from the agent runtime.
     Error(String),
 }
@@ -234,9 +247,12 @@ fn run_agent_loop(
     shared_memory: SharedMemory,
 ) {
     home.ensure_dirs();
+    let pictures_dir = home.root().join("pictures");
     jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
+    jarvis_desktop::config::set_pictures_dir(pictures_dir.clone());
 
     let cfg = load_gui_config(&home);
+    let provider_snapshot = crate::multitask::ProviderSnapshot::new(cfg.llm.clone());
     let skills_prompt = load_skills_prompt(&home.skills_dir());
     let mut persona_prompt = compose_full_prompt(
         select_prompt(&cfg.persona, VoiceMode(true)),
@@ -300,6 +316,19 @@ fn run_agent_loop(
     };
     let _memory_tool_count =
         crate::memory::register_memory_tools(app.world_mut(), shared_memory, evt_tx.clone());
+    let bg_manager = crate::multitask::BackgroundTaskManager::new(
+        evt_tx.clone(),
+        provider_snapshot.clone(),
+        cfg.desktop.clone(),
+        emergency_stop.clone(),
+        pictures_dir,
+    );
+    let _multitask_tool_count = crate::multitask::register_multitask_tools(
+        app.world_mut(),
+        bg_manager.clone(),
+        provider_snapshot.clone(),
+        home.root().join("pictures"),
+    );
 
     let agent = spawn_root(app.world_mut(), Name::new("jarvis")).id();
 
@@ -331,6 +360,8 @@ fn run_agent_loop(
                 &evt_tx,
                 &mut agy_backend,
                 &mut persona_prompt,
+                &bg_manager,
+                &provider_snapshot,
             ) {
                 return;
             }
@@ -363,6 +394,8 @@ fn run_agent_loop(
                     &evt_tx,
                     &mut agy_backend,
                     &mut persona_prompt,
+                    &bg_manager,
+                    &provider_snapshot,
                 ) {
                     return;
                 }
@@ -527,9 +560,12 @@ fn handle_command(
     evt_tx: &Sender<AgentEvent>,
     agy_backend: &mut Option<AgyBackend>,
     persona_prompt: &mut String,
+    bg_manager: &crate::multitask::BackgroundTaskManager,
+    provider_snapshot: &crate::multitask::ProviderSnapshot,
 ) -> bool {
     match cmd {
         AgentCommand::Shutdown => {
+            bg_manager.cancel_all();
             if let Some(backend) = agy_backend.take() {
                 backend.cancel();
             }
@@ -590,6 +626,12 @@ fn handle_command(
             }
             clear_pending_approvals(world, evt_tx);
             world.trigger(StopTurn::new(agent));
+            if let Some(mut conv) = world.get_mut::<Conversation>(agent) {
+                *conv = Conversation::default();
+            }
+            if let Some(mut q) = world.get_resource_mut::<LatestUserQuery>() {
+                q.0.clear();
+            }
             world.insert_resource(SessionStore::new(MemoryStore::default()));
             true
         }
@@ -599,6 +641,7 @@ fn handle_command(
         }
         AgentCommand::SetEmergencyStop(active) => {
             if active {
+                bg_manager.cancel_all();
                 if let Some(backend) = agy_backend.as_ref() {
                     backend.cancel();
                 }
@@ -613,6 +656,7 @@ fn handle_command(
             true
         }
         AgentCommand::ConfigureProvider(llm) => {
+            provider_snapshot.update(llm.clone());
             apply_llm_config(
                 world,
                 agent,
@@ -628,6 +672,35 @@ fn handle_command(
         AgentCommand::UpdatePolicy(policy) => {
             if let Some(mut res) = world.get_resource_mut::<PolicyConfig>() {
                 res.0 = policy;
+            }
+            true
+        }
+        AgentCommand::UpdateCloudConfirm(confirm) => {
+            if let Some(mut res) = world.get_resource_mut::<CloudBoundaryState>() {
+                res.confirm_cloud_uploads = confirm;
+            }
+            true
+        }
+        AgentCommand::UpdatePersona(settings) => {
+            if let Some(mut persona) = world.get_resource_mut::<PersonaPromptConfig>() {
+                persona.settings = settings;
+            }
+            if let (Some(persona), Some(skills), Some(mem_res), Some(mem_cfg)) = (
+                world.get_resource::<PersonaPromptConfig>(),
+                world.get_resource::<SkillsPrompt>(),
+                world.get_resource::<SharedMemoryResource>(),
+                world.get_resource::<MemoryConfigResource>(),
+            ) {
+                let base = select_prompt(&persona.settings, persona.voice_mode);
+                let query = world
+                    .get_resource::<LatestUserQuery>()
+                    .map_or("", |q| q.0.as_str());
+                let updated =
+                    compose_full_prompt(base, &skills.0, &mem_res.0, &mem_cfg.0, query);
+                *persona_prompt = updated.clone();
+                if let Some(backend) = agy_backend.as_mut() {
+                    backend.set_persona_prompt(updated);
+                }
             }
             true
         }
@@ -762,26 +835,16 @@ fn gate_tool_calls(
                 "Emergency stop is active. Clear emergency stop to re-enable actions.".to_owned();
             decision.decide(
                 Decider::plugin(jarvis_policy::ORIGIN),
-                Outcome::refused(reason.clone()),
+                Outcome::refused(reason),
             );
-            let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
-                name: name.to_owned(),
-                ok: false,
-                summary: reason,
-            });
             continue;
         }
 
         if let Some(refusal) = app_list_refusal(name, args, &policy.0) {
             decision.decide(
                 Decider::plugin(jarvis_policy::ORIGIN),
-                Outcome::refused(refusal.clone()),
+                Outcome::refused(refusal),
             );
-            let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
-                name: name.to_owned(),
-                ok: false,
-                summary: refusal,
-            });
             continue;
         }
 

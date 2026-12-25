@@ -581,6 +581,8 @@ impl JarvisMemory {
                 ],
             );
         }
+        // Rename legacy JSON after migration so Clear All + restart never resurrects it.
+        let _ = std::fs::rename(json_path, json_path.with_extension("json.migrated"));
     }
 
     fn backfill_embeddings(&mut self) {
@@ -794,6 +796,10 @@ impl JarvisMemory {
         };
 
         let saved = if let Some((mut entry, _)) = existing {
+            if entry.pinned && source == MemorySource::AutoLearned {
+                // Never overwrite manually pinned entries via auto-learning.
+                return Ok(entry);
+            }
             entry.content = content;
             entry.reinforcements = entry.reinforcements.saturating_add(1);
             entry.confidence = (entry.confidence + 0.1).min(1.0);
@@ -908,11 +914,19 @@ impl JarvisMemory {
             .load_entries_meta()
             .into_iter()
             .filter_map(|e| {
+                if e.pinned {
+                    return None;
+                }
                 let c_lower = e.content.to_ascii_lowercase();
+                let overlap = if q_tokens.is_empty() {
+                    0.0
+                } else {
+                    overlap_ratio_tokens(&q_tokens, &c_lower)
+                };
                 if c_lower.contains(&lower)
-                    || e.key.contains(&lower)
-                    || (!q_tokens.is_empty() && overlap_ratio_tokens(&q_tokens, &c_lower) >= 0.65)
-                    || (!q_tokens.is_empty() && fts_hits.get(&e.id).is_some_and(|&s| s >= 0.45))
+                    || (!e.key.is_empty() && e.key.contains(&lower))
+                    || overlap >= 0.65
+                    || (overlap >= 0.45 && fts_hits.get(&e.id).is_some_and(|&s| s >= 0.60))
                 {
                     Some(e.id)
                 } else {
@@ -1058,11 +1072,40 @@ impl JarvisMemory {
                 continue;
             }
 
-            if let Some(name) = strip_prefix_case_insensitive(clause, "my name is ")
-                .or_else(|| strip_prefix_case_insensitive(clause, "call me "))
-            {
+            let name_match = strip_prefix_case_insensitive(clause, "my name is ")
+                .map(|n| (n, false))
+                .or_else(|| strip_prefix_case_insensitive(clause, "call me ").map(|n| (n, true)));
+            if let Some((name, is_call_me)) = name_match {
                 let words: Vec<&str> = name.split_whitespace().collect();
-                if (1..=4).contains(&words.len())
+                let first_lower = words.first().map(|w| w.to_ascii_lowercase());
+                let rejected_call_me = is_call_me
+                    && first_lower.as_deref().is_some_and(|w| {
+                        matches!(
+                            w,
+                            "back"
+                                | "later"
+                                | "tomorrow"
+                                | "soon"
+                                | "today"
+                                | "tonight"
+                                | "now"
+                                | "when"
+                                | "if"
+                                | "in"
+                                | "at"
+                                | "on"
+                                | "a"
+                                | "an"
+                                | "the"
+                                | "about"
+                                | "with"
+                                | "up"
+                                | "over"
+                                | "out"
+                        )
+                    });
+                if !rejected_call_me
+                    && (1..=4).contains(&words.len())
                     && words
                         .iter()
                         .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'))
@@ -1123,9 +1166,8 @@ impl JarvisMemory {
 
             if let Some(val) = strip_prefix_case_insensitive(clause, "from now on, ")
                 .or_else(|| strip_prefix_case_insensitive(clause, "from now on "))
-                .or_else(|| strip_prefix_case_insensitive(clause, "please don't "))
-                .or_else(|| strip_prefix_case_insensitive(clause, "instead of "))
-                .or_else(|| strip_prefix_case_insensitive(clause, "actually, "))
+                .or_else(|| strip_prefix_case_insensitive(clause, "don't ever "))
+                .or_else(|| strip_prefix_case_insensitive(clause, "stop calling me "))
                 .or_else(|| {
                     if clause.len() >= 10 {
                         strip_prefix_case_insensitive(clause, "always ")
@@ -1261,6 +1303,7 @@ fn init_schema(conn: &Connection) {
     let _ = conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
          PRAGMA cache_size = -1024;
          PRAGMA temp_store = MEMORY;
 
@@ -1379,6 +1422,14 @@ impl SharedMemory {
         self.0
             .lock()
             .map(|g| g.snapshot_entries())
+            .unwrap_or_default()
+    }
+
+    /// Returns both the entry snapshot and semantic-index availability under one lock.
+    pub fn snapshot_ui_state(&self) -> (Vec<MemoryEntry>, bool) {
+        self.0
+            .lock()
+            .map(|g| (g.snapshot_entries(), g.embedding_available))
             .unwrap_or_default()
     }
 

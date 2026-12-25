@@ -14,7 +14,7 @@ use rodio::source::Source;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -33,11 +33,13 @@ pub enum PlaybackCommand {
         samples: Vec<f32>,
         sample_rate: u32,
         envelope: Vec<f32>,
+        generation: u64,
     },
     PlayImmediate {
         samples: Vec<f32>,
         sample_rate: u32,
         envelope: Vec<f32>,
+        generation: u64,
     },
     Stop,
     SetVolume(f32),
@@ -51,6 +53,7 @@ pub enum PlaybackCommand {
 pub struct AudioPlayer {
     tx: mpsc::Sender<PlaybackCommand>,
     pending_plays: Arc<AtomicUsize>,
+    play_generation: Arc<AtomicU64>,
     pub is_speaking: Arc<AtomicBool>,
     device_sample_rate: Arc<AtomicU32>,
     active_device_name: Arc<Mutex<Option<String>>>,
@@ -310,7 +313,7 @@ struct EchoTapSource<S: Source<Item = f32>> {
 
 impl<S: Source<Item = f32>> EchoTapSource<S> {
     fn new(inner: S, tx: mpsc::SyncSender<Vec<f32>>, sink_rate: u32) -> Self {
-        let rate = sink_rate.max(crate::audio::aec::AEC_SAMPLE_RATE);
+        let rate = sink_rate.max(1);
         Self {
             inner,
             tx,
@@ -363,10 +366,18 @@ impl<S: Source<Item = f32>> Iterator for EchoTapSource<S> {
         self.acc += sample;
         self.count += 1;
         self.phase += 1.0;
-        while self.phase >= self.step && self.count > 0 {
-            self.out.push(self.acc / self.count as f32);
-            self.acc = 0.0;
-            self.count = 0;
+        let avg = self.acc / self.count.max(1) as f32;
+        while self.phase >= self.step {
+            let out_sample = if self.count > 0 {
+                let s = self.acc / self.count as f32;
+                self.acc = 0.0;
+                self.count = 0;
+                s
+            } else {
+                // Upsampling (< 16 kHz sinks such as 8 kHz Bluetooth HFP).
+                avg
+            };
+            self.out.push(out_sample);
             self.phase -= self.step;
             if self.out.len() >= 128 {
                 self.flush();
@@ -469,11 +480,13 @@ impl AudioPlayer {
         let (tx, rx) = mpsc::channel::<PlaybackCommand>();
         let (echo_tx, echo_rx) = mpsc::sync_channel::<Vec<f32>>(128);
         let pending_plays = Arc::new(AtomicUsize::new(0));
+        let play_generation = Arc::new(AtomicU64::new(0));
         let is_speaking = Arc::new(AtomicBool::new(false));
         let device_sample_rate = Arc::new(AtomicU32::new(0));
         let active_device_name = Arc::new(Mutex::new(None));
 
         let pending_plays_t = Arc::clone(&pending_plays);
+        let play_generation_t = Arc::clone(&play_generation);
         let is_speaking_t = Arc::clone(&is_speaking);
         let output_level_t = Arc::clone(&output_level);
         let device_sample_rate_t = Arc::clone(&device_sample_rate);
@@ -570,8 +583,10 @@ impl AudioPlayer {
                             samples,
                             sample_rate,
                             envelope: prepared_envelope,
+                            generation,
                         }) => {
-                            if let Some(player) = player.as_mut()
+                            if generation == play_generation_t.load(Ordering::Acquire)
+                                && let Some(player) = player.as_mut()
                                 && !samples.is_empty()
                             {
                                 let dur_secs = samples.len() as f32 / sample_rate.max(1) as f32;
@@ -592,7 +607,7 @@ impl AudioPlayer {
                                 let start = active_until.filter(|t| *t > now).unwrap_or(now);
                                 active_until = Some(start + Duration::from_secs_f32(dur_secs));
 
-                                let channels = NonZeroU16::new(1).expect("non-zero");
+                                let channels = NonZeroU16::MIN;
                                 let (out_samples, out_sr) = if sample_rate != sink_sample_rate {
                                     (
                                         resample_audio_sinc(&samples, sample_rate, sink_sample_rate),
@@ -601,7 +616,8 @@ impl AudioPlayer {
                                 } else {
                                     (samples, sample_rate.max(1))
                                 };
-                                let sr = std::num::NonZeroU32::new(out_sr).expect("non-zero");
+                                let sr = std::num::NonZeroU32::new(out_sr)
+                                    .unwrap_or(std::num::NonZeroU32::MIN);
                                 let src = EchoTapSource::new(
                                     SamplesBuffer::new(channels, sr, out_samples),
                                     echo_tx.clone(),
@@ -616,8 +632,10 @@ impl AudioPlayer {
                             samples,
                             sample_rate,
                             envelope: prepared_envelope,
+                            generation,
                         }) => {
-                            if let Some(player) = player.as_mut()
+                            if generation == play_generation_t.load(Ordering::Acquire)
+                                && let Some(player) = player.as_mut()
                                 && !samples.is_empty()
                             {
                                 if !player.empty() {
@@ -634,7 +652,7 @@ impl AudioPlayer {
                                 envelope_origin = Some(now);
                                 active_until = Some(now + Duration::from_secs_f32(dur_secs));
 
-                                let channels = NonZeroU16::new(1).expect("non-zero");
+                                let channels = NonZeroU16::MIN;
                                 let (out_samples, out_sr) = if sample_rate != sink_sample_rate {
                                     (
                                         resample_audio_sinc(&samples, sample_rate, sink_sample_rate),
@@ -643,7 +661,8 @@ impl AudioPlayer {
                                 } else {
                                     (samples, sample_rate.max(1))
                                 };
-                                let sr = std::num::NonZeroU32::new(out_sr).expect("non-zero");
+                                let sr = std::num::NonZeroU32::new(out_sr)
+                                    .unwrap_or(std::num::NonZeroU32::MIN);
                                 let src = EchoTapSource::new(
                                     SamplesBuffer::new(channels, sr, out_samples),
                                     echo_tx.clone(),
@@ -750,6 +769,7 @@ impl AudioPlayer {
             Self {
                 tx,
                 pending_plays,
+                play_generation,
                 is_speaking,
                 device_sample_rate,
                 active_device_name,
@@ -783,6 +803,7 @@ impl AudioPlayer {
         let player = Self {
             tx,
             pending_plays: Arc::new(AtomicUsize::new(0)),
+            play_generation: Arc::new(AtomicU64::new(0)),
             is_speaking: Arc::new(AtomicBool::new(false)),
             device_sample_rate: Arc::new(AtomicU32::new(0)),
             active_device_name: Arc::new(Mutex::new(None)),
@@ -810,6 +831,11 @@ impl AudioPlayer {
         self.play_samples_with_envelope(samples, sample_rate, envelope);
     }
 
+    /// Returns the current playback generation (bumped synchronously on every `stop()`).
+    pub fn current_generation(&self) -> u64 {
+        self.play_generation.load(Ordering::Acquire)
+    }
+
     /// Appends PCM samples whose resampling and RMS envelope were already prepared on the
     /// caller's thread (keeping the playback thread free of per-utterance analysis).
     pub fn play_samples_with_envelope(
@@ -818,13 +844,31 @@ impl AudioPlayer {
         sample_rate: u32,
         envelope: Vec<f32>,
     ) {
-        if samples.is_empty() {
+        self.play_samples_with_envelope_gen(
+            samples,
+            sample_rate,
+            envelope,
+            self.play_generation.load(Ordering::Acquire),
+        );
+    }
+
+    /// Generation-stamped variant that discards audio automatically if `stop()` ran
+    /// while the caller was trimming/resampling/computing the envelope.
+    pub fn play_samples_with_envelope_gen(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        envelope: Vec<f32>,
+        generation: u64,
+    ) {
+        if samples.is_empty() || generation != self.play_generation.load(Ordering::Acquire) {
             return;
         }
         self.send_with_pending(PlaybackCommand::PlaySamples {
             samples,
             sample_rate,
             envelope,
+            generation,
         });
     }
 
@@ -848,14 +892,18 @@ impl AudioPlayer {
         if samples.is_empty() {
             return;
         }
+        let generation = self.play_generation.load(Ordering::Acquire);
         self.send_with_pending(PlaybackCommand::PlayImmediate {
             samples,
             sample_rate,
             envelope,
+            generation,
         });
     }
 
     pub fn stop(&self) {
+        self.play_generation.fetch_add(1, Ordering::AcqRel);
+        self.is_speaking.store(false, Ordering::Release);
         let _ = self.tx.send(PlaybackCommand::Stop);
     }
 

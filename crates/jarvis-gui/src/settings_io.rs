@@ -815,8 +815,14 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
 
     let body = toml::to_string_pretty(&file)
         .map_err(|err| format!("failed to serialize settings.toml: {err}"))?;
-    std::fs::write(&path, body)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, body)
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path)
+            .map_err(|err| format!("failed to commit {}: {err}", path.display()))?;
+    }
 
     Ok(path)
 }
@@ -882,13 +888,18 @@ pub fn load_chat_history(home: &PortableHome) -> Vec<(String, String)> {
     entries.into_iter().skip(skip).collect()
 }
 
-/// Saves up to the latest 100 chat entries to `logs/chat_history.json`.
+/// Saves up to the latest 100 chat entries atomically to `logs/chat_history.json`.
 pub fn save_chat_history(home: &PortableHome, history: &[(String, String)]) {
     let _ = std::fs::create_dir_all(home.logs_dir());
     let skip = history.len().saturating_sub(100);
     let trimmed: Vec<&(String, String)> = history.iter().skip(skip).collect();
     if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
-        let _ = std::fs::write(chat_history_path(home), json);
+        let path = chat_history_path(home);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -936,8 +947,14 @@ pub fn load_skills_prompt(skills_dir: &Path) -> String {
 
     skill_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
+    const MAX_SKILL_BYTES: usize = 4_096;
+    const MAX_TOTAL_SKILL_BYTES: usize = 16_384;
+    let mut total_bytes = 0usize;
     let mut sections: Vec<String> = Vec::new();
     for (name, path) in skill_files {
+        if total_bytes >= MAX_TOTAL_SKILL_BYTES {
+            break;
+        }
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -945,7 +962,17 @@ pub fn load_skills_prompt(skills_dir: &Path) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        sections.push(format!("### Skill: {name}\n{trimmed}"));
+        let budget = MAX_SKILL_BYTES.min(MAX_TOTAL_SKILL_BYTES - total_bytes);
+        let mut slice = trimmed;
+        if slice.len() > budget {
+            let mut end = budget;
+            while end > 0 && !slice.is_char_boundary(end) {
+                end -= 1;
+            }
+            slice = &slice[..end];
+        }
+        total_bytes += slice.len();
+        sections.push(format!("### Skill: {name}\n{slice}"));
     }
 
     if sections.is_empty() {
@@ -1016,10 +1043,17 @@ pub fn is_launch_on_startup_enabled() -> bool {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let exe_lower = exe.to_string_lossy().to_ascii_lowercase();
         hkcu.open_subkey_with_flags(STARTUP_RUN_KEY, KEY_READ)
             .ok()
             .and_then(|key| key.get_value::<String, _>(STARTUP_VALUE_NAME).ok())
-            .is_some_and(|val| !val.trim().is_empty())
+            .is_some_and(|val| {
+                let norm = val.trim().trim_matches('"').to_ascii_lowercase();
+                !norm.is_empty() && norm == exe_lower
+            })
     }
     #[cfg(not(target_os = "windows"))]
     {

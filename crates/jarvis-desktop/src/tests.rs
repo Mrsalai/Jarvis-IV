@@ -1,50 +1,4 @@
-#[cfg(feature = "harness")]
-use rig_core::message::ToolName;
-#[cfg(feature = "harness")]
-use rig_harness::prelude::*;
-
 use super::*;
-
-#[cfg(feature = "harness")]
-#[test]
-fn stages_are_ordered() {
-    rig_defaults_test_support::assert_stages_ordered(JarvisDesktopPlugin);
-}
-
-#[cfg(feature = "harness")]
-#[test]
-fn registers_all_desktop_tools_with_valid_schemas() {
-    let mut app = App::new();
-    app.add_plugins(AgentPlugin)
-        .add_plugins(JarvisDesktopPlugin);
-
-    let defs: Vec<String> = app
-        .world_mut()
-        .query::<&ToolDef>()
-        .iter(app.world())
-        .map(|def| def.0.name.as_str().to_owned())
-        .collect();
-
-    assert_eq!(defs.len(), DESKTOP_TOOL_COUNT);
-    for required in [
-        "list_windows",
-        "focus_window",
-        "capture_screen",
-        "click_element",
-        "set_text",
-        "launch_app",
-        "keyboard_press",
-        "undo_last_action",
-    ] {
-        let expected = ToolName::new(required).ok();
-        assert!(
-            expected
-                .as_ref()
-                .is_some_and(|name| defs.iter().any(|d| d == name.as_str())),
-            "missing tool `{required}`"
-        );
-    }
-}
 
 #[test]
 fn app_and_url_policy_helpers_enforce_lists() {
@@ -74,6 +28,8 @@ fn parse_key_combo_recognizes_standard_chords() {
         Some(vec![0x12, 0x09])
     );
     assert!(desktop_control::is_destructive_key_combo("Alt+F4"));
+    assert!(desktop_control::is_destructive_key_combo("Win+D"));
+    assert!(desktop_control::is_destructive_key_combo("Win+M"));
     assert!(!desktop_control::is_destructive_key_combo("Ctrl+C"));
 }
 
@@ -81,4 +37,48 @@ fn parse_key_combo_recognizes_standard_chords() {
 #[test]
 fn list_windows_does_not_panic() {
     let _windows = desktop_control::list_windows();
+}
+
+#[test]
+fn tool_count_matches_mcp_definitions() {
+    assert_eq!(desktop_control::tool_definitions_mcp().len(), DESKTOP_TOOL_COUNT);
+}
+
+#[test]
+fn creative_shape_to_strokes_and_render_picture_work() {
+    let map = creative::CanvasMapping {
+        x: 100.0,
+        y: 200.0,
+        width: 500.0,
+        height: 400.0,
+        normalized: true,
+    };
+    let star = serde_json::json!({ "type": "star", "cx": 0.5, "cy": 0.5, "outer_r": 0.4, "points": 5 });
+    let strokes = creative::shape_to_strokes(&star, Some(&map)).ok();
+    assert!(
+        strokes
+            .as_ref()
+            .is_some_and(|s| s.len() == 1 && s.first().is_some_and(|pts| pts.len() == 11))
+    );
+
+    let dir = std::env::temp_dir().join("jarvis_creative_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    config::set_pictures_dir(dir.clone());
+    let out = creative::execute_render_picture(&serde_json::json!({
+        "width": 256,
+        "height": 256,
+        "normalized": true,
+        "filename": "test_orb",
+        "open_after": false,
+        "background": { "top": "#07111F", "bottom": "#02060D" },
+        "layers": [
+            { "type": "circle", "cx": 0.5, "cy": 0.5, "r": 0.35, "fill": "#00D4FF", "opacity": 0.6 },
+            { "type": "star", "cx": 0.5, "cy": 0.5, "outer_r": 0.2, "fill": "#F59E0B", "stroke": "#FFFFFF", "stroke_width": 2.0 }
+        ]
+    }));
+    assert!(out.is_ok(), "render_picture failed: {out:?}");
+    let png = dir.join("test_orb.png");
+    assert!(png.is_file());
+    assert!(std::fs::metadata(&png).map(|m| m.len()).unwrap_or(0) > 500);
+    let _ = std::fs::remove_dir_all(&dir);
 }

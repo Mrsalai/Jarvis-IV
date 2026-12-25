@@ -171,19 +171,42 @@ impl EchoCanceller {
 
             let window = &history[*pos..*pos + FILTER_LEN];
             *norm_recalc_counter = norm_recalc_counter.wrapping_add(1);
-            let mut predicted = 0.0f32;
+            let predicted;
             if *norm_recalc_counter >= FILTER_LEN as u32 {
                 *norm_recalc_counter = 0;
-                let mut exact_norm = 0.0f32;
-                for (w, tap) in weights.iter().zip(window.iter()) {
-                    predicted += *w * *tap;
-                    exact_norm += *tap * *tap;
+                let (mut p0, mut p1, mut p2, mut p3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let (mut n0, mut n1, mut n2, mut n3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for (wc, tc) in weights
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(window.as_chunks::<4>().0.iter())
+                {
+                    p0 += wc[0] * tc[0];
+                    p1 += wc[1] * tc[1];
+                    p2 += wc[2] * tc[2];
+                    p3 += wc[3] * tc[3];
+                    n0 += tc[0] * tc[0];
+                    n1 += tc[1] * tc[1];
+                    n2 += tc[2] * tc[2];
+                    n3 += tc[3] * tc[3];
                 }
-                *norm = exact_norm;
+                predicted = (p0 + p1) + (p2 + p3);
+                *norm = (n0 + n1) + (n2 + n3);
             } else {
-                for (w, tap) in weights.iter().zip(window.iter()) {
-                    predicted += *w * *tap;
+                let (mut p0, mut p1, mut p2, mut p3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for (wc, tc) in weights
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(window.as_chunks::<4>().0.iter())
+                {
+                    p0 += wc[0] * tc[0];
+                    p1 += wc[1] * tc[1];
+                    p2 += wc[2] * tc[2];
+                    p3 += wc[3] * tc[3];
                 }
+                predicted = (p0 + p1) + (p2 + p3);
                 *norm = (*norm + x * x - old_x * old_x).max(0.0);
             }
             let norm = *norm;

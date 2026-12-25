@@ -282,6 +282,8 @@ pub fn is_destructive_key_combo(combo: &str) -> bool {
     (has("alt") && has("f4"))
         || (has("ctrl") && has("w"))
         || (has("ctrl") && has("f4"))
+        || (has("win") && has("d"))
+        || (has("win") && has("m"))
         || (has("win") && has("l"))
         || (has("win") && has("r"))
         || (has("win") && has("x"))
@@ -590,11 +592,18 @@ fn capture_bgra_rect(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>>
 
         let old_obj = SelectObject(mem_dc, bitmap);
         let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
+        // Win32 GetDIBits requires the bitmap NOT be selected into a DC.
+        SelectObject(mem_dc, old_obj);
 
-        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut pixels = Vec::new();
         let mut dib_ok = 0;
 
         if blt_ok != 0 {
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| anyhow!("screen capture dimensions overflow: {width}x{height}"))?;
+            pixels = vec![0u8; byte_len];
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -624,7 +633,6 @@ fn capture_bgra_rect(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>>
             );
         }
 
-        SelectObject(mem_dc, old_obj);
         DeleteObject(bitmap);
         DeleteDC(mem_dc);
         ReleaseDC(0, screen_dc);
@@ -707,12 +715,12 @@ pub fn capture_screen_jpeg(_max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u
 }
 
 /// Capture a screen region as a JPEG image (quality 75), clamping the requested rectangle to the
-/// virtual screen bounds. Returns `(jpeg_bytes, img_w, img_h)`.
+/// virtual screen bounds. Returns `(jpeg_bytes, img_w, img_h, clamped_rect)`.
 #[cfg(target_os = "windows")]
 pub fn capture_region_jpeg(
     region: ScreenRect,
     max_width: u32,
-) -> Result<(Vec<u8>, u32, u32)> {
+) -> Result<(Vec<u8>, u32, u32, ScreenRect)> {
     if region.width <= 0 || region.height <= 0 {
         bail!(
             "screen region is empty: {}x{}",
@@ -741,19 +749,20 @@ pub fn capture_region_jpeg(
                 clamped.width, clamped.height, clamped.x, clamped.y
             )
         })?;
-    encode_bgra_to_jpeg(
+    let (jpeg, img_w, img_h) = encode_bgra_to_jpeg(
         &pixels,
         clamped.width as u32,
         clamped.height as u32,
         max_width,
-    )
+    )?;
+    Ok((jpeg, img_w, img_h, clamped))
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_region_jpeg(
     _region: ScreenRect,
     _max_width: u32,
-) -> Result<(Vec<u8>, u32, u32)> {
+) -> Result<(Vec<u8>, u32, u32, ScreenRect)> {
     bail!("desktop_control is only supported on Windows")
 }
 
@@ -919,39 +928,52 @@ mod ai_cursor {
 
             let mut msg: MSG = std::mem::zeroed();
             let mut visible = false;
+            let mut hide_at: Option<std::time::Instant> = None;
             loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
                 }
                 let timeout = if visible {
-                    Duration::from_millis(AUTO_HIDE_MS)
+                    Duration::from_millis(50)
                 } else {
-                    Duration::from_secs(60)
+                    Duration::from_millis(250)
                 };
                 match rx.recv_timeout(timeout) {
-                    Ok(OverlayCmd::ShowAt(x, y)) => {
-                        let left = x - OVERLAY_SIZE / 2;
-                        let top = y - OVERLAY_SIZE / 2;
-                        let _ = SetWindowPos(
-                            hwnd,
-                            0,
-                            left,
-                            top,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-                        );
-                        visible = true;
-                    }
-                    Ok(OverlayCmd::Hide) => {
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                        visible = false;
+                    Ok(mut cmd) => {
+                        // Coalesce consecutive ShowAt updates during fast strokes.
+                        while let Ok(next) = rx.try_recv() {
+                            cmd = next;
+                        }
+                        match cmd {
+                            OverlayCmd::ShowAt(x, y) => {
+                                let left = x - OVERLAY_SIZE / 2;
+                                let top = y - OVERLAY_SIZE / 2;
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    0,
+                                    left,
+                                    top,
+                                    0,
+                                    0,
+                                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                                );
+                                visible = true;
+                                hide_at =
+                                    Some(std::time::Instant::now() + Duration::from_millis(AUTO_HIDE_MS));
+                            }
+                            OverlayCmd::Hide => {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                visible = false;
+                                hide_at = None;
+                            }
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        if visible {
+                        if visible && hide_at.is_some_and(|t| std::time::Instant::now() >= t) {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                             visible = false;
+                            hide_at = None;
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -963,8 +985,40 @@ mod ai_cursor {
 
 #[cfg(target_os = "windows")]
 fn set_real_cursor(x: i32, y: i32) -> Result<()> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
 
+    if let Ok(bounds) = virtual_screen_rect()
+        && bounds.width > 1
+        && bounds.height > 1
+    {
+        let nx = (((x - bounds.x) as i64) * 65_535 + (bounds.width as i64) / 2)
+            / ((bounds.width - 1).max(1) as i64);
+        let ny = (((y - bounds.y) as i64) * 65_535 + (bounds.height as i64) / 2)
+            / ((bounds.height - 1).max(1) as i64);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: nx.clamp(0, 65_535) as i32,
+                    dy: ny.clamp(0, 65_535) as i32,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        if sent == 1 {
+            return Ok(());
+        }
+    }
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
     let ok = unsafe { SetCursorPos(x, y) };
     if ok == 0 {
         bail!("SetCursorPos({x}, {y}) failed");
@@ -1039,6 +1093,63 @@ impl Drop for CursorRestoreGuard {
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn execute_mouse_stroke_path(points: &[(i32, i32)], step_delay_ms: u64) -> Result<()> {
+    use std::thread;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    };
+
+    if points.len() < 2 {
+        return Ok(());
+    }
+    ensure_dpi_aware();
+    let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
+    let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
+
+    let (sx, sy) = points[0];
+    if separate {
+        ai_cursor::show_at(sx, sy);
+    }
+    set_real_cursor(sx, sy)?;
+    thread::sleep(Duration::from_millis(8));
+    send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0)?;
+    thread::sleep(Duration::from_millis(6));
+
+    let mut move_res = Ok(());
+    for &(px, py) in points.iter().skip(1) {
+        if emergency_stop_requested() {
+            move_res = Err(anyhow!("Emergency stop triggered mid-stroke."));
+            break;
+        }
+        if separate {
+            ai_cursor::show_at(px, py);
+        }
+        if let Err(err) = set_real_cursor(px, py) {
+            move_res = Err(err);
+            break;
+        }
+        if step_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(step_delay_ms));
+        }
+    }
+
+    let up_res = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
+    if separate {
+        thread::sleep(Duration::from_millis(8));
+    } else if step_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(4));
+    }
+    move_res.and(up_res)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn execute_mouse_stroke_path(_points: &[(i32, i32)], _step_delay_ms: u64) -> Result<()> {
+    bail!("execute_mouse_stroke_path is only supported on Windows")
+}
+
+#[cfg(target_os = "windows")]
 pub fn mouse_click(
     x: Option<i32>,
     y: Option<i32>,
@@ -1095,9 +1206,8 @@ pub fn mouse_click(
         }
     }
 
-    if let Some((sx, sy)) = saved {
+    if saved.is_some() {
         thread::sleep(Duration::from_millis(10));
-        let _ = set_real_cursor(sx, sy);
     }
 
     click_res
@@ -1139,6 +1249,10 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     let dy = f64::from(y2) - f64::from(y1);
     let mut move_res = Ok(());
     for step in 1..=steps {
+        if emergency_stop_requested() {
+            move_res = Err(anyhow!("Emergency stop triggered mid-drag."));
+            break;
+        }
         let t = step as f64 / steps as f64;
         let ix = (f64::from(x1) + dx * t).round() as i32;
         let iy = (f64::from(y1) + dy * t).round() as i32;
@@ -1155,9 +1269,8 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     thread::sleep(Duration::from_millis(10));
     let up_res = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
 
-    if let Some((sx, sy)) = saved {
+    if saved.is_some() {
         thread::sleep(Duration::from_millis(10));
-        let _ = set_real_cursor(sx, sy);
     }
 
     move_res.and(up_res)
@@ -1196,9 +1309,8 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
     let wheel_units = delta.saturating_mul(120);
     let scroll_res = send_mouse_input(MOUSEEVENTF_WHEEL, wheel_units as u32);
 
-    if let Some((sx, sy)) = saved {
+    if saved.is_some() {
         thread::sleep(Duration::from_millis(10));
-        let _ = set_real_cursor(sx, sy);
     }
 
     scroll_res
@@ -1695,23 +1807,64 @@ fn enumerate_monitors() -> Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
     monitors
 }
 
+/// Restores a minimized window and returns its refreshed bounds so snap/resize/move
+/// never compute coordinates from Windows' iconic `(-32000, -32000)` sentinel rect.
+#[cfg(target_os = "windows")]
+fn restore_if_iconic(matched: &WindowInfo) -> WindowInfo {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, SW_RESTORE, ShowWindow,
+    };
+
+    let mut refreshed = matched.clone();
+    unsafe {
+        if IsIconic(matched.hwnd) != 0 {
+            ShowWindow(matched.hwnd, SW_RESTORE);
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(matched.hwnd, &mut r) != 0 {
+                refreshed.x = r.left;
+                refreshed.y = r.top;
+                refreshed.width = (r.right - r.left).max(1);
+                refreshed.height = (r.bottom - r.top).max(1);
+            }
+        }
+    }
+    refreshed
+}
+
+/// Finds a visible window matching `query` using the alias-aware ranker.
+#[cfg(target_os = "windows")]
+pub fn find_window_matching(query: &str) -> Option<WindowInfo> {
+    rank_window(&list_windows(), query)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn find_window_matching(_query: &str) -> Option<WindowInfo> {
+    None
+}
+
 #[cfg(target_os = "windows")]
 pub fn snap_window(query: &str, edge: SnapEdge) -> Result<String> {
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
     };
 
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let matched = restore_if_iconic(&matched);
     let monitor = unsafe { MonitorFromWindow(matched.hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor == 0 {
         bail!("MonitorFromWindow failed for '{}'", matched.title);
     }
     let target = snap_rect(monitor_work_area(monitor)?, edge);
     let ok = unsafe {
-        ShowWindow(matched.hwnd, SW_RESTORE);
         SetWindowPos(
             matched.hwnd,
             0,
@@ -1798,15 +1951,15 @@ pub fn resized_window_rect(current: &WindowInfo, width: i32, height: i32) -> Res
 #[cfg(target_os = "windows")]
 pub fn resize_window(query: &str, width: i32, height: i32) -> Result<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
     };
 
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let matched = restore_if_iconic(&matched);
     let target = resized_window_rect(&matched, width, height)?;
     let ok = unsafe {
-        ShowWindow(matched.hwnd, SW_RESTORE);
         SetWindowPos(
             matched.hwnd,
             0,
@@ -1854,12 +2007,13 @@ pub fn close_window(_query: &str) -> Result<String> {
 pub fn move_window_to_monitor(query: &str, direction: MonitorDirection) -> Result<String> {
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
     };
 
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let matched = restore_if_iconic(&matched);
     let monitors = enumerate_monitors();
     if monitors.is_empty() {
         bail!("no monitors found for moving '{}'", matched.title);
@@ -1877,7 +2031,6 @@ pub fn move_window_to_monitor(query: &str, direction: MonitorDirection) -> Resul
     let x = work.x + (work.width - width) / 2;
     let y = work.y + (work.height - height) / 2;
     let ok = unsafe {
-        ShowWindow(matched.hwnd, SW_RESTORE);
         SetWindowPos(
             matched.hwnd,
             0,
@@ -1901,6 +2054,63 @@ pub fn move_window_to_monitor(query: &str, direction: MonitorDirection) -> Resul
         target_index + 1,
         monitors.len()
     ))
+}
+
+#[cfg(target_os = "windows")]
+pub fn move_window_to_monitor_index(query: &str, target_index: usize) -> Result<String> {
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+    };
+
+    ensure_dpi_aware();
+    let matched = rank_window(&list_windows(), query)
+        .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    let matched = restore_if_iconic(&matched);
+    let monitors = enumerate_monitors();
+    let Some(&target_monitor) = monitors.get(target_index) else {
+        bail!(
+            "monitor index {target_index} out of range (found {} monitor(s))",
+            monitors.len()
+        );
+    };
+    let current_monitor = unsafe { MonitorFromWindow(matched.hwnd, MONITOR_DEFAULTTONEAREST) };
+    if current_monitor == target_monitor {
+        return Ok(format!(
+            "'{}' is already on monitor {}.",
+            matched.title, target_index
+        ));
+    }
+    let work = monitor_work_area(target_monitor)?;
+    let width = matched.width.min(work.width).max(1);
+    let height = matched.height.min(work.height).max(1);
+    let x = work.x + (work.width - width) / 2;
+    let y = work.y + (work.height - height) / 2;
+    let ok = unsafe {
+        SetWindowPos(
+            matched.hwnd,
+            0,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if ok == 0 {
+        bail!("SetWindowPos failed while moving '{}'", matched.title);
+    }
+    Ok(format!(
+        "Moved '{}' to monitor {target_index} ({}/{}) centered at ({x}, {y}).",
+        matched.title,
+        target_index + 1,
+        monitors.len()
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn move_window_to_monitor_index(_query: &str, _target_index: usize) -> Result<String> {
+    bail!("desktop_control is only supported on Windows")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2859,10 +3069,14 @@ pub fn normalize_installed_app_phrases(text: &str, app_names: &[String]) -> Stri
     let mut i = 0usize;
     while i < words.len() {
         let context = context_verb(i);
+        if !context {
+            i += 1;
+            continue;
+        }
         let mut best: Option<(u8, usize, String)> = None;
         for pat in &patterns {
             let n = pat.words.len();
-            if !pat.alias && context && i + n <= words.len() {
+            if !pat.alias && i + n <= words.len() {
                 let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
                 if exact {
                     let quality = 5u8;
@@ -2875,7 +3089,7 @@ pub fn normalize_installed_app_phrases(text: &str, app_names: &[String]) -> Stri
                     continue;
                 }
             }
-            if pat.alias && context && i + n <= words.len() {
+            if pat.alias && i + n <= words.len() {
                 let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
                 if exact {
                     let quality = 4u8;
@@ -2893,40 +3107,22 @@ pub fn normalize_installed_app_phrases(text: &str, app_names: &[String]) -> Stri
                 let max_window = (n + 2).min(words.len().saturating_sub(i));
                 let mut matched_compact = false;
                 for window in (n - 1).max(1)..=max_window {
-                    if window == n {
-                        let exact_compact = (0..n)
-                            .map(|k| words[i + k].2.as_str())
-                            .collect::<String>()
-                            == pat.compact;
-                        if exact_compact && context {
-                            let quality = 4u8;
-                            let replace = best
-                                .as_ref()
-                                .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
-                            if replace {
-                                best = Some((quality, window, pat.canonical.clone()));
-                            }
-                            matched_compact = true;
-                            break;
+                    let joined = (0..window)
+                        .map(|k| words[i + k].2.as_str())
+                        .collect::<String>();
+                    if joined == pat.compact {
+                        let quality = 4u8;
+                        let replace = best
+                            .as_ref()
+                            .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
+                        if replace {
+                            best = Some((quality, window, pat.canonical.clone()));
                         }
-                    } else if window != n {
-                        let joined = (0..window)
-                            .map(|k| words[i + k].2.as_str())
-                            .collect::<String>();
-                        if joined == pat.compact && context {
-                            let quality = 4u8;
-                            let replace = best
-                                .as_ref()
-                                .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
-                            if replace {
-                                best = Some((quality, window, pat.canonical.clone()));
-                            }
-                            matched_compact = true;
-                            break;
-                        }
+                        matched_compact = true;
+                        break;
                     }
                 }
-                if !matched_compact && context && i + n <= words.len() {
+                if !matched_compact && i + n <= words.len() {
                     let matches = (0..n)
                         .filter(|k| words[i + *k].2 == pat.words[*k])
                         .count();
@@ -3185,6 +3381,11 @@ pub fn launch_app(target: &str) -> Result<()> {
             .with_context(|| format!("failed to open URL '{trimmed}'"))?;
         return Ok(());
     }
+    if lower.starts_with("www.") {
+        let url = format!("https://{trimmed}");
+        open::that_detached(&url).with_context(|| format!("failed to open URL '{url}'"))?;
+        return Ok(());
+    }
 
     let cleaned = clean_app_target(trimmed);
     if cleaned.is_empty() {
@@ -3394,13 +3595,13 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "desktop_actions",
-            description: "Execute multiple desktop actions sequentially in a single tool call (much faster than separate calls). Each step object must have 'action' (mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_press, focus_window, launch_app, click_element, set_text, select_menu_item, resize_window, snap_window, maximize_window, minimize_window, move_window_to_monitor, wait) plus that action's fields ('wait' takes 'ms' clamped to 0..=3000).",
+            description: "Execute multiple desktop actions sequentially in a single tool call (much faster than separate calls). Each step object must have 'action' (mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_press, focus_window, launch_app, click_element, set_text, select_menu_item, resize_window, snap_window, maximize_window, minimize_window, move_window_to_monitor, draw_strokes, draw_shapes, wait) plus that action's fields ('wait' takes 'ms' clamped to 0..=3000).",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered list of action objects to execute.",
+                        "description": "Ordered list of action objects to execute (max 50).",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -3423,6 +3624,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                                         "maximize_window",
                                         "minimize_window",
                                         "move_window_to_monitor",
+                                        "draw_strokes",
+                                        "draw_shapes",
                                         "wait"
                                     ]
                                 },
@@ -3504,12 +3707,16 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "snap_window",
-            description: "Snap a named window to the left or right half of its current monitor.",
+            description: "Snap a named window to a half, quarter, or centered position on its current monitor.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "title_query": { "type": "string", "description": "Window title query." },
-                    "edge": { "type": "string", "enum": ["left", "right"], "description": "Screen half to snap to." }
+                    "edge": {
+                        "type": "string",
+                        "enum": ["left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center"],
+                        "description": "Screen region to snap to."
+                    }
                 },
                 "required": ["title_query", "edge"]
             }),
@@ -3698,6 +3905,108 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "required": ["action"]
             }),
         },
+        ToolSpec {
+            name: "draw_strokes",
+            description: "Draw smooth freehand mouse strokes on the active canvas app (Paint, Excalidraw, Figma, etc.) in a single call. Pass canvas_rect + normalized: true to use 0.0..=1.0 coordinates.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "strokes": {
+                        "type": "array",
+                        "description": "Array of strokes, where each stroke is an array of [x, y] points.",
+                        "items": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } }
+                    },
+                    "canvas_rect": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "normalized": { "type": "boolean", "description": "Interpret coordinates in 0.0..=1.0 relative to canvas_rect." },
+                    "smooth": { "type": "boolean", "description": "Apply Catmull-Rom spline smoothing (default true)." },
+                    "step_px": { "type": "number", "description": "Interpolation spacing in pixels (1..=32, default 4)." },
+                    "step_delay_ms": { "type": "integer", "description": "Delay per step in ms (0..=25, default 2)." }
+                },
+                "required": ["strokes"]
+            }),
+        },
+        ToolSpec {
+            name: "draw_shapes",
+            description: "Draw declarative geometric shapes (line, rect, circle, ellipse, arc, polygon, polyline, star, bezier) live on the active canvas app (e.g. Paint) in a single call.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "shapes": {
+                        "type": "array",
+                        "description": "Ordered list of shape objects, each with 'type' plus geometry fields.",
+                        "items": { "type": "object" }
+                    },
+                    "canvas_rect": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        }
+                    },
+                    "normalized": { "type": "boolean", "description": "Interpret coordinates in 0.0..=1.0 relative to canvas_rect." },
+                    "step_px": { "type": "number" },
+                    "step_delay_ms": { "type": "integer" }
+                },
+                "required": ["shapes"]
+            }),
+        },
+        ToolSpec {
+            name: "render_picture",
+            description: "Render a crisp, multi-layer anti-aliased PNG picture completely offline (great for illustrations, icons, geometric art, diagrams, wallpapers) and save it to pictures/. Supports solid or gradient backgrounds and filled/stroked shapes.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "description": "Image width in pixels (64..=2048, default 1024)." },
+                    "height": { "type": "integer", "description": "Image height in pixels (64..=2048, default 1024)." },
+                    "normalized": { "type": "boolean", "description": "Default coordinate mode for layers (0.0..=1.0)." },
+                    "background": { "description": "Hex color string ('#0B1220') or gradient object ({top, bottom} or {center, edge})." },
+                    "layers": {
+                        "type": "array",
+                        "description": "Ordered shapes (rect, circle, ellipse, line, polyline, polygon, star, arc, bezier) with fill, stroke, stroke_width, opacity.",
+                        "items": { "type": "object" }
+                    },
+                    "filename": { "type": "string", "description": "Optional output filename." },
+                    "open_after": { "type": "boolean", "description": "Open the rendered image in the default viewer (default true)." }
+                },
+                "required": ["layers"]
+            }),
+        },
+        ToolSpec {
+            name: "arrange_workspace",
+            description: "Launch (if missing) and arrange multiple Windows apps into a coordinated multi-window layout (left, right, top_left, top_right, bottom_left, bottom_right, center, maximize) in a single call.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "app": { "type": "string" },
+                                "layout": {
+                                    "type": "string",
+                                    "enum": ["left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center", "maximize"]
+                                },
+                                "monitor": { "type": "integer" },
+                                "launch_if_missing": { "type": "boolean" }
+                            },
+                            "required": ["app", "layout"]
+                        }
+                    }
+                },
+                "required": ["slots"]
+            }),
+        },
     ]
 }
 
@@ -3775,9 +4084,14 @@ fn opt_control_type(args: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn looks_like_url(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+pub(crate) fn looks_like_url(target: &str) -> bool {
+    let lower = target.trim().trim_matches('"').to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("shell:")
+        || lower.contains("://")
 }
 
 fn is_read_only_safe_tool(name: &str) -> bool {
@@ -3827,6 +4141,9 @@ pub fn execute_tool_with_config(
         | "resize_window" | "move_window_to_monitor" | "hide_other_windows" => {
             if let Ok(query) = req_window_query(args) {
                 check_window_policy(query, cfg)?;
+                if let Some(matched) = find_window_matching(query) {
+                    check_window_policy(&matched.title, cfg)?;
+                }
             }
             if matches!(name, "close_window" | "hide_other_windows") {
                 risky_action_allowed(name, cfg)?;
@@ -3837,6 +4154,9 @@ pub fn execute_tool_with_config(
                 let trimmed = window.trim();
                 if !trimmed.is_empty() {
                     check_window_policy(trimmed, cfg)?;
+                    if let Some(matched) = find_window_matching(trimmed) {
+                        check_window_policy(&matched.title, cfg)?;
+                    }
                 }
             }
         }
@@ -3885,15 +4205,19 @@ fn execute_tool_inner(
             let rh = opt_i32(args, "height");
             if let (Some(x), Some(y), Some(w), Some(h)) = (rx, ry, rw, rh) {
                 let region = ScreenRect { x, y, width: w, height: h };
-                let (jpeg, img_w, img_h) = capture_region_jpeg(region, max_width)?;
+                let (jpeg, img_w, img_h, clamped) = capture_region_jpeg(region, max_width)?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                 return Ok(ToolExecutionOutput {
                     text: format!(
-                        "Captured region ({x},{y} {w}x{h}; image resized to {img_w}x{img_h})."
+                        "Captured region ({},{} {}x{}; image resized to {img_w}x{img_h}).",
+                        clamped.x, clamped.y, clamped.width, clamped.height
                     ),
                     image_base64: Some(b64),
                     image_mime: Some("image/jpeg"),
                 });
+            }
+            if rx.is_some() || ry.is_some() || rw.is_some() || rh.is_some() {
+                bail!("partial screen region provided; specify all of x, y, width, and height");
             }
             let (jpeg, img_w, img_h, screen_w, screen_h) = capture_screen_jpeg(max_width)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
@@ -4019,20 +4343,39 @@ fn execute_tool_inner(
             if steps.is_empty() {
                 bail!("'steps' array cannot be empty");
             }
+            const MAX_BATCH_STEPS: usize = 50;
+            if steps.len() > MAX_BATCH_STEPS {
+                bail!(
+                    "too many steps in desktop_actions ({}); max is {MAX_BATCH_STEPS}",
+                    steps.len()
+                );
+            }
             let mut results = Vec::with_capacity(steps.len());
             for (idx, step) in steps.iter().enumerate() {
+                if emergency_stop_requested() {
+                    bail!("Emergency stop triggered before step {}.", idx + 1);
+                }
                 let action = req_str(step, "action")?;
                 match action {
                     "wait" => {
-                        let ms = opt_i32(step, "ms").unwrap_or(100).clamp(0, 3000) as u64;
-                        std::thread::sleep(std::time::Duration::from_millis(ms));
-                        results.push(format!("{}. Waited {ms}ms.", idx + 1));
+                        let mut remaining =
+                            opt_i32(step, "ms").unwrap_or(100).clamp(0, 3000) as u64;
+                        let total = remaining;
+                        while remaining > 0 {
+                            if emergency_stop_requested() {
+                                bail!("Emergency stop triggered during wait at step {}.", idx + 1);
+                            }
+                            let slice = remaining.min(50);
+                            std::thread::sleep(std::time::Duration::from_millis(slice));
+                            remaining -= slice;
+                        }
+                        results.push(format!("{}. Waited {total}ms.", idx + 1));
                     }
                     "mouse_move" | "mouse_click" | "mouse_drag" | "mouse_scroll"
                     | "keyboard_type" | "keyboard_press" | "focus_window" | "launch_app"
                     | "click_element" | "set_text" | "select_menu_item" | "resize_window"
                     | "snap_window" | "maximize_window" | "minimize_window"
-                    | "move_window_to_monitor" => {
+                    | "move_window_to_monitor" | "draw_strokes" | "draw_shapes" => {
                         let out = execute_tool_with_config(action, step, cfg)
                             .with_context(|| format!("step {} ('{action}') failed", idx + 1))?;
                         results.push(format!("{}. {}", idx + 1, out.text));
@@ -4120,6 +4463,26 @@ fn execute_tool_inner(
                 image_mime: None,
             })
         }
+        "draw_strokes" => Ok(ToolExecutionOutput {
+            text: crate::creative::execute_draw_strokes(args)?,
+            image_base64: None,
+            image_mime: None,
+        }),
+        "draw_shapes" => Ok(ToolExecutionOutput {
+            text: crate::creative::execute_draw_shapes(args)?,
+            image_base64: None,
+            image_mime: None,
+        }),
+        "render_picture" => Ok(ToolExecutionOutput {
+            text: crate::creative::execute_render_picture(args)?,
+            image_base64: None,
+            image_mime: None,
+        }),
+        "arrange_workspace" => Ok(ToolExecutionOutput {
+            text: crate::creative::execute_arrange_workspace(args, cfg)?,
+            image_base64: None,
+            image_mime: None,
+        }),
         "snap_window" => {
             let query = req_window_query(args)?;
             let edge = match req_str(args, "edge")?.trim().to_ascii_lowercase().as_str() {

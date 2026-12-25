@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,6 +38,12 @@ pub enum VoiceCommand {
     TurnFinished { expect_reply: bool },
     /// Enter active listening immediately without requiring a wake word.
     ListenNow { timeout_ms: u64 },
+    /// Exit active listening without stopping unrelated audio playback.
+    CancelListening,
+    /// Stop active speech, cancel listening/follow-up, and return to standby.
+    GoToStandby,
+    /// Update follow-up listening live without restarting the voice worker.
+    SetFollowUp(bool),
     /// Mute or unmute microphone processing.
     SetMuted(bool),
     /// Switch TTS backend between Piper and Kokoro voice identifiers.
@@ -80,8 +86,11 @@ pub struct VoiceHandle {
     cmd_tx: Sender<VoiceCommand>,
     tts_tx: Sender<TtsJob>,
     evt_rx: Receiver<VoiceEvent>,
+    player: crate::audio::playback::AudioPlayer,
     muted: Arc<AtomicBool>,
     speaking: Arc<AtomicBool>,
+    listening: Arc<AtomicBool>,
+    tts_pending: Arc<AtomicUsize>,
     input_level: Arc<AtomicU32>,
     output_level: Arc<AtomicU32>,
     tts_generation: Arc<AtomicU64>,
@@ -95,13 +104,23 @@ impl VoiceHandle {
         match &cmd {
             VoiceCommand::Speak(text) => {
                 let generation = self.tts_generation.load(Ordering::Acquire);
-                let _ = self.tts_tx.send(TtsJob::Speak {
-                    text: text.clone(),
-                    generation,
-                });
+                // Increment before send so the TTS thread can never pop and drop
+                // the job before we record it as pending.
+                self.tts_pending.fetch_add(1, Ordering::AcqRel);
+                if self
+                    .tts_tx
+                    .send(TtsJob::Speak {
+                        text: text.clone(),
+                        generation,
+                    })
+                    .is_err()
+                {
+                    self.tts_pending.fetch_sub(1, Ordering::AcqRel);
+                }
             }
-            VoiceCommand::StopSpeaking => {
+            VoiceCommand::StopSpeaking | VoiceCommand::GoToStandby => {
                 self.tts_generation.fetch_add(1, Ordering::AcqRel);
+                self.player.stop();
                 let _ = self.cmd_tx.send(cmd);
             }
             VoiceCommand::SetMuted(muted) => {
@@ -122,10 +141,14 @@ impl VoiceHandle {
             }
             VoiceCommand::Shutdown => {
                 self.tts_generation.fetch_add(1, Ordering::AcqRel);
+                self.player.stop();
                 let _ = self.tts_tx.send(TtsJob::Shutdown);
                 let _ = self.cmd_tx.send(cmd);
             }
-            VoiceCommand::TurnFinished { .. } | VoiceCommand::ListenNow { .. } => {
+            VoiceCommand::TurnFinished { .. }
+            | VoiceCommand::ListenNow { .. }
+            | VoiceCommand::CancelListening
+            | VoiceCommand::SetFollowUp(_) => {
                 let _ = self.cmd_tx.send(cmd);
             }
         }
@@ -145,9 +168,14 @@ impl VoiceHandle {
         self.muted.load(Ordering::Acquire)
     }
 
-    /// Returns whether TTS audio is currently playing.
+    /// Returns whether TTS audio is currently playing or queued for synthesis.
     pub fn is_speaking(&self) -> bool {
-        self.speaking.load(Ordering::Acquire)
+        self.speaking.load(Ordering::Acquire) || self.tts_pending.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns whether the voice worker is actively listening for an utterance.
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
     }
 
     /// Returns the latest normalized microphone input level in `0.0..=1.0`.
@@ -302,6 +330,8 @@ pub fn spawn_voice_worker(
     let (evt_tx, evt_rx) = unbounded::<VoiceEvent>();
 
     let muted = Arc::new(AtomicBool::new(false));
+    let listening = Arc::new(AtomicBool::new(false));
+    let tts_pending = Arc::new(AtomicUsize::new(0));
     let output_level = Arc::new(AtomicU32::new(0));
     let input_level = Arc::new(AtomicU32::new(0));
     let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -318,6 +348,7 @@ pub fn spawn_voice_worker(
     let tts_evt_tx = evt_tx.clone();
     let tts_wake = wake.clone();
     let tts_gen = Arc::clone(&tts_generation);
+    let tts_pending_t = Arc::clone(&tts_pending);
     let tts_settings = settings.clone();
     let tts_root = models_root.clone();
     let tts_paths = paths.clone();
@@ -332,6 +363,7 @@ pub fn spawn_voice_worker(
                 tts_rx,
                 tts_player,
                 tts_gen,
+                tts_pending_t,
                 tts_evt_tx,
                 tts_wake,
             );
@@ -339,10 +371,13 @@ pub fn spawn_voice_worker(
         .map_err(|err| format!("failed to spawn TTS thread: {err}"))?;
 
     let audio_muted = Arc::clone(&muted);
+    let audio_listening = Arc::clone(&listening);
+    let audio_tts_pending = Arc::clone(&tts_pending);
     let audio_input_level = Arc::clone(&input_level);
     let audio_evt_tx = evt_tx;
     let audio_wake = wake;
-    let audio_player = player;
+    let audio_player = player.clone();
+    let handle_player = player;
     let audio_tts_gen = Arc::clone(&tts_generation);
     let audio_settings = settings;
     let audio_paths = paths;
@@ -357,7 +392,9 @@ pub fn spawn_voice_worker(
                 echo_rx,
                 audio_player,
                 audio_tts_gen,
+                audio_tts_pending,
                 audio_muted,
+                audio_listening,
                 audio_input_level,
                 dropped_frames,
                 audio_evt_tx,
@@ -370,8 +407,11 @@ pub fn spawn_voice_worker(
         cmd_tx,
         tts_tx,
         evt_rx,
+        player: handle_player,
         muted,
         speaking,
+        listening,
+        tts_pending,
         input_level,
         output_level,
         tts_generation,
@@ -390,12 +430,14 @@ fn emit(tx: &Sender<VoiceEvent>, wake: &Option<WakeCallback>, event: VoiceEvent)
 fn set_listen_state(
     state: &mut ListenState,
     last_emitted: &mut bool,
+    listening_flag: &AtomicBool,
     next: ListenState,
     tx: &Sender<VoiceEvent>,
     wake: &Option<WakeCallback>,
 ) {
     *state = next;
     let listening = *state == ListenState::Listening;
+    listening_flag.store(listening, Ordering::Release);
     if listening != *last_emitted {
         *last_emitted = listening;
         emit(tx, wake, VoiceEvent::Listening(listening));
@@ -443,9 +485,16 @@ fn run_tts_loop(
     rx: Receiver<TtsJob>,
     player: AudioPlayer,
     generation: Arc<AtomicU64>,
+    tts_pending: Arc<AtomicUsize>,
     evt_tx: Sender<VoiceEvent>,
     wake: Option<WakeCallback>,
 ) {
+    struct PendingGuard<'a>(&'a AtomicUsize);
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     if !settings.tts.enabled {
         emit(
             &evt_tx,
@@ -535,6 +584,7 @@ fn run_tts_loop(
                 text,
                 generation: job_gen,
             } => {
+                let _pending_guard = PendingGuard(&tts_pending);
                 if !settings.tts.enabled || job_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
@@ -557,6 +607,7 @@ fn run_tts_loop(
                 };
                 if let Err(err) =
                     tts.synthesize_streaming(&text, speed, |chunk, sr, is_first| {
+                        let play_gen = player.current_generation();
                         if job_gen != generation.load(Ordering::Acquire) {
                             return false;
                         }
@@ -577,8 +628,12 @@ fn run_tts_loop(
                             ),
                             _ => (chunk, sr),
                         };
-                        let env = crate::audio::playback::compute_rms_envelope(&out_pcm, out_sr, 20);
-                        player.play_samples_with_envelope(out_pcm, out_sr, env);
+                        let env = crate::audio::playback::compute_rms_envelope(
+                            &out_pcm,
+                            out_sr,
+                            crate::audio::playback::ENVELOPE_FRAME_MS,
+                        );
+                        player.play_samples_with_envelope_gen(out_pcm, out_sr, env, play_gen);
                         job_gen == generation.load(Ordering::Acquire)
                     })
                 {
@@ -690,7 +745,9 @@ fn run_audio_loop(
     echo_rx: mpsc::Receiver<Vec<f32>>,
     player: AudioPlayer,
     tts_generation: Arc<AtomicU64>,
+    tts_pending: Arc<AtomicUsize>,
     muted: Arc<AtomicBool>,
+    listening_flag: Arc<AtomicBool>,
     input_level: Arc<AtomicU32>,
     dropped_frames: Arc<AtomicU64>,
     evt_tx: Sender<VoiceEvent>,
@@ -716,7 +773,7 @@ fn run_audio_loop(
     let stt_busy_t = Arc::clone(&stt_busy);
     let peek_cancel_t = Arc::clone(&peek_cancel);
     let wake_epoch_t = Arc::clone(&wake_epoch);
-    let _ = thread::Builder::new()
+    let stt_thread = thread::Builder::new()
         .name("jarvis-voice-stt".to_owned())
         .spawn(move || {
             if !whisper_dir.is_dir() {
@@ -1008,6 +1065,7 @@ fn run_audio_loop(
     let mut last_listening_emitted = false;
     let mut last_speaking = false;
     let mut arm_follow_up_after_speech = false;
+    let mut follow_up_enabled = settings.follow_up_enabled;
     let mut follow_up_deadline: Option<Instant> = None;
 
     emit(
@@ -1080,6 +1138,7 @@ fn run_audio_loop(
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,
+                            &listening_flag,
                             ListenState::Listening,
                             &evt_tx,
                             &wake,
@@ -1167,7 +1226,11 @@ fn run_audio_loop(
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        barge_in_peeks_done = 0;
                         recorder.reset();
+                        vad.reset_state();
                         wake_prompt.cancel();
                         emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
                         continue;
@@ -1188,7 +1251,11 @@ fn run_audio_loop(
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        barge_in_peeks_done = 0;
                         recorder.reset();
+                        vad.reset_state();
                         wake_prompt.cancel();
                         match wake_match {
                             WakePhraseMatch::WakeWithCommand(cmd) => {
@@ -1221,6 +1288,7 @@ fn run_audio_loop(
                                 set_listen_state(
                                     &mut state,
                                     &mut last_listening_emitted,
+                                    &listening_flag,
                                     ListenState::Listening,
                                     &evt_tx,
                                     &wake,
@@ -1261,6 +1329,7 @@ fn run_audio_loop(
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,
+                            &listening_flag,
                             ListenState::Standby,
                             &evt_tx,
                             &wake,
@@ -1297,6 +1366,7 @@ fn run_audio_loop(
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,
+                            &listening_flag,
                             ListenState::Standby,
                             &evt_tx,
                             &wake,
@@ -1315,12 +1385,16 @@ fn run_audio_loop(
                         aec.reset_history();
                         barge_in_recorder.reset();
                         barge_in_vad_buf.clear();
+                        barge_in_peeks_done = 0;
                         vad.reset_state();
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
                         recorder.reset();
                         wake_prompt.cancel();
+                        last_speaking = false;
                         emit(
                             &evt_tx,
                             &wake,
@@ -1333,6 +1407,7 @@ fn run_audio_loop(
                                 set_listen_state(
                                     &mut state,
                                     &mut last_listening_emitted,
+                                    &listening_flag,
                                     ListenState::Standby,
                                     &evt_tx,
                                     &wake,
@@ -1343,6 +1418,7 @@ fn run_audio_loop(
                                 set_listen_state(
                                     &mut state,
                                     &mut last_listening_emitted,
+                                    &listening_flag,
                                     ListenState::Listening,
                                     &evt_tx,
                                     &wake,
@@ -1372,6 +1448,7 @@ fn run_audio_loop(
                                 set_listen_state(
                                     state,
                                     last_listening_emitted,
+                                    &listening_flag,
                                     ListenState::Listening,
                                     &evt_tx,
                                     &wake,
@@ -1442,6 +1519,9 @@ fn run_audio_loop(
                     peek_cancel.store(true, Ordering::Release);
                     wake_epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = stt_hi_tx.send(SttJob::Shutdown);
+                    if let Ok(h) = stt_thread {
+                        let _ = h.join();
+                    }
                     return;
                 }
                 VoiceCommand::StopSpeaking => {
@@ -1458,20 +1538,74 @@ fn run_audio_loop(
                     standby_peeks_done = 0;
                     standby_visual_wake_emitted = false;
                 }
+                VoiceCommand::GoToStandby => {
+                    peek_cancel.store(true, Ordering::Release);
+                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    player.stop();
+                    echo_reader.clear();
+                    aec.reset_history();
+                    arm_follow_up_after_speech = false;
+                    follow_up_deadline = None;
+                    wake_prompt.cancel();
+                    standby_recorder.reset();
+                    standby_peeks_done = 0;
+                    standby_visual_wake_emitted = false;
+                    barge_in_recorder.reset();
+                    barge_in_vad_buf.clear();
+                    barge_in_peeks_done = 0;
+                    recorder.reset();
+                    vad.reset_state();
+                    vad_buf.clear();
+                    wake_buf.clear();
+                    set_listen_state(
+                        &mut state,
+                        &mut last_listening_emitted,
+                        &listening_flag,
+                        ListenState::Standby,
+                        &evt_tx,
+                        &wake,
+                    );
+                }
+                VoiceCommand::CancelListening => {
+                    peek_cancel.store(true, Ordering::Release);
+                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    arm_follow_up_after_speech = false;
+                    follow_up_deadline = None;
+                    wake_prompt.cancel();
+                    standby_recorder.reset();
+                    standby_peeks_done = 0;
+                    standby_visual_wake_emitted = false;
+                    recorder.reset();
+                    vad.reset_state();
+                    vad_buf.clear();
+                    set_listen_state(
+                        &mut state,
+                        &mut last_listening_emitted,
+                        &listening_flag,
+                        ListenState::Standby,
+                        &evt_tx,
+                        &wake,
+                    );
+                }
+                VoiceCommand::SetFollowUp(enabled) => {
+                    follow_up_enabled = enabled;
+                }
                 VoiceCommand::TurnFinished { expect_reply } => {
                     wake_prompt.cancel();
                     standby_recorder.reset();
                     standby_peeks_done = 0;
                     standby_visual_wake_emitted = false;
-                    if expect_reply || settings.follow_up_enabled {
-                        let currently_speaking = player.is_speaking.load(Ordering::Acquire);
-                        if settings.tts.enabled && currently_speaking {
+                    if expect_reply || follow_up_enabled {
+                        let tts_active = player.is_speaking.load(Ordering::Acquire)
+                            || tts_pending.load(Ordering::Acquire) > 0;
+                        if settings.tts.enabled && tts_active {
                             arm_follow_up_after_speech = true;
                         } else {
-                            // No active TTS playback to trigger the after-speech edge.
+                            // No active or queued TTS playback to trigger the after-speech edge.
                             set_listen_state(
                                 &mut state,
                                 &mut last_listening_emitted,
+                                &listening_flag,
                                 ListenState::Listening,
                                 &evt_tx,
                                 &wake,
@@ -1496,6 +1630,7 @@ fn run_audio_loop(
                     set_listen_state(
                         &mut state,
                         &mut last_listening_emitted,
+                        &listening_flag,
                         ListenState::Listening,
                         &evt_tx,
                         &wake,
@@ -1519,10 +1654,13 @@ fn run_audio_loop(
                         vad_buf.clear();
                         barge_in_vad_buf.clear();
                         recent_audio.clear();
+                        echo_reader.clear();
+                        aec.reset_history();
                         follow_up_deadline = None;
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,
+                            &listening_flag,
                             ListenState::Standby,
                             &evt_tx,
                             &wake,
@@ -1530,6 +1668,9 @@ fn run_audio_loop(
                         recorder.reset();
                         vad.reset_state();
                         arm_follow_up_after_speech = false;
+                    } else {
+                        echo_reader.clear();
+                        aec.reset_history();
                     }
                 }
                 VoiceCommand::Speak(_)
@@ -1554,8 +1695,9 @@ fn run_audio_loop(
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
             } else {
-                let should_listen = arm_follow_up_after_speech
-                    || state == ListenState::Listening;
+                let pending = tts_pending.load(Ordering::Acquire);
+                let should_listen =
+                    pending == 0 && (arm_follow_up_after_speech || state == ListenState::Listening);
                 if should_listen {
                     arm_follow_up_after_speech = false;
                     // The UI moved to Speaking while audio played; force a fresh
@@ -1564,6 +1706,7 @@ fn run_audio_loop(
                     set_listen_state(
                         &mut state,
                         &mut last_listening_emitted,
+                        &listening_flag,
                         ListenState::Listening,
                         &evt_tx,
                         &wake,
@@ -1576,10 +1719,31 @@ fn run_audio_loop(
                 }
             }
         }
+        if arm_follow_up_after_speech
+            && !is_speaking
+            && tts_pending.load(Ordering::Acquire) == 0
+        {
+            arm_follow_up_after_speech = false;
+            last_listening_emitted = false;
+            set_listen_state(
+                &mut state,
+                &mut last_listening_emitted,
+                &listening_flag,
+                ListenState::Listening,
+                &evt_tx,
+                &wake,
+            );
+            recorder.reset();
+            recorder.set_initial_wait_ms(vad_cfg.follow_up_wait_ms);
+            vad.reset_state();
+            follow_up_deadline =
+                Some(Instant::now() + Duration::from_millis(vad_cfg.follow_up_wait_ms));
+        }
 
         if !is_speaking && state == ListenState::Listening {
             if wake_prompt.poll_grace_expired(Instant::now(), recorder.is_recording()) {
                 emit(&evt_tx, &wake, VoiceEvent::WakePrompt);
+                recorder.reset_wait_timer();
                 follow_up_deadline =
                     Some(Instant::now() + Duration::from_millis(vad_cfg.initial_wait_ms));
             }
@@ -1590,6 +1754,7 @@ fn run_audio_loop(
                 set_listen_state(
                     &mut state,
                     &mut last_listening_emitted,
+                    &listening_flag,
                     ListenState::Standby,
                     &evt_tx,
                     &wake,
@@ -1600,9 +1765,8 @@ fn run_audio_loop(
             }
         }
 
-        let needs_capture_retry = capture
-            .as_ref()
-            .is_some_and(AudioCapture::had_error);
+        let needs_capture_retry = capture.is_none()
+            || capture.as_ref().is_some_and(AudioCapture::had_error);
         if needs_capture_retry && last_capture_retry.elapsed() >= Duration::from_secs(2) {
             last_capture_retry = Instant::now();
             drop(capture.take());
@@ -1641,7 +1805,12 @@ fn run_audio_loop(
                 thread::sleep(Duration::from_millis(8));
                 continue;
             }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                // Keep the audio loop alive if mic capture is absent/disconnected so we
+                // continue handling VoiceCommands, TTS speaking events, and retry every 2s.
+                thread::sleep(Duration::from_millis(8));
+                continue;
+            }
         };
 
         if muted.load(Ordering::Acquire) || samples.is_empty() {
@@ -1720,6 +1889,7 @@ fn run_audio_loop(
                 set_listen_state(
                     &mut state,
                     &mut last_listening_emitted,
+                    &listening_flag,
                     ListenState::Listening,
                     &evt_tx,
                     &wake,
@@ -1762,7 +1932,7 @@ fn run_audio_loop(
                             {
                                 barge_in_peeks_done = 1;
                                 let partial = barge_in_recorder.current_audio();
-                                if crate::audio::rms_level(partial) >= 0.015 {
+                                if crate::audio::rms_level(partial) >= 0.010 {
                                     let _ = stt_lo_tx.send(SttJob::BargeInPeek {
                                         clip: partial.to_vec(),
                                         epoch: wake_epoch.load(Ordering::Acquire),
@@ -1777,7 +1947,7 @@ fn run_audio_loop(
                         Some(UtteranceEvent::Completed(audio)) => {
                             barge_in_peeks_done = 0;
                             vad.reset_state();
-                            if crate::audio::rms_level(&audio) < 0.015 {
+                            if crate::audio::rms_level(&audio) < 0.010 {
                                 continue;
                             }
                             peek_cancel.store(true, Ordering::Release);
@@ -1900,6 +2070,7 @@ fn run_audio_loop(
                     set_listen_state(
                         &mut state,
                         &mut last_listening_emitted,
+                        &listening_flag,
                         ListenState::Standby,
                         &evt_tx,
                         &wake,
@@ -1914,6 +2085,7 @@ fn run_audio_loop(
                     set_listen_state(
                         &mut state,
                         &mut last_listening_emitted,
+                        &listening_flag,
                         ListenState::Standby,
                         &evt_tx,
                         &wake,

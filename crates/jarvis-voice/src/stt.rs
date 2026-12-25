@@ -10,40 +10,19 @@
 use crate::config::SttComputeDevice;
 use crate::ort_env::{ExecutionDevice, build_cpu_session, build_gpu_session};
 use anyhow::{Context, Result};
-#[cfg(feature = "candle")]
-use candle_core::{Device, IndexOp, Tensor};
-#[cfg(feature = "candle")]
-use candle_nn::VarBuilder;
-#[cfg(feature = "candle")]
-use candle_transformers::models::whisper::{self as m, Config, audio};
 
-#[cfg(not(feature = "candle"))]
 #[derive(Debug, Clone, serde::Deserialize)]
 struct Config {
     num_mel_bins: usize,
+    #[allow(dead_code)]
     vocab_size: usize,
     #[serde(default)]
     suppress_tokens: Vec<u32>,
 }
 
-#[cfg(feature = "candle")]
-const SOT_TOKEN: &str = m::SOT_TOKEN;
-#[cfg(not(feature = "candle"))]
 const SOT_TOKEN: &str = "<|startoftranscript|>";
-
-#[cfg(feature = "candle")]
-const EOT_TOKEN: &str = m::EOT_TOKEN;
-#[cfg(not(feature = "candle"))]
 const EOT_TOKEN: &str = "<|endoftext|>";
-
-#[cfg(feature = "candle")]
-const TRANSCRIBE_TOKEN: &str = m::TRANSCRIBE_TOKEN;
-#[cfg(not(feature = "candle"))]
 const TRANSCRIBE_TOKEN: &str = "<|transcribe|>";
-
-#[cfg(feature = "candle")]
-const NO_TIMESTAMPS_TOKEN: &str = m::NO_TIMESTAMPS_TOKEN;
-#[cfg(not(feature = "candle"))]
 const NO_TIMESTAMPS_TOKEN: &str = "<|notimestamps|>";
 use ort::session::{Session, SessionInputValue};
 use ort::value::DynValue;
@@ -502,12 +481,15 @@ fn decode_full_onnx(
     Ok(generated)
 }
 
-/// Prefills the decoder once with the prompt and captures the present KV-cache tensors.
+/// Prefills the decoder once with the prompt, selects the first token directly from the
+/// borrowed logits slice (avoiding a 207 KB copy), and captures the present KV-cache tensors.
 fn prefill_decoder_kv(
     decoder: &mut Session,
     enc_tensor: &ort::value::Tensor<f32>,
     prompt: &[i64],
-) -> Result<(Vec<f32>, HashMap<String, DynValue>)> {
+    eot_token: u32,
+    suppress_mask: &[bool],
+) -> Result<(u32, HashMap<String, DynValue>)> {
     if prompt.is_empty() {
         anyhow::bail!("Whisper ONNX prefill requires at least one token");
     }
@@ -524,7 +506,7 @@ fn prefill_decoder_kv(
         ])
         .map_err(|e| anyhow::anyhow!("Whisper ONNX prefill failed: {e}"))?;
     let mut kv: HashMap<String, DynValue> = HashMap::new();
-    let mut last_logits: Vec<f32> = Vec::new();
+    let mut first_token: Option<u32> = None;
     for (name, value) in outputs {
         if name == "logits" {
             let (shape, data) = value
@@ -539,27 +521,34 @@ fn prefill_decoder_kv(
                 anyhow::bail!("Whisper ONNX prefill returned truncated logits");
             }
             let start = (prompt_len - 1) * vocab_size;
-            last_logits = data[start..start + vocab_size].to_vec();
+            first_token = Some(select_best_token(
+                &data[start..start + vocab_size],
+                eot_token,
+                suppress_mask,
+                true,
+            ));
         } else if let Some(rest) = name.strip_prefix("present.") {
             kv.insert(format!("past_key_values.{rest}"), value);
         }
     }
-    if last_logits.is_empty() {
+    let Some(first_token) = first_token else {
         anyhow::bail!("Whisper ONNX prefill returned no logits");
-    }
+    };
     if kv.is_empty() {
         anyhow::bail!("Whisper ONNX prefill returned no KV cache");
     }
-    Ok((last_logits, kv))
+    Ok((first_token, kv))
 }
 
 /// Runs one token through the decoder-with-past model, updating the KV cache and
-/// returning the next-token logits.
+/// returning the next argmax token directly without copying the logits tensor.
 fn decoder_step_with_past(
     past_session: &mut Session,
     kv: &mut HashMap<String, DynValue>,
     token: u32,
-) -> Result<Vec<f32>> {
+    eot_token: u32,
+    suppress_mask: &[bool],
+) -> Result<u32> {
     let only = [token as i64];
     let ids_tensor =
         ort::value::TensorRef::from_array_view(([1usize, 1], only.as_slice()))
@@ -581,7 +570,7 @@ fn decoder_step_with_past(
             next_kv.insert(name, value);
         }
     }
-    let mut logits: Vec<f32> = Vec::new();
+    let mut next_token: Option<u32> = None;
     for (name, value) in outputs {
         if name == "logits" {
             let (shape, data) = value
@@ -592,16 +581,21 @@ fn decoder_step_with_past(
                 anyhow::bail!("Whisper ONNX cached decoder returned truncated logits");
             }
             let start = data.len() - vocab_size;
-            logits = data[start..].to_vec();
+            next_token = Some(select_best_token(
+                &data[start..],
+                eot_token,
+                suppress_mask,
+                false,
+            ));
         } else if let Some(rest) = name.strip_prefix("present.") {
             next_kv.insert(format!("past_key_values.{rest}"), value);
         }
     }
-    if logits.is_empty() {
+    let Some(next_token) = next_token else {
         anyhow::bail!("Whisper ONNX cached decoder returned no logits");
-    }
+    };
     *kv = next_kv;
-    Ok(logits)
+    Ok(next_token)
 }
 
 /// KV-cached decoding: one full-prompt prefill, then one-token decoder runs.
@@ -614,7 +608,11 @@ fn decode_cached_onnx(
     suppress_mask: &[bool],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u32>> {
-    let (mut logits, mut kv) = prefill_decoder_kv(decoder, enc_tensor, prompt)?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(Vec::new());
+    }
+    let (mut best_token, mut kv) =
+        prefill_decoder_kv(decoder, enc_tensor, prompt, eot_token, suppress_mask)?;
     let mut generated: Vec<u32> = Vec::new();
     let mut repeat_count = 0usize;
     let mut last_tok: Option<u32> = None;
@@ -622,7 +620,6 @@ fn decode_cached_onnx(
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             break;
         }
-        let best_token = select_best_token(&logits, eot_token, suppress_mask, step == 0);
         if best_token == eot_token {
             break;
         }
@@ -642,7 +639,8 @@ fn decode_cached_onnx(
         if step + 1 >= MAX_DECODE_TOKENS {
             break;
         }
-        logits = decoder_step_with_past(past_session, &mut kv, best_token)?;
+        best_token =
+            decoder_step_with_past(past_session, &mut kv, best_token, eot_token, suppress_mask)?;
     }
     Ok(generated)
 }
@@ -656,12 +654,6 @@ enum WhisperBackend {
         encoder_device: ExecutionDevice,
         decoder_device: ExecutionDevice,
         suppress_mask: Vec<bool>,
-    },
-    #[cfg(feature = "candle")]
-    Candle {
-        model: Box<m::model::Whisper>,
-        device: Device,
-        suppress_tokens: Tensor,
     },
 }
 
@@ -834,40 +826,17 @@ impl WhisperStt {
             ) {
                 Ok(onnx_backend) => onnx_backend,
                 Err(err) => {
-                    #[cfg(feature = "candle")]
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            dir = %model_dir.display(),
-                            "ONNX Whisper load failed, falling back to Candle CPU"
-                        );
-                        Self::load_candle_backend(&config, model_dir)?
-                    }
-                    #[cfg(not(feature = "candle"))]
-                    {
-                        return Err(err.context(format!(
-                            "ONNX Whisper load failed in {} (enable the `candle` feature for CPU safetensors fallback)",
-                            model_dir.display()
-                        )));
-                    }
+                    return Err(err.context(format!(
+                        "ONNX Whisper load failed in {}",
+                        model_dir.display()
+                    )));
                 }
             }
         } else {
-            #[cfg(feature = "candle")]
-            {
-                tracing::info!(
-                    dir = %model_dir.display(),
-                    "ONNX Whisper models not present, loading Candle CPU backend"
-                );
-                Self::load_candle_backend(&config, model_dir)?
-            }
-            #[cfg(not(feature = "candle"))]
-            {
-                anyhow::bail!(
-                    "Whisper ONNX files not found in {} (enable the `candle` feature for CPU safetensors fallback)",
-                    model_dir.display()
-                );
-            }
+            anyhow::bail!(
+                "Whisper ONNX files not found in {}",
+                model_dir.display()
+            );
         };
 
         let stt = Self {
@@ -1046,41 +1015,6 @@ impl WhisperStt {
         }
     }
 
-    #[cfg(feature = "candle")]
-    fn load_candle_backend(config: &Config, model_dir: &Path) -> Result<WhisperBackend> {
-        let device = Device::Cpu;
-        let weights_path = model_dir.join("model.safetensors");
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(
-                std::slice::from_ref(&weights_path),
-                m::DTYPE,
-                &device,
-            )
-            .with_context(|| format!("failed to load {}", weights_path.display()))?
-        };
-        let model = Box::new(
-            m::model::Whisper::load(&vb, config.clone())
-                .context("failed to initialize Candle Whisper model")?,
-        );
-
-        let suppress_mask: Vec<f32> = (0..config.vocab_size as u32)
-            .map(|i| {
-                if config.suppress_tokens.contains(&i) {
-                    f32::NEG_INFINITY
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let suppress_tokens = Tensor::new(suppress_mask, &device)?;
-
-        Ok(WhisperBackend::Candle {
-            model,
-            device,
-            suppress_tokens,
-        })
-    }
-
     /// Rebuilds the decoder context prompt with user-defined vocabulary terms (apps,
     /// contacts, projects) without reloading the Whisper weights.
     pub fn set_custom_vocabulary(&mut self, vocabulary: &[String]) {
@@ -1116,8 +1050,6 @@ impl WhisperStt {
                     ""
                 }
             ),
-            #[cfg(feature = "candle")]
-            WhisperBackend::Candle { .. } => "Candle [CPU]".to_string(),
         }
     }
 
@@ -1134,6 +1066,7 @@ impl WhisperStt {
             encoder,
             decoder,
             decoder_past,
+            suppress_mask,
             ..
         } = &mut self.backend
         else {
@@ -1160,11 +1093,13 @@ impl WhisperStt {
         };
         if let Some(past_session) = decoder_past.as_mut() {
             let ids = vec![eot as i64; prefill_len.max(1)];
-            match prefill_decoder_kv(decoder, &enc_tensor, &ids) {
-                Ok((_logits, mut kv)) => match decoder_step_with_past(
+            match prefill_decoder_kv(decoder, &enc_tensor, &ids, eot, suppress_mask) {
+                Ok((_tok, mut kv)) => match decoder_step_with_past(
                     past_session,
                     &mut kv,
                     eot,
+                    eot,
+                    suppress_mask,
                 ) {
                     Ok(_) => tracing::info!(
                         warm_up_ms = started.elapsed().as_millis(),
@@ -1235,8 +1170,14 @@ impl WhisperStt {
                 suppress_mask,
                 ..
             } => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(String::new());
+                }
                 let n_mels = self.config.num_mel_bins;
                 let mel = compute_whisper_log_mel(n_mels, pcm_16k, &self.mel_filters);
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(String::new());
+                }
                 let mel_tensor =
                     ort::value::Tensor::from_array(([1usize, n_mels, ENCODER_FRAMES], mel))
                         .map_err(|e| anyhow::anyhow!("failed to build encoder input tensor: {e}"))?;
@@ -1245,6 +1186,9 @@ impl WhisperStt {
                 let enc_outputs = encoder
                     .run(ort::inputs!["input_features" => mel_tensor])
                     .map_err(|e| anyhow::anyhow!("Whisper ONNX encoder inference failed: {e}"))?;
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(String::new());
+                }
                 let (enc_shape, enc_data) = enc_outputs[0]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| anyhow::anyhow!("failed to extract encoder hidden states: {e}"))?;
@@ -1307,57 +1251,6 @@ impl WhisperStt {
                     decoder_ms = dec_started.elapsed().as_millis(),
                     "whisper ONNX transcription complete"
                 );
-                generated
-            }
-            #[cfg(feature = "candle")]
-            WhisperBackend::Candle {
-                model,
-                device,
-                suppress_tokens,
-            } => {
-                let sample_len = pcm_16k.len().min(MAX_AUDIO_SAMPLES);
-                let mel =
-                    audio::pcm_to_mel(&self.config, &pcm_16k[..sample_len], &self.mel_filters);
-                let mel_len = mel.len();
-                let n_mels = self.config.num_mel_bins;
-                let mel_tensor =
-                    Tensor::from_vec(mel, (1, n_mels, mel_len / n_mels), device)?;
-
-                model.reset_kv_cache();
-                let audio_features = model.encoder.forward(&mel_tensor, true)?;
-
-                let mut tokens = prompt_tokens;
-                let mut generated = Vec::new();
-                for step in 0..MAX_DECODE_TOKENS {
-                    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                        break;
-                    }
-                    let token_tensor = Tensor::new(tokens.as_slice(), device)?.unsqueeze(0)?;
-                    let ys = model
-                        .decoder
-                        .forward(&token_tensor, &audio_features, step == 0)?;
-                    let (_, seq_len, _) = ys.dims3()?;
-                    let logits = model
-                        .decoder
-                        .final_linear(&ys.i((..1, seq_len - 1..))?)?
-                        .i(0)?
-                        .i(0)?;
-                    let logits = logits.broadcast_add(suppress_tokens)?;
-                    let logits_vec: Vec<f32> = logits.to_vec1()?;
-
-                    let (next_token, _) = logits_vec
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map(|(i, &v)| (i as u32, v))
-                        .unwrap_or((self.eot_token, 0.0));
-
-                    if next_token == self.eot_token {
-                        break;
-                    }
-                    tokens.push(next_token);
-                    generated.push(next_token);
-                }
                 generated
             }
         };

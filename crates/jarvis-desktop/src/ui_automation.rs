@@ -207,7 +207,8 @@ mod windows_impl {
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
         IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
-        TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+        TreeScope_Children, TreeScope_Descendants, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
         UIA_SelectionItemPatternId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -359,15 +360,52 @@ mod windows_impl {
         let api: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .context("failed to create UI Automation instance")?;
-        let root = match hwnd {
-            Some(raw) => unsafe { api.ElementFromHandle(HWND(raw as *mut core::ffi::c_void)) }
-                .context("failed to access target window through UI Automation")?,
-            None => unsafe { api.GetRootElement() }
-                .context("failed to access desktop root through UI Automation")?,
+        let collected = match hwnd {
+            Some(raw) => {
+                let root = unsafe { api.ElementFromHandle(HWND(raw as *mut core::ffi::c_void)) }
+                    .context("failed to access target window through UI Automation")?;
+                let condition = unsafe { api.CreateTrueCondition() }
+                    .context("failed to create UI Automation condition")?;
+                collect_root(&root, &condition, window_title, max)?
+            }
+            None => {
+                // Only inspect top-level popup/menu/dialog children of the desktop root
+                // to avoid hanging for tens of seconds on full-desktop descendant scans.
+                let root = unsafe { api.GetRootElement() }
+                    .context("failed to access desktop root through UI Automation")?;
+                let true_cond = unsafe { api.CreateTrueCondition() }
+                    .context("failed to create UI Automation condition")?;
+                let children = unsafe { root.FindAll(TreeScope_Children, &true_cond) }
+                    .context("UI Automation desktop children FindAll failed")?;
+                let len = unsafe { children.Length() }.unwrap_or(0);
+                let mut out = Vec::new();
+                for i in 0..len {
+                    if out.len() >= max {
+                        break;
+                    }
+                    let Ok(child) = (unsafe { children.GetElement(i) }) else {
+                        continue;
+                    };
+                    let ctrl_id = unsafe { child.CurrentControlType() }
+                        .map(|c| c.0)
+                        .unwrap_or(0);
+                    let cls = bstr_to_string(unsafe { child.CurrentClassName() });
+                    let is_popup_or_menu = ctrl_id == UIA_MenuControlTypeId.0
+                        || ctrl_id == UIA_MenuBarControlTypeId.0
+                        || cls == "#32768"
+                        || cls.contains("Popup")
+                        || cls.contains("Menu")
+                        || cls.contains("DropDown");
+                    if !is_popup_or_menu {
+                        continue;
+                    }
+                    if let Ok(mut sub) = collect_root(&child, &true_cond, window_title, max - out.len()) {
+                        out.append(&mut sub);
+                    }
+                }
+                out
+            }
         };
-        let condition = unsafe { api.CreateTrueCondition() }
-            .context("failed to create UI Automation condition")?;
-        let collected = collect_root(&root, &condition, window_title, max)?;
         Ok(CollectedBatch {
             collected,
             _api: api,

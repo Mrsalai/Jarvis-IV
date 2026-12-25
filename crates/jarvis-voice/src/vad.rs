@@ -274,13 +274,20 @@ impl UtteranceRecorder {
         &self.recorded
     }
 
+    /// Resets only the no-speech timeout counter while keeping buffered pre-roll intact.
+    pub fn reset_wait_timer(&mut self) {
+        self.total_wait_chunks = 0;
+    }
+
     /// Populates the pre-roll ring buffer from trailing audio so speech onset right after
     /// wake/follow-up never clips opening consonants.
     pub fn seed_pre_roll(&mut self, recent: &[f32]) {
         self.pre_roll.clear();
         let max_samples = self.pre_roll_chunks.saturating_mul(VAD_CHUNK_SAMPLES);
-        let skip = recent.len().saturating_sub(max_samples);
-        for chunk in recent[skip..].as_chunks::<VAD_CHUNK_SAMPLES>().0 {
+        let avail = recent.len().min(max_samples);
+        let aligned = avail - (avail % VAD_CHUNK_SAMPLES);
+        let start = recent.len().saturating_sub(aligned);
+        for chunk in recent[start..].as_chunks::<VAD_CHUNK_SAMPLES>().0 {
             self.pre_roll.push_back(*chunk);
         }
     }
@@ -355,11 +362,18 @@ impl UtteranceRecorder {
                 self.reset();
                 return Some(UtteranceEvent::Completed(pcm));
             }
-            // Brief noise burst: discard and keep listening briefly.
+            // Brief noise burst: charge elapsed chunks to wait timer so repeated clicks
+            // cannot keep the recorder alive indefinitely.
+            let burst_chunks = self.speech_chunks.saturating_add(self.silence_chunks);
+            self.total_wait_chunks = self.total_wait_chunks.saturating_add(burst_chunks);
             self.recorded.clear();
             self.in_speech = false;
             self.speech_chunks = 0;
             self.silence_chunks = 0;
+            if self.total_wait_chunks >= self.initial_wait_chunks {
+                self.reset();
+                return Some(UtteranceEvent::TimedOutNoSpeech);
+            }
         }
 
         None

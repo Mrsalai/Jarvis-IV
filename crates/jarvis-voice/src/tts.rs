@@ -95,14 +95,14 @@ fn piper_inference_scales(
         1.0
     };
     let noise_scale = if noise_scale.is_finite() {
-        noise_scale.clamp(0.25, 0.50)
+        noise_scale.clamp(0.25, 0.85)
     } else {
-        0.45
+        0.667
     };
     let noise_w = if noise_w.is_finite() {
-        noise_w.clamp(0.35, 0.60)
+        noise_w.clamp(0.35, 0.95)
     } else {
-        0.55
+        0.8
     };
     let length_scale = if length_scale.is_finite() {
         (length_scale / speed).clamp(0.55, 1.85)
@@ -480,6 +480,14 @@ impl SentenceChunker {
                     ready.push("I have placed the code on screen.".to_string());
                     continue;
                 }
+                // Keep only the last 2 bytes to catch a partial closing fence while staying O(1) RAM.
+                if self.buf.len() > 2 {
+                    let mut drain_to = self.buf.len() - 2;
+                    while drain_to > 0 && !self.buf.is_char_boundary(drain_to) {
+                        drain_to -= 1;
+                    }
+                    self.buf.drain(..drain_to);
+                }
                 break;
             }
 
@@ -808,11 +816,10 @@ impl KokoroTts {
                     }
                     let seq_len = ids.len();
                     let input_t = Tensor::from_array(([1usize, seq_len], ids))?;
-                    let lengths_t = Tensor::from_array(([1usize], vec![seq_len as i64]))?;
-                    let scales_t = Tensor::from_array((
-                        [3usize],
-                        vec![scales.noise_scale, scales.length_scale, scales.noise_w],
-                    ))?;
+                    let lengths_arr = [seq_len as i64];
+                    let lengths_t = ort::value::TensorRef::from_array_view(([1usize], lengths_arr.as_slice()))?;
+                    let scales_arr = [scales.noise_scale, scales.length_scale, scales.noise_w];
+                    let scales_t = ort::value::TensorRef::from_array_view(([3usize], scales_arr.as_slice()))?;
 
                     let outputs = session.run(ort::inputs![
                         "input" => input_t,
@@ -826,7 +833,6 @@ impl KokoroTts {
                     if wav_vec.is_empty() {
                         continue;
                     }
-                    apply_edge_fades(&mut wav_vec, *sample_rate, 4.0, 8.0);
                     apply_jarvis_voice_dsp(&mut wav_vec, *sample_rate);
                     let is_first = emitted == 0;
                     emitted += 1;
@@ -851,16 +857,18 @@ impl KokoroTts {
                     return Ok(());
                 }
 
-                for (idx, token_ids) in chunks.into_iter().enumerate() {
+                let mut emitted = 0usize;
+                for token_ids in chunks {
                     let seq_len = token_ids.len();
                     let raw_len = seq_len.saturating_sub(2).max(1);
                     let style_row = (raw_len - 1).min(voice_rows.saturating_sub(1));
                     let style_start = style_row * STYLE_DIM;
-                    let style_vec = voice_styles[style_start..style_start + STYLE_DIM].to_vec();
+                    let style_slice = &voice_styles[style_start..style_start + STYLE_DIM];
+                    let speed_arr = [speed_val];
 
                     let ids_t = Tensor::from_array(([1usize, seq_len], token_ids))?;
-                    let style_t = Tensor::from_array(([1usize, STYLE_DIM], style_vec))?;
-                    let speed_t = Tensor::from_array(([1usize], vec![speed_val]))?;
+                    let style_t = ort::value::TensorRef::from_array_view(([1usize, STYLE_DIM], style_slice))?;
+                    let speed_t = ort::value::TensorRef::from_array_view(([1usize], speed_arr.as_slice()))?;
 
                     let outputs = session.run(ort::inputs![
                         input_ids_name.as_str() => ids_t,
@@ -876,7 +884,9 @@ impl KokoroTts {
                         continue;
                     }
                     apply_edge_fades(&mut chunk_audio, KOKORO_SAMPLE_RATE, 4.0, 8.0);
-                    if !on_chunk(chunk_audio, KOKORO_SAMPLE_RATE, idx == 0) {
+                    let is_first = emitted == 0;
+                    emitted += 1;
+                    if !on_chunk(chunk_audio, KOKORO_SAMPLE_RATE, is_first) {
                         return Ok(());
                     }
                 }

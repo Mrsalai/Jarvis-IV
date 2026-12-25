@@ -900,14 +900,15 @@ fn draw_matrix(
             let p1 = Point::new(center.x + c * r_out, center.y + s * r_out);
             let bar_col = mix_color(pal.primary, pal.hot_core, wave * (0.35 + e * 0.55));
             let bar_alpha = (65.0 + wave * 95.0 + e * 85.0 + burst * 45.0).clamp(0.0, 255.0);
+            let line = Path::line(p0, p1);
             frame.stroke(
-                &Path::line(p0, p1),
+                &line,
                 Stroke::default()
                     .with_color(with_alpha(pal.primary, bar_alpha * 0.28, alpha))
                     .with_width(2.6),
             );
             frame.stroke(
-                &Path::line(p0, p1),
+                &line,
                 Stroke::default()
                     .with_color(with_alpha(bar_col, bar_alpha, alpha))
                     .with_width(1.25),
@@ -933,21 +934,31 @@ fn draw_stark_hud_reticle(
     let base_a = (62.0 + activity * 65.0 + energy * 55.0 + burst * 60.0 + hover_boost)
         .clamp(0.0, 240.0);
 
-    // Inner counter-rotating segmented telemetry arc ring.
+    // Inner counter-rotating segmented telemetry arc ring (batched into one Path).
     let arc_r = radius * (1.055 + burst * 0.025);
     let arc_spin = -spin_phase * 0.28;
-    for seg in 0..6 {
-        let start = arc_spin + seg as f32 * (TAU / 6.0);
-        draw_arc(
-            frame,
-            center,
-            arc_r,
-            start,
-            0.58,
-            1.1,
-            with_alpha(pal.primary, base_a, alpha),
-        );
-    }
+    let arc_path = Path::new(|builder| {
+        const SEG_STEPS: usize = 8;
+        for seg in 0..6 {
+            let start = arc_spin + seg as f32 * (TAU / 6.0);
+            for i in 0..=SEG_STEPS {
+                let angle = start + 0.58 * (i as f32 / SEG_STEPS as f32);
+                let (si, co) = angle.sin_cos();
+                let p = Point::new(center.x + co * arc_r, center.y + si * arc_r);
+                if i == 0 {
+                    builder.move_to(p);
+                } else {
+                    builder.line_to(p);
+                }
+            }
+        }
+    });
+    frame.stroke(
+        &arc_path,
+        Stroke::default()
+            .with_color(with_alpha(pal.primary, base_a, alpha))
+            .with_width(1.1),
+    );
 
     // Thinking radar sweep arc.
     if thinking_active > 0.02 {
@@ -972,38 +983,48 @@ fn draw_stark_hud_reticle(
         }
     }
 
-    // Outer subtle degree micro-tick ring.
+    // Outer subtle degree micro-tick ring (batched into 2 Paths: minor + cardinal).
     let tick_in = radius * (1.078 + burst * 0.022);
     let tick_spin = spin_phase * 0.09;
-    for i in 0..24 {
-        let a = tick_spin + (i as f32 / 24.0) * TAU;
-        let is_cardinal = i % 6 == 0;
-        let len = if is_cardinal {
-            radius * (0.042 + if hovered { 0.014 } else { 0.0 })
-        } else {
-            radius * 0.018
-        };
-        let (si, co) = a.sin_cos();
-        let p0 = Point::new(center.x + co * tick_in, center.y + si * tick_in);
-        let p1 = Point::new(center.x + co * (tick_in + len), center.y + si * (tick_in + len));
-        let col = if is_cardinal {
-            pal.hot_core
-        } else {
-            pal.secondary
-        };
-        let width = if is_cardinal { 1.4 } else { 0.8 };
-        let tick_alpha = if is_cardinal {
-            (base_a * 1.25).clamp(0.0, 245.0)
-        } else {
-            base_a * 0.65
-        };
-        frame.stroke(
-            &Path::line(p0, p1),
-            Stroke::default()
-                .with_color(with_alpha(col, tick_alpha, alpha))
-                .with_width(width),
-        );
-    }
+    let minor_len = radius * 0.018;
+    let card_len = radius * (0.042 + if hovered { 0.014 } else { 0.0 });
+    let minor_path = Path::new(|builder| {
+        for i in 0..24 {
+            if i % 6 == 0 {
+                continue;
+            }
+            let a = tick_spin + (i as f32 / 24.0) * TAU;
+            let (si, co) = a.sin_cos();
+            builder.move_to(Point::new(center.x + co * tick_in, center.y + si * tick_in));
+            builder.line_to(Point::new(
+                center.x + co * (tick_in + minor_len),
+                center.y + si * (tick_in + minor_len),
+            ));
+        }
+    });
+    let card_path = Path::new(|builder| {
+        for seg in 0..4 {
+            let a = tick_spin + (seg as f32 / 4.0) * TAU;
+            let (si, co) = a.sin_cos();
+            builder.move_to(Point::new(center.x + co * tick_in, center.y + si * tick_in));
+            builder.line_to(Point::new(
+                center.x + co * (tick_in + card_len),
+                center.y + si * (tick_in + card_len),
+            ));
+        }
+    });
+    frame.stroke(
+        &minor_path,
+        Stroke::default()
+            .with_color(with_alpha(pal.secondary, base_a * 0.65, alpha))
+            .with_width(0.8),
+    );
+    frame.stroke(
+        &card_path,
+        Stroke::default()
+            .with_color(with_alpha(pal.hot_core, (base_a * 1.25).clamp(0.0, 245.0), alpha))
+            .with_width(1.4),
+    );
 }
 
 fn draw_orbital_motes(

@@ -371,8 +371,15 @@ pub fn save_hud_placement(home: &PortableHome, placement: HudPlacement) -> Resul
     }
     let body = toml::to_string(&placement)
         .map_err(|err| format!("failed to serialize hud_state.toml: {err}"))?;
-    std::fs::write(&path, body)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, body)
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp, &path)
+            .map_err(|err| format!("failed to commit {}: {err}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Builds the frameless, transparent, taskbar-free floating HUD window settings.

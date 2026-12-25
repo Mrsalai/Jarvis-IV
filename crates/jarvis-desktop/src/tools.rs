@@ -1,6 +1,6 @@
 //! Adapts `desktop_control` tool specifications into `rig-ecs` tools.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use jarvis_policy::EmergencyStop;
 use rig_core::completion::ToolDefinition;
@@ -15,18 +15,20 @@ use crate::config::DesktopControlConfig;
 use crate::desktop_control;
 
 /// Number of desktop tools registered when enabled.
-pub const DESKTOP_TOOL_COUNT: usize = 34;
+pub const DESKTOP_TOOL_COUNT: usize = 38;
 
-/// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`.
+/// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`
+/// using a live-updatable shared configuration.
 ///
 /// Returns the number of tools successfully registered.
-pub fn register_desktop_tools(
+pub fn register_desktop_tools_shared(
     world: &mut World,
-    cfg: DesktopControlConfig,
+    cfg: Arc<RwLock<DesktopControlConfig>>,
     emergency_stop: EmergencyStop,
 ) -> usize {
-    crate::config::set_cursor_mode(cfg.cursor_mode);
-    let cfg = Arc::new(cfg);
+    if let Ok(guard) = cfg.read() {
+        crate::config::set_cursor_mode(guard.cursor_mode);
+    }
     let mut registered = 0usize;
 
     for def in desktop_control::tool_definitions_mcp() {
@@ -79,6 +81,17 @@ pub fn register_desktop_tools(
     registered
 }
 
+/// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`.
+///
+/// Returns the number of tools successfully registered.
+pub fn register_desktop_tools(
+    world: &mut World,
+    cfg: DesktopControlConfig,
+    emergency_stop: EmergencyStop,
+) -> usize {
+    register_desktop_tools_shared(world, Arc::new(RwLock::new(cfg)), emergency_stop)
+}
+
 fn tool_footprint(name: &str) -> Touches {
     match name {
         "list_windows"
@@ -97,7 +110,7 @@ fn tool_footprint(name: &str) -> Touches {
 async fn run_desktop_tool(
     name: String,
     args: Value,
-    cfg: Arc<DesktopControlConfig>,
+    cfg: Arc<RwLock<DesktopControlConfig>>,
     emergency_stop: EmergencyStop,
 ) -> Result<ToolOutput, ToolExecutionError> {
     if emergency_stop.is_active() {
@@ -143,7 +156,10 @@ async fn run_desktop_tool(
         .name("jarvis-desktop-tool".to_owned())
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut effective_cfg = (*cfg).clone();
+                let mut effective_cfg = cfg
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
                 // When a call reaches execution, it was already allowed or explicitly approved.
                 effective_cfg.allow_risky_actions = true;

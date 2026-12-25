@@ -10,6 +10,7 @@ pub mod floating_orb;
 pub mod follow_up;
 pub mod mcp_desktop;
 pub mod memory;
+pub mod multitask;
 pub mod settings_io;
 pub mod theme;
 pub mod tray;
@@ -49,6 +50,7 @@ fn window_theme(_app: &JarvisGuiApp, _id: iced::window::Id) -> iced::Theme {
 pub fn run_tray_app(home: PortableHome, mode: LaunchMode) -> iced::Result {
     home.ensure_dirs();
     jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
+    jarvis_desktop::config::set_pictures_dir(home.root().join("pictures"));
 
     iced::daemon(
         move || JarvisGuiApp::boot(home.clone(), mode),
