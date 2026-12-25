@@ -791,17 +791,9 @@ impl WakeWordDetector {
                 self.mel_output_buf.push(transform_mel(v));
             }
         }
-        self.mel_window.clear();
-        let frame_count = self.mel_output_buf.len() / MEL_BINS;
-        if self.mel_window.capacity() < frame_count {
-            self.mel_window.reserve(frame_count - self.mel_window.capacity());
-        }
         for frame in self.mel_output_buf.as_chunks::<MEL_BINS>().0 {
             let mut row = [0.0f32; MEL_BINS];
             row.copy_from_slice(frame);
-            self.mel_window.push(row);
-        }
-        for &row in &self.mel_window {
             if self.mel_buffer.len() >= MAX_MEL_FRAMES {
                 self.mel_buffer.pop_front();
             }

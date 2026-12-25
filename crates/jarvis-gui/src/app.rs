@@ -508,6 +508,9 @@ pub struct JarvisGuiApp {
     mic_vu_level: f32,
     loaded_skills: Vec<String>,
     memory: SharedMemory,
+    cached_memory_count: usize,
+    cached_memory_entries: Vec<crate::memory::MemoryEntry>,
+    cached_memory_semantic_active: bool,
     memory_input: String,
     embedding_download: Option<ModelDownloadHandle>,
     emergency_stop: bool,
@@ -701,6 +704,9 @@ impl JarvisGuiApp {
             last_vitals_refresh: Instant::now(),
             mic_vu_level: 0.0,
             loaded_skills: initial_skills,
+            cached_memory_count: shared_memory.len(),
+            cached_memory_entries: shared_memory.snapshot_entries(),
+            cached_memory_semantic_active: shared_memory.is_semantic_active(),
             memory: shared_memory,
             memory_input: String::new(),
             embedding_download: None,
@@ -1141,6 +1147,9 @@ impl JarvisGuiApp {
                 self.streaming_reply_idx = None;
                 self.turn_reply_text.clear();
                 save_chat_history(&self.home, &self.transcript);
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::ResetConversation);
+                }
                 self.status_banner = Some((true, "Conversation history cleared.".to_owned()));
             }
             Message::UseStarterPrompt(prompt) => {
@@ -1191,6 +1200,7 @@ impl JarvisGuiApp {
                     {
                         Ok(entry) => {
                             self.memory_input.clear();
+                            self.refresh_memory_cache();
                             self.push_log(format!("[MEMORY] Saved: {}", entry.content));
                             self.status_banner =
                                 Some((true, "Saved to long-term memory.".to_owned()));
@@ -1203,12 +1213,15 @@ impl JarvisGuiApp {
             }
             Message::TogglePinMemory(id) => {
                 let _ = self.memory.toggle_pin(id);
+                self.refresh_memory_cache();
             }
             Message::DeleteMemory(id) => {
                 let _ = self.memory.delete_by_id(id);
+                self.refresh_memory_cache();
             }
             Message::ClearAllMemories => {
                 self.memory.clear_all();
+                self.refresh_memory_cache();
                 self.push_log("[MEMORY] Cleared all stored memories and habit counters.".to_owned());
                 self.status_banner = Some((true, "Cleared all memories.".to_owned()));
             }
@@ -2172,7 +2185,7 @@ impl JarvisGuiApp {
                     .style(divider_style),
                 stat_chip(
                     "Memories",
-                    self.memory.len().to_string(),
+                    self.cached_memory_count.to_string(),
                     CYAN_CORE,
                 ),
                 container(Space::new().height(1))
@@ -3040,8 +3053,8 @@ impl JarvisGuiApp {
     }
 
     fn view_settings_memory(&self) -> Element<'_, Message> {
-        let entries = self.memory.snapshot_entries();
-        let semantic_active = self.memory.is_semantic_active();
+        let entries = &self.cached_memory_entries;
+        let semantic_active = self.cached_memory_semantic_active;
         let downloading_emb = self.embedding_download.is_some();
         let engine_label = if semantic_active {
             "SQLite FTS5 + ONNX Semantic"
@@ -3093,7 +3106,7 @@ impl JarvisGuiApp {
                                 ]
                                 .spacing(6)
                                 .align_y(Alignment::Center),
-                                text(entry.content)
+                                text(&entry.content)
                                     .size(13)
                                     .wrapping(text::Wrapping::WordOrGlyph)
                                     .color(TEXT_PRIMARY),
@@ -3869,7 +3882,7 @@ impl JarvisGuiApp {
                 .llm
                 .boundary_destination(self.connected_model.as_deref());
             let preview: String = text.trim().chars().take(120).collect();
-            let has_skills = !crate::settings_io::load_skills_prompt(&self.home.skills_dir()).is_empty();
+            let has_skills = !self.loaded_skills.is_empty();
             let context_summary = if has_skills {
                 format!("Prompt: \"{preview}\" + J.A.R.V.I.S. persona + local skills/")
             } else {
@@ -3944,6 +3957,7 @@ impl JarvisGuiApp {
             self.embedding_download = None;
             if succeeded {
                 let active = self.memory.reload_embedder();
+                self.refresh_memory_cache();
                 if active {
                     self.push_log(
                         "[MEMORY] Local ONNX semantic embedding model loaded and active.".to_owned(),
@@ -4083,6 +4097,7 @@ impl JarvisGuiApp {
                     self.pending_ask = None;
                 }
                 AgentEvent::MemoryLearned(text) => {
+                    self.refresh_memory_cache();
                     self.push_log(format!("[MEMORY] Learned: {text}"));
                 }
                 AgentEvent::Error(err) => {
@@ -4126,6 +4141,12 @@ impl JarvisGuiApp {
         ]
         .spacing(6)
         .into()
+    }
+
+    fn refresh_memory_cache(&mut self) {
+        self.cached_memory_count = self.memory.len();
+        self.cached_memory_entries = self.memory.snapshot_entries();
+        self.cached_memory_semantic_active = self.memory.is_semantic_active();
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {

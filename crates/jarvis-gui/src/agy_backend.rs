@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -206,8 +206,9 @@ pub struct AgyBackend {
     model: String,
     persona_prompt: String,
     conversation_id: Arc<Mutex<Option<String>>>,
-    active_child: Arc<Mutex<Option<Child>>>,
-    cancelled: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<(u64, Child)>>>,
+    cancelled: Arc<Mutex<Arc<AtomicBool>>>,
+    turn_seq: Arc<AtomicU64>,
 }
 
 impl AgyBackend {
@@ -218,7 +219,8 @@ impl AgyBackend {
             persona_prompt,
             conversation_id: Arc::new(Mutex::new(None)),
             active_child: Arc::new(Mutex::new(None)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+            turn_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -227,11 +229,21 @@ impl AgyBackend {
         self.persona_prompt = prompt;
     }
 
+    /// Resets the active `agy` conversation ID and cancels any in-flight turn.
+    pub fn reset_conversation(&self) {
+        if let Ok(mut guard) = self.conversation_id.lock() {
+            *guard = None;
+        }
+        self.cancel();
+    }
+
     /// Terminates any in-flight `agy` turn.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        if let Ok(guard) = self.cancelled.lock() {
+            guard.store(true, Ordering::Release);
+        }
         if let Ok(mut guard) = self.active_child.lock()
-            && let Some(mut child) = guard.take()
+            && let Some((_, mut child)) = guard.take()
         {
             let _ = child.kill();
             let _ = child.wait();
@@ -242,14 +254,17 @@ impl AgyBackend {
     /// [`AgentEvent`] updates back over `evt_tx`.
     pub fn send_message(&self, text: String, evt_tx: Sender<AgentEvent>) {
         self.cancel();
-        self.cancelled.store(false, Ordering::Release);
+        let turn_id = self.turn_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.cancelled.lock() {
+            *guard = Arc::clone(&cancelled);
+        }
 
         let exe = self.exe.clone();
         let model = self.model.clone();
         let persona_prompt = self.persona_prompt.clone();
         let conversation_id = Arc::clone(&self.conversation_id);
         let active_child = Arc::clone(&self.active_child);
-        let cancelled = Arc::clone(&self.cancelled);
 
         let _ = thread::Builder::new()
             .name("jarvis-agy-turn".to_owned())
@@ -309,7 +324,7 @@ impl AgyBackend {
                         .ok()
                 });
                 if let Ok(mut guard) = active_child.lock() {
-                    *guard = Some(child);
+                    *guard = Some((turn_id, child));
                 }
 
                 let mut emitted_any_delta = false;
@@ -378,7 +393,13 @@ impl AgyBackend {
                 let exit_ok = active_child
                     .lock()
                     .ok()
-                    .and_then(|mut g| g.take())
+                    .and_then(|mut g| {
+                        if g.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                            g.take().map(|(_, c)| c)
+                        } else {
+                            None
+                        }
+                    })
                     .and_then(|mut c| c.wait().ok())
                     .is_some_and(|s| s.success());
 

@@ -311,14 +311,13 @@ fn jaccard_similarity(a: &str, b: &str) -> f32 {
     if union <= 0.0 { 0.0 } else { inter / union }
 }
 
-fn overlap_ratio(query: &str, content: &str) -> f32 {
-    let q = tokenize(query);
-    if q.is_empty() {
+fn overlap_ratio_tokens(query_tokens: &HashSet<String>, content: &str) -> f32 {
+    if query_tokens.is_empty() {
         return 0.0;
     }
     let c = tokenize(content);
-    let hits = q.intersection(&c).count() as f32;
-    hits / (q.len() as f32)
+    let hits = query_tokens.intersection(&c).count() as f32;
+    hits / (query_tokens.len() as f32)
 }
 
 fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -598,14 +597,20 @@ impl JarvisMemory {
                     .map(|rows| rows.filter_map(Result::ok).collect())
             })
             .unwrap_or_default();
-        for (id, content) in pending {
-            if let Some(vec) = embedder.embed(&content) {
-                let blob = encode_embedding(&vec);
-                let _ = self.conn.execute(
+        let updates: Vec<(i64, Vec<u8>)> = pending
+            .into_iter()
+            .filter_map(|(id, content)| embedder.embed(&content).map(|vec| (id, encode_embedding(&vec))))
+            .collect();
+        if !updates.is_empty()
+            && let Ok(tx) = self.conn.unchecked_transaction()
+        {
+            for (id, blob) in updates {
+                let _ = tx.execute(
                     "UPDATE memories SET embedding = ?1 WHERE id = ?2",
                     params![blob, id],
                 );
             }
+            let _ = tx.commit();
         }
         self.embedder = Some(embedder);
     }
@@ -906,7 +911,7 @@ impl JarvisMemory {
                 let c_lower = e.content.to_ascii_lowercase();
                 if c_lower.contains(&lower)
                     || e.key.contains(&lower)
-                    || (!q_tokens.is_empty() && overlap_ratio(&lower, &c_lower) >= 0.65)
+                    || (!q_tokens.is_empty() && overlap_ratio_tokens(&q_tokens, &c_lower) >= 0.65)
                     || (!q_tokens.is_empty() && fts_hits.get(&e.id).is_some_and(|&s| s >= 0.45))
                 {
                     Some(e.id)
@@ -960,6 +965,7 @@ impl JarvisMemory {
 
     fn recall(&mut self, query: &str, limit: usize) -> Vec<MemoryEntry> {
         let fts_scores = self.fts_scores(query);
+        let query_tokens = tokenize(query);
         let query_vec = if query.trim().is_empty() {
             None
         } else {
@@ -977,7 +983,7 @@ impl JarvisMemory {
                         let sem = cosine_similarity(qv, ev).clamp(0.0, 1.0);
                         meta + 4.0 * fts + 5.0 * sem
                     } else {
-                        meta + 5.0 * fts + 2.0 * overlap_ratio(query, &entry.content)
+                        meta + 5.0 * fts + 2.0 * overlap_ratio_tokens(&query_tokens, &entry.content)
                     };
                     (score, entry)
                 })
@@ -990,7 +996,7 @@ impl JarvisMemory {
                         + entry.category.base_weight()
                         + 0.3 * (entry.reinforcements.min(10) as f32);
                     let fts = fts_scores.get(&entry.id).copied().unwrap_or(0.0);
-                    let score = meta + 5.0 * fts + 2.0 * overlap_ratio(query, &entry.content);
+                    let score = meta + 5.0 * fts + 2.0 * overlap_ratio_tokens(&query_tokens, &entry.content);
                     (score, entry)
                 })
                 .collect()

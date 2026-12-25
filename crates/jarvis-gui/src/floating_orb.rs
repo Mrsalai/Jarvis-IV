@@ -1071,15 +1071,23 @@ fn draw_gyro_ring(
 ) {
     let steps_per_seg = 14usize;
     let arc_span = (TAU / segments as f32) * fill_ratio;
+    let (sin_x, cos_x) = tilt_x.sin_cos();
+    let (sin_y, cos_y) = tilt_y.sin_cos();
+    let rot_xy = |x: f32, y: f32| -> Vec3 {
+        let y1 = y * cos_x;
+        let z1 = y * sin_x;
+        let x2 = x * cos_y + z1 * sin_y;
+        let z2 = -x * sin_y + z1 * cos_y;
+        Vec3::new(x2, y1, z2)
+    };
 
     for seg in 0..segments {
         let base_a = spin + (seg as f32 / segments as f32) * TAU;
         let mut prev: Option<Projected> = None;
         for s in 0..=steps_per_seg {
             let a = base_a + (s as f32 / steps_per_seg as f32) * arc_span;
-            let pt3 = Vec3::new(a.cos(), a.sin(), 0.0)
-                .rotate_x(tilt_x)
-                .rotate_y(tilt_y);
+            let (sin_a, cos_a) = a.sin_cos();
+            let pt3 = rot_xy(cos_a, sin_a);
             let cur = project(pt3, center, radius, fov);
             if let Some(p0) = prev {
                 let z_avg = (p0.z + cur.z) * 0.5;
@@ -1094,9 +1102,7 @@ fn draw_gyro_ring(
                 );
             }
             if with_ticks && s % 4 == 0 {
-                let inner_3 = Vec3::new(a.cos() * 0.94, a.sin() * 0.94, 0.0)
-                    .rotate_x(tilt_x)
-                    .rotate_y(tilt_y);
+                let inner_3 = rot_xy(cos_a * 0.94, sin_a * 0.94);
                 let p_in = project(inner_3, center, radius, fov);
                 let depth = ((cur.z + 1.0) * 0.5).clamp(0.0, 1.0);
                 frame.stroke(
@@ -1111,9 +1117,8 @@ fn draw_gyro_ring(
 
         // Orbiting bright scanner pip at the leading edge of each gyro segment.
         let pip_a = base_a + arc_span;
-        let pip_3 = Vec3::new(pip_a.cos(), pip_a.sin(), 0.0)
-            .rotate_x(tilt_x)
-            .rotate_y(tilt_y);
+        let (sin_p, cos_p) = pip_a.sin_cos();
+        let pip_3 = rot_xy(cos_p, sin_p);
         let pip = project(pip_3, center, radius, fov);
         let depth = ((pip.z + 1.0) * 0.5).clamp(0.0, 1.0);
         frame.fill(

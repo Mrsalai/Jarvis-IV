@@ -306,7 +306,11 @@ pub fn spawn_voice_worker(
     let dropped_frames = Arc::new(AtomicU64::new(0));
     let tts_generation = Arc::new(AtomicU64::new(0));
 
-    let (player, echo_rx) = AudioPlayer::spawn(settings.tts.volume, Arc::clone(&output_level));
+    let (player, echo_rx) = AudioPlayer::spawn(
+        settings.tts.volume,
+        settings.audio.output_device.clone(),
+        Arc::clone(&output_level),
+    );
     let speaking = Arc::clone(&player.is_speaking);
 
     let tts_player = player.clone();
@@ -919,7 +923,6 @@ fn run_audio_loop(
     };
 
     let mut vad = VadDetector::load(&paths.vad_onnx);
-    let mut barge_in_vad = VadDetector::load(&paths.vad_onnx);
     let vad_cfg = settings.effective_vad();
     let wake_prompt_grace =
         Duration::from_millis(settings.wake_word.prompt_delay_ms.clamp(200, 1500));
@@ -956,12 +959,12 @@ fn run_audio_loop(
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(
         crate::audio::capture::AUDIO_CHANNEL_DEPTH,
     );
-    let _capture = match AudioCapture::start(
+    let mut capture = match AudioCapture::start(
         settings.audio.input_device.as_deref(),
         mic_tx,
         Arc::clone(&muted),
-        input_level,
-        dropped_frames,
+        Arc::clone(&input_level),
+        Arc::clone(&dropped_frames),
     ) {
         Ok((cap, device_name)) => {
             emit(
@@ -980,6 +983,7 @@ fn run_audio_loop(
             None
         }
     };
+    let mut last_capture_retry = Instant::now();
 
     let mut aec = EchoCanceller::new();
     let mut echo_reader = EchoReferenceReader::new(echo_rx);
@@ -1236,8 +1240,8 @@ fn run_audio_loop(
                         echo_reader.clear();
                         aec.reset_history();
                         barge_in_recorder.reset();
-                        barge_in_vad.reset_state();
                         barge_in_vad_buf.clear();
+                        vad.reset_state();
                         barge_in_peeks_done = 0;
                         wake_buf.clear();
                         vad_buf.clear();
@@ -1273,8 +1277,8 @@ fn run_audio_loop(
                         echo_reader.clear();
                         aec.reset_history();
                         barge_in_recorder.reset();
-                        barge_in_vad.reset_state();
                         barge_in_vad_buf.clear();
+                        vad.reset_state();
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
@@ -1300,8 +1304,8 @@ fn run_audio_loop(
                         echo_reader.clear();
                         aec.reset_history();
                         barge_in_recorder.reset();
-                        barge_in_vad.reset_state();
                         barge_in_vad_buf.clear();
+                        vad.reset_state();
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
@@ -1530,8 +1534,8 @@ fn run_audio_loop(
         if is_speaking != last_speaking {
             last_speaking = is_speaking;
             barge_in_recorder.reset();
-            barge_in_vad.reset_state();
             barge_in_vad_buf.clear();
+            vad.reset_state();
             barge_in_peeks_done = 0;
             emit(&evt_tx, &wake, VoiceEvent::Speaking(is_speaking));
             if is_speaking {
@@ -1583,6 +1587,41 @@ fn run_audio_loop(
                 follow_up_deadline = None;
                 recorder.reset();
                 vad.reset_state();
+            }
+        }
+
+        let needs_capture_retry = capture
+            .as_ref()
+            .is_some_and(AudioCapture::had_error);
+        if needs_capture_retry && last_capture_retry.elapsed() >= Duration::from_secs(2) {
+            last_capture_retry = Instant::now();
+            drop(capture.take());
+            let (new_mic_tx, new_mic_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(
+                crate::audio::capture::AUDIO_CHANNEL_DEPTH,
+            );
+            mic_rx = new_mic_rx;
+            match AudioCapture::start(
+                settings.audio.input_device.as_deref(),
+                new_mic_tx,
+                Arc::clone(&muted),
+                Arc::clone(&input_level),
+                Arc::clone(&dropped_frames),
+            ) {
+                Ok((cap, device_name)) => {
+                    capture = Some(cap);
+                    emit(
+                        &evt_tx,
+                        &wake,
+                        VoiceEvent::Status(format!("Reconnected microphone `{device_name}`.")),
+                    );
+                }
+                Err(err) => {
+                    emit(
+                        &evt_tx,
+                        &wake,
+                        VoiceEvent::Warning(format!("Microphone reconnect failed: {err:#}")),
+                    );
+                }
             }
         }
 
@@ -1700,7 +1739,7 @@ fn run_audio_loop(
                     {
                         *dst = src;
                     }
-                    let prob = barge_in_vad.process_chunk(&vad_chunk).unwrap_or(0.0);
+                    let prob = vad.process_chunk(&vad_chunk).unwrap_or(0.0);
                     match barge_in_recorder.feed(&vad_chunk, prob) {
                         None => {
                             if !barge_in_recorder.is_recording() {
@@ -1722,11 +1761,11 @@ fn run_audio_loop(
                         }
                         Some(UtteranceEvent::TimedOutNoSpeech) => {
                             barge_in_peeks_done = 0;
-                            barge_in_vad.reset_state();
+                            vad.reset_state();
                         }
                         Some(UtteranceEvent::Completed(audio)) => {
                             barge_in_peeks_done = 0;
-                            barge_in_vad.reset_state();
+                            vad.reset_state();
                             if crate::audio::rms_level(&audio) < 0.010 {
                                 continue;
                             }

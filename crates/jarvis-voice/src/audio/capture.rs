@@ -267,12 +267,23 @@ impl AudioCapture {
         let host = cpal::default_host();
         let wanted = preferred_device.map(str::trim).filter(|s| !s.is_empty());
         let selected = wanted.and_then(|name| {
-            host.input_devices().ok()?.find(|d| {
-                d.description()
-                    .ok()
-                    .map(|desc| desc.name().eq_ignore_ascii_case(name))
-                    .unwrap_or(false)
-            })
+            let needle = name.to_ascii_lowercase();
+            let devices: Vec<_> = host.input_devices().ok()?.collect();
+            devices
+                .iter()
+                .find(|d| {
+                    d.description()
+                        .ok()
+                        .is_some_and(|desc| desc.name().eq_ignore_ascii_case(name))
+                })
+                .or_else(|| {
+                    devices.iter().find(|d| {
+                        d.description()
+                            .ok()
+                            .is_some_and(|desc| desc.name().to_ascii_lowercase().contains(&needle))
+                    })
+                })
+                .cloned()
         });
         let device = match selected {
             Some(d) => d,

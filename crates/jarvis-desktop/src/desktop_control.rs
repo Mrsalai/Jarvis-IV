@@ -489,23 +489,54 @@ fn encode_bgra_to_jpeg(
         );
     }
 
-    // Convert BGRA -> RGB directly (3 bytes/px).
-    let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in pixels[..expected].as_chunks::<4>().0 {
-        rgb_bytes.push(px[2]);
-        rgb_bytes.push(px[1]);
-        rgb_bytes.push(px[0]);
-    }
-
-    let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
-        .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
-
     let (target_w, target_h) = downscale_dimensions(width, height, max_width);
     let (final_img, img_w, img_h) = if target_w != width || target_h != height {
-        let resized =
-            image::imageops::resize(&rgb, target_w, target_h, image::imageops::FilterType::Triangle);
+        // Downscale directly from BGRA into the target RGB buffer (avoids allocating
+        // a full-resolution ~25 MB intermediate RGB frame on 4K displays).
+        let src = &pixels[..expected];
+        let mut rgb_bytes = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
+        let src_w = width as usize;
+        let src_h = height as usize;
+        let dst_w = target_w as usize;
+        let dst_h = target_h as usize;
+        for dy in 0..dst_h {
+            let y0 = dy * src_h / dst_h;
+            let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+            for dx in 0..dst_w {
+                let x0 = dx * src_w / dst_w;
+                let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+                let mut r_sum = 0u32;
+                let mut g_sum = 0u32;
+                let mut b_sum = 0u32;
+                let mut count = 0u32;
+                for sy in y0..y1 {
+                    let row = sy * src_w * 4;
+                    for sx in x0..x1 {
+                        let off = row + sx * 4;
+                        b_sum += src[off] as u32;
+                        g_sum += src[off + 1] as u32;
+                        r_sum += src[off + 2] as u32;
+                        count += 1;
+                    }
+                }
+                let inv = count.max(1);
+                rgb_bytes.push((r_sum / inv) as u8);
+                rgb_bytes.push((g_sum / inv) as u8);
+                rgb_bytes.push((b_sum / inv) as u8);
+            }
+        }
+        let resized = image::RgbImage::from_raw(target_w, target_h, rgb_bytes)
+            .ok_or_else(|| anyhow!("failed to build downscaled RgbImage"))?;
         (resized, target_w, target_h)
     } else {
+        let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in pixels[..expected].as_chunks::<4>().0 {
+            rgb_bytes.push(px[2]);
+            rgb_bytes.push(px[1]);
+            rgb_bytes.push(px[0]);
+        }
+        let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
+            .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
         (rgb, width, height)
     };
 
@@ -996,6 +1027,18 @@ fn send_mouse_input(flags: u32, mouse_data: u32) -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
+struct CursorRestoreGuard(Option<(i32, i32)>);
+
+#[cfg(target_os = "windows")]
+impl Drop for CursorRestoreGuard {
+    fn drop(&mut self) {
+        if let Some((sx, sy)) = self.0.take() {
+            let _ = set_real_cursor(sx, sy);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn mouse_click(
     x: Option<i32>,
     y: Option<i32>,
@@ -1020,6 +1063,7 @@ pub fn mouse_click(
 
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
     let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
     let target = match (x, y) {
         (Some(px), Some(py)) => Some((px, py)),
         _ if separate => ai_cursor::get_pos(),
@@ -1080,6 +1124,7 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
     ensure_dpi_aware();
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
     let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
 
     if separate {
         ai_cursor::show_at(x1, y1);
@@ -1132,6 +1177,7 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
     ensure_dpi_aware();
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
     let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
     let target = match (x, y) {
         (Some(px), Some(py)) => Some((px, py)),
         _ if separate => ai_cursor::get_pos(),
@@ -1492,6 +1538,16 @@ pub fn list_windows() -> Vec<WindowInfo> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut cloaked: u32 = 0;
+            let dwm_hr = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                hwnd,
+                windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if dwm_hr == 0 && cloaked != 0 {
                 return 1;
             }
             let len = GetWindowTextLengthW(hwnd);

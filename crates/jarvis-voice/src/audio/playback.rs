@@ -403,15 +403,24 @@ fn open_output_sink(
     if let Some(name) = wanted
         && let Ok(devices) = host.output_devices()
     {
-        for device in devices {
-            if device
-                .description()
-                .ok()
-                .is_some_and(|d| d.name().eq_ignore_ascii_case(name))
-            {
-                candidates.push(device);
-                break;
-            }
+        let needle = name.to_ascii_lowercase();
+        let all: Vec<_> = devices.collect();
+        let matched = all
+            .iter()
+            .find(|d| {
+                d.description()
+                    .ok()
+                    .is_some_and(|desc| desc.name().eq_ignore_ascii_case(name))
+            })
+            .or_else(|| {
+                all.iter().find(|d| {
+                    d.description()
+                        .ok()
+                        .is_some_and(|desc| desc.name().to_ascii_lowercase().contains(&needle))
+                })
+            });
+        if let Some(device) = matched {
+            candidates.push(device.clone());
         }
     }
     if let Some(default) = host.default_output_device() {
@@ -454,6 +463,7 @@ fn open_output_sink(
 impl AudioPlayer {
     pub fn spawn(
         initial_volume: f32,
+        preferred_device: Option<String>,
         output_level: Arc<AtomicU32>,
     ) -> (Self, mpsc::Receiver<Vec<f32>>) {
         let (tx, rx) = mpsc::channel::<PlaybackCommand>();
@@ -474,7 +484,7 @@ impl AudioPlayer {
             .name("jarvis-audio-playback".to_string())
             .spawn(move || {
                 let mut volume = initial_volume;
-                let mut preferred: Option<String> = None;
+                let mut preferred: Option<String> = preferred_device;
                 let device_lost = Arc::new(AtomicBool::new(false));
                 let mut sink: Option<MixerDeviceSink> = None;
                 let mut player: Option<Player> = None;

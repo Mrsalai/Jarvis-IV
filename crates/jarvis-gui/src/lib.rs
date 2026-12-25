@@ -24,10 +24,9 @@ pub use arc_reactor::ReactorPhase;
 pub use follow_up::reply_expects_follow_up;
 pub use memory::{MemoryCategory, MemoryEntry, MemorySource, SharedMemory};
 pub use floating_hud::{
-    FloatingHudApp, FloatingOrbCanvas, HudMessage, HudPlacement, ORB_RADIUS_FRACTION,
-    ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH, hud_placement_path, load_hud_placement,
-    orb_open_ease_back, orb_presence_radius_factor, orb_reveal_alpha, run_floating_hud,
-    save_hud_placement, speaking_scale_factor,
+    FloatingOrbCanvas, HudPlacement, ORB_RADIUS_FRACTION, ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH,
+    hud_placement_path, load_hud_placement, orb_open_ease_back, orb_presence_radius_factor,
+    orb_reveal_alpha, save_hud_placement, speaking_scale_factor,
 };
 pub use settings_io::{
     HudConfig, JarvisGuiConfig, LLM_PROVIDERS, LlmProviderConfig, ModelCheck, ModelHealth,

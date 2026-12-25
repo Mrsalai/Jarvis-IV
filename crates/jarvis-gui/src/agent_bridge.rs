@@ -36,6 +36,8 @@ pub enum AgentCommand {
     SendMessage(String),
     /// Cancel the active agent turn (for barge-in or emergency stop).
     StopTurn,
+    /// Reset conversation history on both embedded `rig-ecs` and `agy` backends.
+    ResetConversation,
     /// Answer the currently open Tier-2 approval prompt.
     AnswerAsk(bool),
     /// Engage or clear `EmergencyStop`.
@@ -580,6 +582,15 @@ fn handle_command(
             }
             clear_pending_approvals(world, evt_tx);
             world.trigger(StopTurn::new(agent));
+            true
+        }
+        AgentCommand::ResetConversation => {
+            if let Some(backend) = agy_backend.as_ref() {
+                backend.reset_conversation();
+            }
+            clear_pending_approvals(world, evt_tx);
+            world.trigger(StopTurn::new(agent));
+            world.insert_resource(SessionStore::new(MemoryStore::default()));
             true
         }
         AgentCommand::AnswerAsk(allow) => {
