@@ -1,24 +1,23 @@
-# J.A.R.V.I.S. IV v0.3.3
+# J.A.R.V.I.S. IV v0.3.4
 
-Adds **guaranteed verbal confirmation after desktop actions**, removes the goodbye/sleep chime, and includes a broad batch of **policy, desktop, voice, and GUI bug fixes** plus leftover code cleanup.
+Cuts **text-to-speech latency**, moves **Whisper STT onto a dedicated background thread**, fixes the missing **`"Yes, sir?"` wake reply**, and makes the **Floating HUD always-on-top** with smoother popup/dismiss animations.
 
 ## Highlights
 
-- **Verbal Confirmation After Desktop Actions**
-  - Strengthened persona prompts and added a guaranteed spoken confirmation fallback (`"Done, sir. ..."`) whenever a desktop action finishes so J.A.R.V.I.S. never ends a PC-control turn silently.
-- **Removed Goodbye/Sleep Chime**
-  - Removed the sleep sound effect when dismissing J.A.R.V.I.S. with `"goodbye"`, `"thanks"`, or sleep phrases.
-- **Policy, Desktop & Voice Bug Fixes**
-  - Fixed UIA `app_denylist`/`app_allowlist` targeting (`window` vs `query`), `file://`/`shell:` policy gating, `EmergencyStop` read-only tool handling and `forget_memory` tier, and `--mcp-desktop` loading `settings.toml`.
-  - Upgraded to Per-Monitor V2 DPI awareness, added clipboard retry & bounds safety, non-blocking `display_off`, symlink-safe file search, and fixed `undo_last_action` and `system_media_control`.
-  - Improved AEC stability (128-sample flush + pause hangover), fixed `TurnFinished`/`StopSpeaking`/`SetMuted` voice worker edge cases, added 24/32-bit mic format support, handled WASAPI silent flags, and bounded GPU→CPU fallback threads.
-  - Fixed `AgyBackend` concurrent `stderr` draining, live policy sync on `SaveSettings`, HUD auto-hide/position/hotkey handling, and Control Center log filter tag matching.
-- **Cleanup & CI**
-  - Removed the unused legacy `ArcReactorCanvas` widget and unused `windows` dependency in `jarvis-voice`.
-  - Restored unit tests in `jarvis-desktop` and `jarvis-persona`, and added `cargo clippy -D warnings` + full 5-crate testing to the release workflow.
+- **Much Faster Text-to-Speech**
+  - Added per-sentence streaming synthesis (`synthesize_streaming`), TTS ONNX warm-up on load, `2..=4` CPU threads, 30-minute idle unload, trimmed leading silence, and pre-resampling on the TTS thread with faster `f32` polyphase sinc resampling.
+  - Lowered `SentenceChunker` threshold to `10` chars with clause splitting so short opening replies begin speaking immediately while the rest streams.
+- **Dedicated `jarvis-voice-stt` Thread & Faster Wake Response**
+  - Moved Whisper STT loading, warm-up, and all transcription off `jarvis-voice-audio` onto a dedicated prioritized STT thread with peek cancellation so `openWakeWord`, mic capture, and AEC never block during ambient noise.
+  - Changed the `voice_worker` tick interval to `16 ms` for faster HUD pop-up on wake.
+- **Fixed Missing `"Yes, sir?"` Wake Reply**
+  - Saying `"Hey Jarvis"` alone now reliably replies with `"Yes, sir?"` and keeps listening instead of silently dropping back to standby when audio was already buffered.
+- **Always-On-Top HUD & Smoother Popup/Dismiss Animation**
+  - Enforced Win32 `WS_EX_TOPMOST` / `HWND_TOPMOST` (`SWP_NOACTIVATE`) when showing the HUD and periodically while visible so it stays above focused apps and overlays without stealing focus.
+  - Replaced the abrupt pop-in/cut-out with a smooth cubic ease-out reveal (`0.22s`) and fade-out (`0.18s`) with a clean transparent frame before hiding.
 
 ## Getting Started
 
-1. Download `Jarvis-IV-v0.3.3-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.3.4-windows-x64.zip` below.
 2. Extract it to any folder (for example `C:\Apps\JARVIS\`).
 3. Run `jarvis.exe` to complete the Setup Wizard (or replace `jarvis.exe` in your existing portable folder).
