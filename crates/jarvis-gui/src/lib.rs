@@ -9,6 +9,7 @@ pub mod floating_hud;
 pub mod floating_orb;
 pub mod follow_up;
 pub mod mcp_desktop;
+pub mod memory;
 pub mod settings_io;
 pub mod theme;
 pub mod tray;
@@ -21,6 +22,7 @@ pub use agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge
 pub use app::{JarvisGuiApp, LaunchMode, Message, SettingsSection, Tab};
 pub use arc_reactor::{ArcReactorCanvas, ReactorPhase};
 pub use follow_up::reply_expects_follow_up;
+pub use memory::{MemoryCategory, MemoryEntry, MemorySource, SharedMemory};
 pub use floating_hud::{
     FloatingHudApp, FloatingOrbCanvas, HudMessage, HudPlacement, ORB_RADIUS_FRACTION,
     ORB_VIEWPORT_HEIGHT, ORB_VIEWPORT_WIDTH, hud_placement_path, load_hud_placement,

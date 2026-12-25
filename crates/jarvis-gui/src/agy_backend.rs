@@ -222,6 +222,11 @@ impl AgyBackend {
         }
     }
 
+    /// Updates the system prompt sent on subsequent `agy` turns.
+    pub fn set_persona_prompt(&mut self, prompt: String) {
+        self.persona_prompt = prompt;
+    }
+
     /// Terminates any in-flight `agy` turn.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);

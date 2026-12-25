@@ -57,15 +57,37 @@ impl PortableHome {
         self.root.join("logs")
     }
 
-    /// Ensures `skills/`, `models/`, and `logs/` exist beside `jarvis.exe`, writing a
+    /// Path to the portable `memory/` folder.
+    pub fn memory_dir(&self) -> PathBuf {
+        self.root.join("memory")
+    }
+
+    /// Path to the cross-session memory JSON file (`memory/memories.json`).
+    pub fn memory_file(&self) -> PathBuf {
+        self.memory_dir().join("memories.json")
+    }
+
+    /// Path to the hybrid SQLite FTS5 memory database (`memory/jarvis.db`).
+    pub fn memory_db_file(&self) -> PathBuf {
+        self.memory_dir().join("jarvis.db")
+    }
+
+    /// Path to the optional local ONNX semantic embedding model directory.
+    pub fn embedding_model_dir(&self) -> PathBuf {
+        self.models_dir().join("embeddings").join("all-MiniLM-L6-v2")
+    }
+
+    /// Ensures `skills/`, `models/`, `logs/`, and `memory/` exist beside `jarvis.exe`, writing a
     /// starter `skills/README.md` if `skills/` is empty.
     pub fn ensure_dirs(&self) {
         let skills = self.skills_dir();
         let models = self.models_dir();
         let logs = self.logs_dir();
+        let memory = self.memory_dir();
         let _ = std::fs::create_dir_all(&skills);
         let _ = std::fs::create_dir_all(&models);
         let _ = std::fs::create_dir_all(&logs);
+        let _ = std::fs::create_dir_all(&memory);
 
         let readme = skills.join("README.md");
         if !readme.exists() {
@@ -99,6 +121,28 @@ impl Default for HudConfig {
     fn default() -> Self {
         Self {
             auto_hide_seconds: 10,
+        }
+    }
+}
+
+/// `[jarvis_memory]` section controlling cross-session memory and auto-learning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Inject cross-session memory into prompts and enable memory tools.
+    pub enabled: bool,
+    /// Automatically learn user facts, preferences, corrections, and app/window habits.
+    pub auto_learn: bool,
+    /// Maximum stored memory entries before lowest-priority unpinned entries are pruned.
+    pub max_entries: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_learn: true,
+            max_entries: 120,
         }
     }
 }
@@ -490,6 +534,7 @@ struct PortableSettingsFile {
     jarvis_desktop: DesktopControlConfig,
     jarvis_persona: JarvisPersonaSettings,
     jarvis_hud: HudConfig,
+    jarvis_memory: MemoryConfig,
 }
 
 /// Unified editable configuration rendered by the Setup Wizard and Settings tabs.
@@ -504,6 +549,7 @@ pub struct JarvisGuiConfig {
     pub desktop: DesktopControlConfig,
     pub persona: JarvisPersonaSettings,
     pub hud: HudConfig,
+    pub memory: MemoryConfig,
 }
 
 impl JarvisGuiConfig {
@@ -519,6 +565,7 @@ impl JarvisGuiConfig {
             desktop: DesktopControlConfig::default(),
             persona: JarvisPersonaSettings::default(),
             hud: HudConfig::default(),
+            memory: MemoryConfig::default(),
         }
     }
 }
@@ -731,6 +778,7 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
     cfg.desktop = file.jarvis_desktop;
     cfg.persona = file.jarvis_persona;
     cfg.hud = file.jarvis_hud;
+    cfg.memory = file.jarvis_memory;
     cfg
 }
 
@@ -762,6 +810,7 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
         jarvis_desktop: cfg.desktop.clone(),
         jarvis_persona: cfg.persona.clone(),
         jarvis_hud: cfg.hud.clone(),
+        jarvis_memory: cfg.memory.clone(),
     };
 
     let body = toml::to_string_pretty(&file)

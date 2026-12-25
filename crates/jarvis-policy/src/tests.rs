@@ -26,6 +26,18 @@ fn classifies_safe_reversible_and_risky_calls() {
         ActionTier::Safe
     );
     assert_eq!(
+        classify_tool_call("remember_fact", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("recall_memories", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("forget_memory", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
         classify_tool_call("focus_window", &empty, &settings).0,
         ActionTier::Reversible
     );

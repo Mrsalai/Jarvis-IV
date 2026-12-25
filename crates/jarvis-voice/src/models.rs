@@ -48,6 +48,12 @@ pub const KOKORO_VOICE_DANIEL_URL: &str =
 /// Kokoro `bm_george` voice style embedding.
 pub const KOKORO_VOICE_GEORGE_URL: &str =
     "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/bm_george.bin";
+/// Optional quantized INT8 sentence embedding model for hybrid semantic memory recall.
+pub const EMBEDDING_MODEL_URL: &str =
+    "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/onnx/model_quantized.onnx";
+/// Tokenizer for the optional sentence embedding model.
+pub const EMBEDDING_TOKENIZER_URL: &str =
+    "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/main/tokenizer.json";
 
 /// One downloadable/bundlable model file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +332,124 @@ pub fn ensure_portable_onnxruntime(home_root: &Path) -> Option<String> {
         let _ = home_root;
         None
     }
+}
+
+/// Returns the downloadable model specs for the optional local semantic embedding model.
+pub fn embedding_download_specs(models_dir: &Path) -> Vec<ModelSpec> {
+    let emb_dir = models_dir.join("embeddings").join("all-MiniLM-L6-v2");
+    vec![
+        ModelSpec {
+            label: "Semantic Memory Model (all-MiniLM-L6-v2 INT8)".to_owned(),
+            group: "Memory Embeddings",
+            url: EMBEDDING_MODEL_URL.to_owned(),
+            dest: emb_dir.join("model_quantized.onnx"),
+        },
+        ModelSpec {
+            label: "Semantic Memory Tokenizer".to_owned(),
+            group: "Memory Embeddings",
+            url: EMBEDDING_TOKENIZER_URL.to_owned(),
+            dest: emb_dir.join("tokenizer.json"),
+        },
+    ]
+}
+
+/// Spawns a background thread that downloads the optional local semantic embedding model
+/// (`all-MiniLM-L6-v2` INT8 + tokenizer) into `models_dir/embeddings/all-MiniLM-L6-v2/`.
+pub fn spawn_embedding_download(models_dir: PathBuf) -> ModelDownloadHandle {
+    let (tx, rx) = unbounded();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+
+    let cancel_bg = Arc::clone(&cancel);
+    let finished_bg = Arc::clone(&finished);
+    let tx_bg = tx.clone();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("jarvis-embedding-download".to_owned())
+        .spawn(move || {
+            let outcome = run_specs_download_worker(
+                &models_dir,
+                embedding_download_specs(&models_dir),
+                &cancel_bg,
+                &tx_bg,
+            );
+            if let Err(err) = outcome {
+                if cancel_bg.load(Ordering::SeqCst) {
+                    let _ = tx_bg.send(DownloadEvent::Cancelled);
+                } else {
+                    let _ = tx_bg.send(DownloadEvent::Failed(format!("{err:#}")));
+                }
+            }
+            finished_bg.store(true, Ordering::SeqCst);
+        });
+
+    if let Err(err) = spawn_res {
+        let _ = tx.send(DownloadEvent::Failed(format!(
+            "failed to spawn embedding download thread: {err}"
+        )));
+        finished.store(true, Ordering::SeqCst);
+    }
+
+    ModelDownloadHandle {
+        rx,
+        cancel,
+        finished,
+    }
+}
+
+fn run_specs_download_worker(
+    models_dir: &Path,
+    all_specs: Vec<ModelSpec>,
+    cancel: &AtomicBool,
+    tx: &Sender<DownloadEvent>,
+) -> Result<()> {
+    let missing: Vec<ModelSpec> = all_specs
+        .into_iter()
+        .filter(|spec| !file_present(&spec.dest))
+        .collect();
+    if missing.is_empty() {
+        let _ = tx.send(DownloadEvent::Finished {
+            transferred_files: 0,
+            target_dir: models_dir.to_path_buf(),
+        });
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to create download runtime")?;
+
+    rt.block_on(async move {
+        let client = reqwest::Client::builder()
+            .user_agent("jarvis-standalone/0.1")
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(90))
+            .build()
+            .context("failed to build HTTP client for model downloads")?;
+
+        let total_files = missing.len();
+        let _ = tx.send(DownloadEvent::Started { total_files });
+
+        for (idx, spec) in missing.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(DownloadEvent::Cancelled);
+                return Ok(());
+            }
+            download_one_file(&client, spec, idx, total_files, cancel, tx).await?;
+            let _ = tx.send(DownloadEvent::FileCompleted {
+                label: spec.label.clone(),
+                completed_files: idx + 1,
+                total_files,
+            });
+        }
+
+        let _ = tx.send(DownloadEvent::Finished {
+            transferred_files: total_files,
+            target_dir: models_dir.to_path_buf(),
+        });
+        Ok(())
+    })
 }
 
 /// Spawns a background thread that sequentially downloads all missing voice models into `models_dir`.

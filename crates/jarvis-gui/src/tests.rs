@@ -644,3 +644,179 @@ fn list_skill_names_finds_top_level_and_nested_skills() {
     assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn memory_persists_across_reloads_and_deduplicates() {
+    use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
+
+    let dir = std::env::temp_dir().join("jarvis_memory_persist_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("memory").join("memories.json");
+
+    let mem = SharedMemory::load(path.clone(), 50);
+    let first = mem.upsert(
+        MemoryCategory::Fact,
+        Some("user.name"),
+        "User's name is Alex.",
+        MemorySource::Manual,
+        false,
+    );
+    assert!(first.is_ok());
+    let second = mem.upsert(
+        MemoryCategory::Fact,
+        Some("user.name"),
+        "User's name is Alex.",
+        MemorySource::Manual,
+        true,
+    );
+    assert!(second.is_ok());
+    assert_eq!(mem.len(), 1);
+    assert_eq!(second.ok().map(|e| e.reinforcements), Some(2));
+
+    let reloaded = SharedMemory::load(path, 50);
+    let entries = reloaded.snapshot_entries();
+    assert_eq!(entries.len(), 1);
+    assert!(entries.first().is_some_and(|e| e.pinned));
+    assert_eq!(
+        reloaded.toggle_pin(entries.first().map_or(0, |e| e.id)),
+        Some(false)
+    );
+    assert_eq!(reloaded.forget("Alex"), 1);
+    assert!(reloaded.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_auto_learn_extracts_preferences_facts_corrections_and_blocks_secrets() {
+    use crate::memory::SharedMemory;
+
+    let dir = std::env::temp_dir().join("jarvis_memory_autolearn_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("memory").join("memories.json");
+    let mem = SharedMemory::load(path, 50);
+
+    let outcome =
+        mem.learn_from_user_message("My name is Alex. I prefer dark mode. Remember that I use VS Code.");
+    assert_eq!(outcome.learned.len(), 3);
+    assert_eq!(mem.len(), 3);
+
+    let secret_outcome = mem.learn_from_user_message(
+        "My API key is sk-1234567890abcdef1234567890abcdef please remember that.",
+    );
+    assert!(secret_outcome.learned.is_empty());
+    assert_eq!(mem.len(), 3);
+
+    let forget_outcome = mem.learn_from_user_message("Forget my dark mode");
+    assert!(forget_outcome.forgotten >= 1);
+    assert_eq!(mem.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_habit_learning_promotes_repeated_tool_actions() {
+    use crate::memory::{MemoryCategory, SharedMemory};
+
+    let dir = std::env::temp_dir().join("jarvis_memory_habit_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("memory").join("memories.json");
+    let mem = SharedMemory::load(path.clone(), 50);
+
+    let mut args = serde_json::Map::new();
+    args.insert("target".to_owned(), serde_json::json!("spotify"));
+
+    assert!(mem.learn_from_tool_usage("launch_app", &args, true).is_none());
+    assert!(mem.learn_from_tool_usage("launch_app", &args, true).is_none());
+    let promoted = mem.learn_from_tool_usage("launch_app", &args, true);
+    assert!(promoted.is_some_and(|e| e.category == MemoryCategory::Habit));
+
+    let reloaded = SharedMemory::load(path, 50);
+    assert_eq!(reloaded.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_prompt_context_respects_budget_and_prioritizes_pinned() {
+    use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
+
+    let dir = std::env::temp_dir().join("jarvis_memory_prompt_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("memory").join("memories.json");
+    let mem = SharedMemory::load(path, 50);
+
+    let _ = mem.upsert(
+        MemoryCategory::Fact,
+        None,
+        "Pinned user rule: always keep answers super brief.",
+        MemorySource::Manual,
+        true,
+    );
+    let _ = mem.upsert(
+        MemoryCategory::Preference,
+        None,
+        "User likes quiet lo-fi music while coding in Rust.",
+        MemorySource::AutoLearned,
+        false,
+    );
+
+    let block = mem.format_prompt_context("coding in Rust", 220);
+    assert!(block.contains("Pinned user rule"));
+    assert!(block.chars().count() <= 220);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_fts5_stemmed_recall_and_legacy_json_migration() {
+    use crate::memory::{
+        MemoryCategory, MemorySource, SharedMemory, cosine_similarity, decode_embedding,
+        encode_embedding,
+    };
+
+    let dir = std::env::temp_dir().join("jarvis_memory_fts5_migration_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("jarvis.db");
+    let legacy_path = dir.join("memories.json");
+
+    let legacy_json = r#"{
+        "version": 1,
+        "next_id": 2,
+        "entries": [{
+            "id": 1,
+            "category": "preference",
+            "key": "editor",
+            "content": "User writes Rust code in VS Code.",
+            "source": "manual",
+            "confidence": 1.0,
+            "reinforcements": 2,
+            "pinned": false,
+            "created_unix": 1000,
+            "updated_unix": 1000
+        }],
+        "habits": []
+    }"#;
+    let _ = std::fs::write(&legacy_path, legacy_json);
+
+    let mem = SharedMemory::load_with_embeddings(db_path.clone(), Some(legacy_path), None, 50);
+    assert_eq!(mem.len(), 1);
+    let _ = mem.upsert(
+        MemoryCategory::Fact,
+        None,
+        "User enjoys drinking espresso in the morning.",
+        MemorySource::AutoLearned,
+        false,
+    );
+
+    // Stemmed FTS5 recall: "coding" should match "code".
+    let hits = mem.recall("coding", 1);
+    assert!(hits.first().is_some_and(|e| e.content.contains("VS Code")));
+
+    // Embedding BLOB encode/decode + cosine math.
+    let v1 = vec![0.6f32, 0.8f32, 0.0f32];
+    let round_tripped = decode_embedding(&encode_embedding(&v1));
+    assert!((cosine_similarity(&v1, &round_tripped) - 1.0).abs() < 1e-5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

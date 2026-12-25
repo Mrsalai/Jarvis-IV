@@ -939,6 +939,7 @@ impl FloatingHudApp {
                 AgentEvent::AskCleared => {
                     self.pending_ask = None;
                 }
+                AgentEvent::MemoryLearned(_) => {}
                 AgentEvent::Error(err) => {
                     self.status_text = truncate_pill(&err, 22);
                 }

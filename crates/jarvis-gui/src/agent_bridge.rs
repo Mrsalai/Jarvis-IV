@@ -23,9 +23,10 @@ use rig_ecs::session_log::SessionStore;
 use rig_memory::MemoryStore;
 
 use crate::agy_backend::{AgyBackend, resolve_agy_executable};
+use crate::memory::SharedMemory;
 use crate::settings_io::{
-    LlmProviderConfig, PortableHome, auto_detect_model, load_gui_config, load_skills_prompt,
-    provider_preset,
+    LlmProviderConfig, MemoryConfig, PortableHome, auto_detect_model, load_gui_config,
+    load_skills_prompt, provider_preset,
 };
 
 /// Commands sent from the Iced UI thread to the embedded Rig agent thread.
@@ -45,6 +46,8 @@ pub enum AgentCommand {
     UpdatePolicy(JarvisPolicySettings),
     /// Reload custom skills Markdown prompt live without restarting.
     ReloadSkills(String),
+    /// Update cross-session memory configuration live without restarting.
+    UpdateMemoryConfig(MemoryConfig),
     /// Stop the agent thread cleanly.
     Shutdown,
 }
@@ -72,6 +75,8 @@ pub enum AgentEvent {
     AskPrompt { title: String, body: String },
     /// An open approval prompt was resolved/dismissed.
     AskCleared,
+    /// A new or reinforced cross-session memory entry was learned.
+    MemoryLearned(String),
     /// Notice-level error from the agent runtime.
     Error(String),
 }
@@ -80,10 +85,16 @@ pub enum AgentEvent {
 pub struct AgentHandle {
     cmd_tx: Sender<AgentCommand>,
     evt_rx: Receiver<AgentEvent>,
+    memory: SharedMemory,
     thread: Option<JoinHandle<()>>,
 }
 
 impl AgentHandle {
+    /// Returns a thread-safe handle to the shared cross-session memory store.
+    pub fn memory(&self) -> SharedMemory {
+        self.memory.clone()
+    }
+
     /// Sends a command to the embedded agent without blocking.
     pub fn send(&self, cmd: AgentCommand) {
         let _ = self.cmd_tx.send(cmd);
@@ -145,6 +156,15 @@ struct PolicyConfig(JarvisPolicySettings);
 struct SkillsPrompt(String);
 
 #[derive(Resource, Clone)]
+struct SharedMemoryResource(SharedMemory);
+
+#[derive(Resource, Clone)]
+struct MemoryConfigResource(MemoryConfig);
+
+#[derive(Resource, Default)]
+struct LatestUserQuery(String);
+
+#[derive(Resource, Clone)]
 struct SharedEmergencyStop(EmergencyStop);
 
 #[derive(Component)]
@@ -153,37 +173,76 @@ struct ApprovedByUser;
 #[derive(Component)]
 struct ApprovalHold;
 
-/// Spawns the embedded lean `rig-ecs` LLM + 24-tool desktop agent on a background thread.
+/// Spawns the embedded lean `rig-ecs` LLM + desktop & memory agent on a background thread.
 pub fn spawn_agent_bridge(home: PortableHome) -> Result<AgentHandle, String> {
     let (cmd_tx, cmd_rx) = unbounded::<AgentCommand>();
     let (evt_tx, evt_rx) = unbounded::<AgentEvent>();
+    let initial_cfg = load_gui_config(&home);
+    let shared_memory = SharedMemory::load_with_embeddings(
+        home.memory_db_file(),
+        Some(home.memory_file()),
+        Some(home.embedding_model_dir()),
+        initial_cfg.memory.max_entries,
+    );
+    let thread_memory = shared_memory.clone();
 
     let thread = thread::Builder::new()
         .name("jarvis-agent-bridge".to_owned())
-        .spawn(move || run_agent_loop(home, cmd_rx, evt_tx))
+        .spawn(move || run_agent_loop(home, cmd_rx, evt_tx, thread_memory))
         .map_err(|err| format!("failed to spawn agent thread: {err}"))?;
 
     Ok(AgentHandle {
         cmd_tx,
         evt_rx,
+        memory: shared_memory,
         thread: Some(thread),
     })
 }
 
-fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Sender<AgentEvent>) {
+fn compose_full_prompt(
+    base: &str,
+    skills_prompt: &str,
+    memory: &SharedMemory,
+    mem_cfg: &MemoryConfig,
+    latest_query: &str,
+) -> String {
+    let mut parts = vec![base.to_owned()];
+    if mem_cfg.enabled && mem_cfg.auto_learn {
+        parts.push(
+            "You have cross-session memory tools (remember_fact, recall_memories, forget_memory). Proactively call remember_fact when the user shares a lasting personal fact, preference, workflow, or correction, and forget_memory if they ask you to forget something."
+                .to_owned(),
+        );
+    }
+    if !skills_prompt.is_empty() {
+        parts.push(skills_prompt.to_owned());
+    }
+    if mem_cfg.enabled {
+        let mem_block = memory.format_prompt_context(latest_query, 1600);
+        if !mem_block.is_empty() {
+            parts.push(mem_block);
+        }
+    }
+    parts.join("\n\n")
+}
+
+fn run_agent_loop(
+    home: PortableHome,
+    cmd_rx: Receiver<AgentCommand>,
+    evt_tx: Sender<AgentEvent>,
+    shared_memory: SharedMemory,
+) {
     home.ensure_dirs();
     jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
 
     let cfg = load_gui_config(&home);
     let skills_prompt = load_skills_prompt(&home.skills_dir());
-    let mut persona_prompt = {
-        let base = select_prompt(&cfg.persona, VoiceMode(true));
-        if skills_prompt.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base}\n\n{skills_prompt}")
-        }
-    };
+    let mut persona_prompt = compose_full_prompt(
+        select_prompt(&cfg.persona, VoiceMode(true)),
+        &skills_prompt,
+        &shared_memory,
+        &cfg.memory,
+        "",
+    );
     let mut agy_backend: Option<AgyBackend> = None;
     let emergency_stop = EmergencyStop::default();
 
@@ -200,6 +259,9 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
         })
         .insert_resource(PolicyConfig(cfg.policy.clone()))
         .insert_resource(SkillsPrompt(skills_prompt))
+        .insert_resource(SharedMemoryResource(shared_memory.clone()))
+        .insert_resource(MemoryConfigResource(cfg.memory.clone()))
+        .init_resource::<LatestUserQuery>()
         .insert_resource(SharedEmergencyStop(emergency_stop.clone()))
         .add_plugins((TaskPoolPlugin::default(), AgentPlugin))
         .add_systems(
@@ -234,6 +296,8 @@ fn run_agent_loop(home: PortableHome, cmd_rx: Receiver<AgentCommand>, evt_tx: Se
     } else {
         0
     };
+    let _memory_tool_count =
+        crate::memory::register_memory_tools(app.world_mut(), shared_memory, evt_tx.clone());
 
     let agent = spawn_root(app.world_mut(), Name::new("jarvis")).id();
 
@@ -470,7 +534,40 @@ fn handle_command(
             false
         }
         AgentCommand::SendMessage(text) => {
-            if let Some(backend) = agy_backend.as_ref() {
+            if let Some(mut q) = world.get_resource_mut::<LatestUserQuery>() {
+                q.0 = text.clone();
+            }
+            let mem_cfg = world
+                .get_resource::<MemoryConfigResource>()
+                .map(|r| r.0.clone())
+                .unwrap_or_default();
+            if mem_cfg.enabled
+                && mem_cfg.auto_learn
+                && let Some(mem_res) = world.get_resource::<SharedMemoryResource>()
+            {
+                let outcome = mem_res.0.learn_from_user_message(&text);
+                for entry in outcome.learned {
+                    let _ = evt_tx.send(AgentEvent::MemoryLearned(entry.content));
+                }
+                if outcome.forgotten > 0 {
+                    let _ = evt_tx.send(AgentEvent::Status(format!(
+                        "Forgot {} memory item(s).",
+                        outcome.forgotten
+                    )));
+                }
+            }
+            if let Some(backend) = agy_backend.as_mut() {
+                if let (Some(persona), Some(skills), Some(mem_res)) = (
+                    world.get_resource::<PersonaPromptConfig>(),
+                    world.get_resource::<SkillsPrompt>(),
+                    world.get_resource::<SharedMemoryResource>(),
+                ) {
+                    let base = select_prompt(&persona.settings, persona.voice_mode);
+                    let updated =
+                        compose_full_prompt(base, &skills.0, &mem_res.0, &mem_cfg, &text);
+                    *persona_prompt = updated.clone();
+                    backend.set_persona_prompt(updated);
+                }
                 backend.send_message(text, evt_tx.clone());
             } else {
                 world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
@@ -527,15 +624,28 @@ fn handle_command(
             if let Some(mut res) = world.get_resource_mut::<SkillsPrompt>() {
                 res.0 = skills_prompt.clone();
             }
-            if let Some(persona) = world.get_resource::<PersonaPromptConfig>() {
+            if let (Some(persona), Some(mem_res), Some(mem_cfg)) = (
+                world.get_resource::<PersonaPromptConfig>(),
+                world.get_resource::<SharedMemoryResource>(),
+                world.get_resource::<MemoryConfigResource>(),
+            ) {
                 let base = select_prompt(&persona.settings, persona.voice_mode);
-                *persona_prompt = if skills_prompt.is_empty() {
-                    base.to_owned()
-                } else {
-                    format!("{base}\n\n{skills_prompt}")
-                };
+                let query = world
+                    .get_resource::<LatestUserQuery>()
+                    .map_or("", |q| q.0.as_str());
+                *persona_prompt =
+                    compose_full_prompt(base, &skills_prompt, &mem_res.0, &mem_cfg.0, query);
             }
             let _ = evt_tx.send(AgentEvent::Status("Skills reloaded.".to_owned()));
+            true
+        }
+        AgentCommand::UpdateMemoryConfig(mem_cfg) => {
+            if let Some(mem_res) = world.get_resource::<SharedMemoryResource>() {
+                mem_res.0.set_max_entries(mem_cfg.max_entries);
+            }
+            if let Some(mut res) = world.get_resource_mut::<MemoryConfigResource>() {
+                res.0 = mem_cfg;
+            }
             true
         }
     }
@@ -598,16 +708,15 @@ fn apply_jarvis_persona(
     mut calls: Query<&mut ModelRequest, (Added<Admitted>, Or<(With<TurnCall>, With<SideCall>)>)>,
     persona: Res<PersonaPromptConfig>,
     skills: Res<SkillsPrompt>,
+    memory: Res<SharedMemoryResource>,
+    mem_cfg: Res<MemoryConfigResource>,
+    latest_query: Res<LatestUserQuery>,
 ) {
     if calls.is_empty() {
         return;
     }
     let base = select_prompt(&persona.settings, persona.voice_mode);
-    let combined = if skills.0.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base}\n\n{}", skills.0)
-    };
+    let combined = compose_full_prompt(base, &skills.0, &memory.0, &mem_cfg.0, &latest_query.0);
     for mut call in &mut calls {
         if let Some(prompt) = &mut call.prompt
             && prompt.role.is_empty()
@@ -749,6 +858,8 @@ fn format_tool_args_compact(args: &serde_json::Map<String, serde_json::Value>) -
 fn observe_tool_activity(
     started: Query<&ToolRequest, (Added<Started>, ToolCalls)>,
     settled: Query<(&ToolRequest, Option<&Outcome>), (Added<Settled>, ToolCalls)>,
+    memory: Res<SharedMemoryResource>,
+    mem_cfg: Res<MemoryConfigResource>,
     channels: Res<BridgeChannels>,
 ) {
     for req in &started {
@@ -765,6 +876,16 @@ fn observe_tool_activity(
             Some(Outcome(Err(report))) => (false, report.to_string()),
             None => (false, "cancelled / interrupted".to_owned()),
         };
+        if ok && mem_cfg.0.enabled && mem_cfg.0.auto_learn
+            && let Some(habit) =
+                memory
+                    .0
+                    .learn_from_tool_usage(&name, &req.call.function.arguments, true)
+        {
+            let _ = channels
+                .evt_tx
+                .send(AgentEvent::MemoryLearned(habit.content));
+        }
         let _ = channels.evt_tx.send(AgentEvent::ToolFinished {
             name,
             ok,

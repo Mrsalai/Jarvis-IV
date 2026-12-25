@@ -469,8 +469,25 @@ fn run_tts_loop(
     };
 
     let mut speed = settings.tts.speed;
+    let mut active_voice = settings.tts.voice.clone();
+    let mut last_used = Instant::now();
+    const TTS_IDLE_UNLOAD: Duration = Duration::from_secs(300);
 
-    while let Ok(job) = rx.recv() {
+    loop {
+        let job = match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(job) => job,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if engine.is_some()
+                    && !player.is_speaking.load(Ordering::Acquire)
+                    && last_used.elapsed() >= TTS_IDLE_UNLOAD
+                {
+                    engine = None;
+                    tracing::info!("unloaded idle TTS engine to free RAM");
+                }
+                continue;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        };
         match job {
             TtsJob::Shutdown => break,
             TtsJob::SetSpeed(s) => {
@@ -487,17 +504,21 @@ fn run_tts_loop(
                 let pcm = crate::audio::chimes::render_chime(kind);
                 player.play_samples_immediate(pcm, crate::audio::chimes::CHIME_SAMPLE_RATE);
             }
-            TtsJob::SwitchVoice(voice) => match load_tts_engine(&settings, &models_root, &voice) {
-                Ok(tts) => {
-                    engine = Some(tts);
-                    emit(
-                        &evt_tx,
-                        &wake,
-                        VoiceEvent::Status(format!("Switched TTS voice to `{voice}`.")),
-                    );
+            TtsJob::SwitchVoice(voice) => {
+                active_voice = voice.clone();
+                match load_tts_engine(&settings, &models_root, &active_voice) {
+                    Ok(tts) => {
+                        engine = Some(tts);
+                        last_used = Instant::now();
+                        emit(
+                            &evt_tx,
+                            &wake,
+                            VoiceEvent::Status(format!("Switched TTS voice to `{voice}`.")),
+                        );
+                    }
+                    Err(err) => emit(&evt_tx, &wake, VoiceEvent::Warning(err)),
                 }
-                Err(err) => emit(&evt_tx, &wake, VoiceEvent::Warning(err)),
-            },
+            }
             TtsJob::Speak {
                 text,
                 generation: job_gen,
@@ -505,6 +526,19 @@ fn run_tts_loop(
                 if !settings.tts.enabled || job_gen != generation.load(Ordering::Acquire) {
                     continue;
                 }
+                if engine.is_none() {
+                    match load_tts_engine(&settings, &models_root, &active_voice) {
+                        Ok(tts) => {
+                            engine = Some(tts);
+                            tracing::info!(voice = %active_voice, "reloaded TTS engine on demand");
+                        }
+                        Err(err) => {
+                            emit(&evt_tx, &wake, VoiceEvent::Warning(err));
+                            continue;
+                        }
+                    }
+                }
+                last_used = Instant::now();
                 let Some(tts) = engine.as_mut() else {
                     continue;
                 };

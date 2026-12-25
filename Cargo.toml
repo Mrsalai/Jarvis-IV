@@ -80,6 +80,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "n
 reqwest = { version = "0.13", default-features = false }
 rfd = "0.15"
 rodio = { version = "0.23", default-features = false, features = ["playback"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1.0.181", features = ["derive"] }
 serde_json = "1.0.54"

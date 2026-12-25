@@ -22,6 +22,7 @@ use jarvis_voice::{
 
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 use crate::arc_reactor::ReactorPhase;
+use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
 use crate::floating_hud::{
     FloatingOrbCanvas, HudPlacement,
     configure_hud_window_native, hud_window_settings, load_hud_placement, save_hud_placement,
@@ -105,6 +106,7 @@ impl Tab {
 pub enum SettingsSection {
     LlmProvider,
     PersonaSkills,
+    Memory,
     TrayPortable,
     Logs,
 }
@@ -114,6 +116,7 @@ impl SettingsSection {
         Self::TrayPortable,
         Self::LlmProvider,
         Self::PersonaSkills,
+        Self::Memory,
         Self::Logs,
     ];
 
@@ -122,6 +125,7 @@ impl SettingsSection {
             Self::TrayPortable => "General",
             Self::LlmProvider => "AI Model",
             Self::PersonaSkills => "Persona & Skills",
+            Self::Memory => "Memory",
             Self::Logs => "Logs",
         }
     }
@@ -179,6 +183,7 @@ impl LogFilter {
                 line.contains("[TOOL")
                     || line.contains("[TIMER]")
                     || line.contains("[SKILLS]")
+                    || line.contains("[MEMORY]")
             }
             LogFilter::Cloud => line.contains("[CLOUD]"),
             LogFilter::Alerts => {
@@ -203,7 +208,11 @@ fn log_line_color(line: &str) -> iced::Color {
         RED_DANGER
     } else if line.contains("[CLOUD]") || line.contains("[APPROVAL]") {
         AMBER
-    } else if line.contains("[TOOL") || line.contains("[TIMER]") || line.contains("[SKILLS]") {
+    } else if line.contains("[TOOL")
+        || line.contains("[TIMER]")
+        || line.contains("[SKILLS]")
+        || line.contains("[MEMORY]")
+    {
         CYAN_CORE
     } else if line.contains("[USER]")
         || line.contains("[AI]")
@@ -254,6 +263,14 @@ pub enum Message {
     LogSearchChanged(String),
     LogFilterSelected(LogFilter),
     ReloadSkills,
+    MemoryEnabledToggled(bool),
+    MemoryAutoLearnToggled(bool),
+    MemoryInputChanged(String),
+    AddManualMemory,
+    TogglePinMemory(u64),
+    DeleteMemory(u64),
+    ClearAllMemories,
+    DownloadEmbeddingModel,
     WizardNext,
     WizardPrev,
     WizardGoTo(WizardStep),
@@ -408,6 +425,9 @@ pub struct JarvisGuiApp {
     last_vitals_refresh: Instant,
     mic_vu_level: f32,
     loaded_skills: Vec<String>,
+    memory: SharedMemory,
+    memory_input: String,
+    embedding_download: Option<ModelDownloadHandle>,
     emergency_stop: bool,
     status_banner: Option<(bool, String)>,
     models_dir_text: String,
@@ -523,6 +543,17 @@ impl JarvisGuiApp {
             }
         };
         let initial_skills = list_skill_names(&home.skills_dir());
+        let shared_memory = agent_bridge
+            .as_ref()
+            .map(AgentHandle::memory)
+            .unwrap_or_else(|| {
+                SharedMemory::load_with_embeddings(
+                    home.memory_db_file(),
+                    Some(home.memory_file()),
+                    Some(home.embedding_model_dir()),
+                    config.memory.max_entries,
+                )
+            });
         let mut app = Self {
             home,
             config,
@@ -581,6 +612,9 @@ impl JarvisGuiApp {
             last_vitals_refresh: Instant::now(),
             mic_vu_level: 0.0,
             loaded_skills: initial_skills,
+            memory: shared_memory,
+            memory_input: String::new(),
+            embedding_download: None,
             emergency_stop: desktop_control::emergency_stop_requested(),
             status_banner: None,
             models_dir_text,
@@ -676,6 +710,8 @@ impl JarvisGuiApp {
                 let voice_task = self.poll_voice_events();
                 self.poll_agent_events();
                 self.poll_model_transfer_events();
+                self.poll_embedding_download();
+                self.memory.unload_idle_embedder();
                 let tray_task = self.poll_tray_events();
                 let mut tasks = vec![voice_task, tray_task];
                 for due in jarvis_desktop::system_tools::take_due_timers() {
@@ -981,6 +1017,67 @@ impl JarvisGuiApp {
                 let msg = format!("Reloaded {count} skill(s).");
                 self.push_log(format!("[SKILLS] {msg}"));
                 self.status_banner = Some((true, msg));
+            }
+            Message::MemoryEnabledToggled(enabled) => {
+                self.config.memory.enabled = enabled;
+                let _ = save_gui_config(&self.home, &self.config);
+                if let Some(bridge) = &self.agent_bridge {
+                    bridge.send(AgentCommand::UpdateMemoryConfig(self.config.memory.clone()));
+                }
+            }
+            Message::MemoryAutoLearnToggled(auto_learn) => {
+                self.config.memory.auto_learn = auto_learn;
+                let _ = save_gui_config(&self.home, &self.config);
+                if let Some(bridge) = &self.agent_bridge {
+                    bridge.send(AgentCommand::UpdateMemoryConfig(self.config.memory.clone()));
+                }
+            }
+            Message::MemoryInputChanged(val) => {
+                self.memory_input = val;
+            }
+            Message::AddManualMemory => {
+                let text = self.memory_input.trim().to_owned();
+                if !text.is_empty() {
+                    match self
+                        .memory
+                        .upsert(MemoryCategory::Fact, None, &text, MemorySource::Manual, true)
+                    {
+                        Ok(entry) => {
+                            self.memory_input.clear();
+                            self.push_log(format!("[MEMORY] Saved: {}", entry.content));
+                            self.status_banner =
+                                Some((true, "Saved to long-term memory.".to_owned()));
+                        }
+                        Err(err) => {
+                            self.status_banner = Some((false, err));
+                        }
+                    }
+                }
+            }
+            Message::TogglePinMemory(id) => {
+                let _ = self.memory.toggle_pin(id);
+            }
+            Message::DeleteMemory(id) => {
+                let _ = self.memory.delete_by_id(id);
+            }
+            Message::ClearAllMemories => {
+                self.memory.clear_all();
+                self.push_log("[MEMORY] Cleared all stored memories and habit counters.".to_owned());
+                self.status_banner = Some((true, "Cleared all memories.".to_owned()));
+            }
+            Message::DownloadEmbeddingModel => {
+                if self.embedding_download.is_none() {
+                    let handle =
+                        jarvis_voice::spawn_embedding_download(self.home.models_dir());
+                    self.embedding_download = Some(handle);
+                    self.push_log(
+                        "[MEMORY] Downloading local semantic embedding model (~23 MB)...".to_owned(),
+                    );
+                    self.status_banner = Some((
+                        true,
+                        "Downloading local semantic memory model (~23 MB)...".to_owned(),
+                    ));
+                }
             }
             Message::WizardNext => self.wizard_step = self.wizard_step.next(),
             Message::WizardPrev => self.wizard_step = self.wizard_step.prev(),
@@ -1922,6 +2019,14 @@ impl JarvisGuiApp {
                 container(Space::new().height(1))
                     .width(Length::Fill)
                     .style(divider_style),
+                stat_chip(
+                    "Memories",
+                    self.memory.len().to_string(),
+                    CYAN_CORE,
+                ),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
                 column![
                     text("System Vitals").size(11).color(TEXT_MUTED),
                     text(&self.system_vitals)
@@ -2486,6 +2591,7 @@ impl JarvisGuiApp {
         let body: Element<'_, Message> = match self.settings_section {
             SettingsSection::LlmProvider => self.view_settings_llm(),
             SettingsSection::PersonaSkills => self.view_settings_persona(),
+            SettingsSection::Memory => self.view_settings_memory(),
             SettingsSection::TrayPortable => self.view_settings_tray_portable(),
             SettingsSection::Logs => self.view_settings_logs(),
         };
@@ -2778,6 +2884,176 @@ impl JarvisGuiApp {
         )
         .padding(20)
         .width(Length::Fill)
+        .style(section_card_style)
+        .into()
+    }
+
+    fn view_settings_memory(&self) -> Element<'_, Message> {
+        let entries = self.memory.snapshot_entries();
+        let semantic_active = self.memory.is_semantic_active();
+        let downloading_emb = self.embedding_download.is_some();
+        let engine_label = if semantic_active {
+            "SQLite FTS5 + ONNX Semantic"
+        } else {
+            "SQLite FTS5"
+        };
+        let engine_accent = if semantic_active {
+            GREEN_OK
+        } else {
+            CYAN_CORE
+        };
+        let list_body: Element<'_, Message> = if entries.is_empty() {
+            container(
+                text("No memories stored yet. Chat naturally with J.A.R.V.I.S. or add one above.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(subtle_panel_style)
+            .into()
+        } else {
+            let mut col = column![].spacing(8);
+            for entry in entries {
+                let id = entry.id;
+                let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
+                let meta = format!(
+                    "{} · {} · ×{}",
+                    entry.category.label(),
+                    entry.source.label(),
+                    entry.reinforcements
+                );
+                let accent = if entry.pinned { AMBER } else { CYAN_CORE };
+                col = col.push(
+                    container(
+                        row![
+                            column![
+                                row![
+                                    container(text(meta).size(10).color(accent))
+                                        .padding([2, 8])
+                                        .style(badge_style(accent)),
+                                    if entry.pinned {
+                                        container(text("PINNED").size(10).color(AMBER))
+                                            .padding([2, 8])
+                                            .style(badge_style(AMBER))
+                                    } else {
+                                        container(Space::new().width(0))
+                                    },
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                text(entry.content)
+                                    .size(13)
+                                    .wrapping(text::Wrapping::WordOrGlyph)
+                                    .color(TEXT_PRIMARY),
+                            ]
+                            .spacing(4)
+                            .width(Length::Fill),
+                            row![
+                                button(text(pin_label).size(11))
+                                    .on_press(Message::TogglePinMemory(id))
+                                    .padding([5, 10])
+                                    .style(ghost_button),
+                                button(text("Delete").size(11))
+                                    .on_press(Message::DeleteMemory(id))
+                                    .padding([5, 10])
+                                    .style(danger_button),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(subtle_panel_style),
+                );
+            }
+            scrollable(col).height(Length::Fill).into()
+        };
+
+        container(
+            column![
+                row![
+                    column![
+                        row![
+                            text("Cross-Session Memory & Auto-Learning")
+                                .size(18)
+                                .color(TEXT_PRIMARY),
+                            container(text(engine_label).size(10).color(engine_accent))
+                                .padding([2, 8])
+                                .style(badge_style(engine_accent)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text("Persisted locally in memory/jarvis.db (SQLite FTS5 + optional local ONNX semantic search). Secrets are never stored.")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                    Space::new().width(Length::Fill),
+                    row![
+                        if !semantic_active {
+                            button(
+                                text(if downloading_emb {
+                                    "Downloading..."
+                                } else {
+                                    "Download Semantic Model (~23 MB)"
+                                })
+                                .size(12),
+                            )
+                            .on_press_maybe(
+                                (!downloading_emb).then_some(Message::DownloadEmbeddingModel),
+                            )
+                            .padding([8, 14])
+                            .style(ghost_button)
+                        } else {
+                            button(text("Semantic Ready").size(12))
+                                .padding([8, 14])
+                                .style(ghost_button)
+                        },
+                        button(text("Open Folder").size(12))
+                            .on_press(Message::OpenFolder(self.home.memory_dir()))
+                            .padding([8, 14])
+                            .style(ghost_button),
+                        button(text("Clear All").size(12))
+                            .on_press(Message::ClearAllMemories)
+                            .padding([8, 14])
+                            .style(danger_button),
+                    ]
+                    .spacing(8),
+                ]
+                .align_y(Alignment::Center),
+                checkbox(self.config.memory.enabled)
+                    .label("Enable cross-session memory")
+                    .on_toggle(Message::MemoryEnabledToggled),
+                checkbox(self.config.memory.auto_learn)
+                    .label("Auto-learn preferences, facts, corrections & app habits")
+                    .on_toggle(Message::MemoryAutoLearnToggled),
+                row![
+                    text_input(
+                        "Add a lasting fact, preference, or rule...",
+                        &self.memory_input,
+                    )
+                    .on_input(Message::MemoryInputChanged)
+                    .on_submit(Message::AddManualMemory)
+                    .padding(9)
+                    .width(Length::Fill),
+                    button(text("Remember").size(13))
+                        .on_press(Message::AddManualMemory)
+                        .padding([9, 18])
+                        .style(primary_button),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                list_body,
+            ]
+            .spacing(12),
+        )
+        .padding(20)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .style(section_card_style)
         .into()
     }
@@ -3467,6 +3743,57 @@ impl JarvisGuiApp {
         }
     }
 
+    fn poll_embedding_download(&mut self) {
+        let mut finished = false;
+        let mut succeeded = false;
+        let mut err_msg: Option<String> = None;
+        if let Some(handle) = &self.embedding_download {
+            for ev in handle.drain_events() {
+                match ev {
+                    DownloadEvent::Finished { .. } => {
+                        finished = true;
+                        succeeded = true;
+                    }
+                    DownloadEvent::Cancelled => {
+                        finished = true;
+                    }
+                    DownloadEvent::Failed(err) => {
+                        finished = true;
+                        err_msg = Some(err);
+                    }
+                    _ => {}
+                }
+            }
+            if handle.is_finished() {
+                finished = true;
+            }
+        }
+        if finished {
+            self.embedding_download = None;
+            if succeeded {
+                let active = self.memory.reload_embedder();
+                if active {
+                    self.push_log(
+                        "[MEMORY] Local ONNX semantic embedding model loaded and active.".to_owned(),
+                    );
+                    self.status_banner = Some((
+                        true,
+                        "Semantic memory model ready (hybrid FTS5 + ONNX active).".to_owned(),
+                    ));
+                } else {
+                    self.status_banner = Some((
+                        false,
+                        "Downloaded semantic model files, but could not initialize ONNX session."
+                            .to_owned(),
+                    ));
+                }
+            } else if let Some(err) = err_msg {
+                self.push_log(format!("[ERROR] Semantic model download failed: {err}"));
+                self.status_banner = Some((false, format!("Semantic model download failed: {err}")));
+            }
+        }
+    }
+
     fn poll_agent_events(&mut self) {
         let events = match &self.agent_bridge {
             Some(agent) => agent.drain_events(),
@@ -3559,6 +3886,9 @@ impl JarvisGuiApp {
                 }
                 AgentEvent::AskCleared => {
                     self.pending_ask = None;
+                }
+                AgentEvent::MemoryLearned(text) => {
+                    self.push_log(format!("[MEMORY] Learned: {text}"));
                 }
                 AgentEvent::Error(err) => {
                     self.push_log(format!("AGENT ERROR: {err}"));

@@ -56,8 +56,9 @@ pub use config::{
 };
 pub use models::{
     DownloadEvent, DownloadProgress, ModelDownloadHandle, ModelSpec, build_download_specs,
-    ensure_portable_onnxruntime, missing_download_specs, spawn_bundle_models, spawn_model_download,
-    whisper_onnx_repo, whisper_slug,
+    embedding_download_specs, ensure_portable_onnxruntime, missing_download_specs,
+    spawn_bundle_models, spawn_embedding_download, spawn_model_download, whisper_onnx_repo,
+    whisper_slug,
 };
 pub use tts::SentenceChunker;
 pub use wakeword::is_sleep_phrase;
