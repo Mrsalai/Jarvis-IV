@@ -10,6 +10,8 @@ Restores full **voice/STT responsiveness**, speeds up **instant Floating HUD pop
   - Tightened soft wake-word verification (`150 ms` / `6,400` samples) and standby partial peeks (`250 ms` start, `300 ms` repeat, trailing `2.5s` slice) plus faster HUD bloom-in (`0.55` start over `0.10s`) so the orb pops up immediately when `"Jarvis"` is heard.
 - **Auto-Fading Floating Captions**
   - Completed `YOU` / `J.A.R.V.I.S.` captions below the orb hold for `5.0s`, smoothly fade out over `1.5s`, and clear automatically — while active `ACTION` tool pills and approval prompts stay visible.
+- **Smoother Orb Mode Transitions**
+  - Removed the outer border/shockwave transition circles and switched mode changes to a smooth color cross-fade with constant orb size and continuous animation speed.
 
 ## Getting Started
 
