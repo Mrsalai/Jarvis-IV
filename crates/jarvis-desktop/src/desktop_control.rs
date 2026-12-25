@@ -1,12 +1,10 @@
-#![allow(dead_code, clippy::indexing_slicing)]
-
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -63,9 +61,20 @@ pub struct DesktopAuditEntry {
 
 static EMERGENCY_STOP: AtomicBool = AtomicBool::new(false);
 static RECENT_AUDIT: OnceLock<Mutex<Vec<DesktopAuditEntry>>> = OnceLock::new();
+static AUDIT_FILE: OnceLock<Mutex<Option<(PathBuf, std::fs::File)>>> = OnceLock::new();
+
+static PAUSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PAUSE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PAUSE_CANCEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCH_ACTION_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static WATCH_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WATCH_THREAD_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 pub fn request_emergency_stop() {
     EMERGENCY_STOP.store(true, Ordering::Release);
+    PAUSE_CANCEL_GENERATION.fetch_add(1, Ordering::AcqRel);
+    clear_pause();
+    WATCH_SESSION_ACTIVE.store(false, Ordering::Release);
 }
 
 pub fn clear_emergency_stop() {
@@ -76,6 +85,325 @@ pub fn emergency_stop_requested() -> bool {
     EMERGENCY_STOP.load(Ordering::Acquire)
 }
 
+/// Pauses desktop actions until [`clear_pause`] is called (e.g. by voice "resume").
+pub fn request_pause(reason: &str) {
+    let cell = PAUSE_REASON.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock()
+        && !PAUSE_REQUESTED.swap(true, Ordering::AcqRel)
+    {
+        *guard = Some(reason.to_owned());
+    }
+}
+
+/// Clears a pending pause and re-baselines the user-override watcher.
+pub fn clear_pause() {
+    let cell = PAUSE_REASON.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        PAUSE_REQUESTED.store(false, Ordering::Release);
+        *guard = None;
+    }
+    reset_user_watch_baseline();
+}
+
+/// Cancels any desktop tool currently blocked in [`wait_if_paused`] and clears the pause.
+/// Used when the active turn is stopped/reset so a paused action can never resume after
+/// its turn was cancelled.
+pub fn cancel_paused_actions() {
+    PAUSE_CANCEL_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if is_paused() {
+        clear_pause();
+    }
+}
+
+/// Returns true while desktop actions are paused waiting for "resume".
+pub fn is_paused() -> bool {
+    PAUSE_REQUESTED.load(Ordering::Acquire)
+}
+
+/// Monotonic token incremented whenever pending desktop actions are cancelled
+/// (turn stop/reset, shutdown, or emergency stop).
+pub fn action_cancel_generation() -> u64 {
+    PAUSE_CANCEL_GENERATION.load(Ordering::Acquire)
+}
+
+thread_local! {
+    /// Cancellation generation captured when the current desktop tool call began.
+    static CALL_CANCEL_GENERATION: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn action_call_cancelled() -> bool {
+    CALL_CANCEL_GENERATION.with(|cell| {
+        cell.get()
+            .is_some_and(|expected| expected != action_cancel_generation())
+    })
+}
+
+struct CallCancelGuard(Option<u64>);
+
+impl CallCancelGuard {
+    fn enter(expected: Option<u64>) -> Self {
+        let prev = CALL_CANCEL_GENERATION.with(|cell| {
+            let old = cell.get();
+            cell.set(expected);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for CallCancelGuard {
+    fn drop(&mut self) {
+        let prev = self.0;
+        CALL_CANCEL_GENERATION.with(|cell| cell.set(prev));
+    }
+}
+
+/// Human-readable reason for the current pause, if any.
+pub fn pause_reason() -> Option<String> {
+    PAUSE_REASON
+        .get()
+        .and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()))
+}
+
+/// Stops watching for user cursor/focus overrides after an agent turn ends.
+pub fn end_action_watch_session() {
+    let was_active = WATCH_SESSION_ACTIVE.swap(false, Ordering::Release);
+    if was_active && WATCH_ACTION_DEPTH.load(Ordering::Acquire) == 0 && is_paused() {
+        // The turn ended before the pause was reached by another tool call;
+        // do not leave the UI stuck in a paused state with nothing pending.
+        clear_pause();
+    }
+}
+
+/// Blocks the calling desktop-action thread while paused. Returns an error if
+/// emergency stop is engaged while waiting so stuck mouse buttons are released.
+pub fn wait_if_paused() -> Result<()> {
+    if action_call_cancelled() {
+        bail!("Desktop action was cancelled.");
+    }
+    let generation = PAUSE_CANCEL_GENERATION.load(Ordering::Acquire);
+    while is_paused() {
+        if emergency_stop_requested() {
+            bail!("Emergency stop triggered while desktop actions were paused.");
+        }
+        if action_call_cancelled() {
+            bail!("Desktop action was cancelled while paused.");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if emergency_stop_requested() {
+        bail!("Emergency stop is active; desktop actions are paused until re-armed.");
+    }
+    if generation != PAUSE_CANCEL_GENERATION.load(Ordering::Acquire) || action_call_cancelled() {
+        bail!("Paused desktop action was cancelled.");
+    }
+    Ok(())
+}
+
+/// Extends the foreground-window watcher grace period during intentional
+/// J.A.R.V.I.S.-driven focus changes so they are not mistaken for user Alt+Tab.
+pub fn suppress_foreground_watch(ms: u64) {
+    #[cfg(target_os = "windows")]
+    if let Ok(mut state) = user_watch_state().lock() {
+        let until = Instant::now() + Duration::from_millis(ms.max(1));
+        state.foreground_busy_until = Some(
+            state
+                .foreground_busy_until
+                .map_or(until, |existing| existing.max(until)),
+        );
+        state.foreground = current_foreground_window();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = ms;
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct UserWatchState {
+    cursor: Option<(i32, i32)>,
+    foreground: isize,
+    cursor_busy_until: Option<Instant>,
+    foreground_busy_until: Option<Instant>,
+}
+
+#[cfg(target_os = "windows")]
+static USER_WATCH_STATE: OnceLock<Mutex<UserWatchState>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn user_watch_state() -> &'static Mutex<UserWatchState> {
+    USER_WATCH_STATE.get_or_init(|| Mutex::new(UserWatchState::default()))
+}
+
+#[cfg(target_os = "windows")]
+fn current_foreground_window() -> isize {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_window_title() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let hwnd = current_foreground_window();
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return None;
+        }
+        let title = buf
+            .get(..copied as usize)
+            .map(String::from_utf16_lossy)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        (!title.is_empty()).then_some(title)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn foreground_window_title() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn reset_user_watch_baseline() {
+    if let Ok(mut state) = user_watch_state().lock() {
+        state.cursor = get_real_cursor();
+        state.foreground = current_foreground_window();
+        state.cursor_busy_until = None;
+        state.foreground_busy_until = None;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reset_user_watch_baseline() {}
+
+#[cfg(not(target_os = "windows"))]
+struct ActionActivityGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl ActionActivityGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn note_ai_cursor_target(x: i32, y: i32) {
+    if let Ok(mut state) = user_watch_state().lock() {
+        state.cursor = Some((x, y));
+        state.cursor_busy_until = Some(Instant::now() + Duration::from_millis(220));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn note_ai_cursor_target(_x: i32, _y: i32) {}
+
+#[cfg(target_os = "windows")]
+struct ActionActivityGuard;
+
+#[cfg(target_os = "windows")]
+impl ActionActivityGuard {
+    fn enter() -> Self {
+        let already_active = WATCH_ACTION_DEPTH.load(Ordering::Acquire) > 0
+            || WATCH_SESSION_ACTIVE.load(Ordering::Acquire);
+        if !already_active {
+            // Baseline BEFORE flipping active flags so the watcher thread cannot
+            // wake up and compare against stale coordinates from the prior turn.
+            reset_user_watch_baseline();
+        }
+        WATCH_ACTION_DEPTH.fetch_add(1, Ordering::AcqRel);
+        WATCH_SESSION_ACTIVE.store(true, Ordering::Release);
+        if WATCH_THREAD_SPAWNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && std::thread::Builder::new()
+                .name("jarvis-user-override-watch".to_owned())
+                .spawn(run_user_override_watch)
+                .is_err()
+        {
+            WATCH_THREAD_SPAWNED.store(false, Ordering::Release);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ActionActivityGuard {
+    fn drop(&mut self) {
+        WATCH_ACTION_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_user_override_watch() {
+    loop {
+        let active = WATCH_ACTION_DEPTH.load(Ordering::Acquire) > 0
+            || WATCH_SESSION_ACTIVE.load(Ordering::Acquire);
+        if !active
+            || emergency_stop_requested()
+            || is_paused()
+        {
+            std::thread::sleep(Duration::from_millis(if active { 120 } else { 250 }));
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let now = Instant::now();
+        let cursor_now = get_real_cursor();
+        let foreground_now = current_foreground_window();
+        let mut reason: Option<&'static str> = None;
+        if let Ok(mut state) = user_watch_state().lock() {
+            let cursor_busy = state
+                .cursor_busy_until
+                .is_some_and(|until| now < until);
+            if cursor_busy {
+                // Track actual post-quantization cursor position while AI is moving it
+                // so a +/-1 px SendInput rounding offset never triggers a false pause.
+                if let Some((cur_x, cur_y)) = cursor_now {
+                    state.cursor = Some((cur_x, cur_y));
+                }
+            } else {
+                if let Some((cur_x, cur_y)) = cursor_now {
+                    if let Some((prev_x, prev_y)) = state.cursor {
+                        let dx = cur_x.saturating_sub(prev_x).abs();
+                        let dy = cur_y.saturating_sub(prev_y).abs();
+                        if dx.max(dy) > 3 {
+                            reason = Some("your mouse cursor moved");
+                        }
+                    }
+                    state.cursor = Some((cur_x, cur_y));
+                }
+                state.cursor_busy_until = None;
+            }
+            let fg_busy = state
+                .foreground_busy_until
+                .is_some_and(|until| now < until);
+            if fg_busy {
+                state.foreground = foreground_now;
+            } else {
+                if foreground_now != 0
+                    && state.foreground != 0
+                    && foreground_now != state.foreground
+                {
+                    reason = Some("active window changed (Alt+Tab or focus switch)");
+                }
+                state.foreground = foreground_now;
+                state.foreground_busy_until = None;
+            }
+        }
+        if let Some(reason) = reason {
+            request_pause(reason);
+        }
+    }
+}
+
 fn audit_now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -84,11 +412,16 @@ fn audit_now_unix() -> u64 {
 }
 
 fn truncate_audit(value: &str, max: usize) -> String {
-    let mut out: String = value.chars().take(max).collect();
-    if value.chars().count() > max {
+    if let Some((byte_idx, _)) = value.char_indices().nth(max) {
+        let mut out = String::with_capacity(byte_idx + 3);
+        if let Some(prefix) = value.get(..byte_idx) {
+            out.push_str(prefix);
+        }
         out.push_str("...");
+        out
+    } else {
+        value.to_owned()
     }
-    out
 }
 
 fn summarize_tool_args(name: &str, args: &Value) -> String {
@@ -145,21 +478,25 @@ fn record_desktop_audit(tool: &str, args: &Value, outcome: &str, undoable: bool)
     }
     if let Ok(line) = serde_json::to_string(&entry) {
         let dir = crate::config::audit_logs_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("desktop_actions.jsonl"))
-        {
-            let _ = writeln!(file, "{line}");
+        let path = dir.join("desktop_actions.jsonl");
+        let cell = AUDIT_FILE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            let reopen = guard.as_ref().is_none_or(|(open_path, _)| open_path != &path);
+            if reopen {
+                let _ = std::fs::create_dir_all(&dir);
+                *guard = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .ok()
+                    .map(|file| (path.clone(), file));
+            }
+            if let Some((_, file)) = guard.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(file, "{line}");
+            }
         }
     }
-}
-
-pub fn audit_local_desktop_action(label: &str, args_summary: &str, result: &str) {
-    let args = json!({ "query": args_summary });
-    record_desktop_audit(label, &args, result, false);
 }
 
 /// Most recent first, up to `limit`.
@@ -169,10 +506,6 @@ pub fn recent_desktop_audit(limit: usize) -> Vec<DesktopAuditEntry> {
         .lock()
         .map(|guard| guard.iter().rev().take(limit).cloned().collect())
         .unwrap_or_default()
-}
-
-pub fn desktop_audit_log_path() -> PathBuf {
-    crate::config::audit_logs_dir().join("desktop_actions.jsonl")
 }
 
 fn policy_rule_matches(target: &str, rule: &str) -> bool {
@@ -208,7 +541,10 @@ fn url_host(url: &str) -> String {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = without_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
     let host_port = authority
         .rsplit_once('@')
         .map(|(_, h)| h)
@@ -218,7 +554,7 @@ fn url_host(url: &str) -> String {
     } else {
         host_port.split(':').next().unwrap_or(host_port)
     };
-    host.trim().to_ascii_lowercase()
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn url_rule_matches(host: &str, rule: &str) -> bool {
@@ -470,104 +806,88 @@ pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u3
     (target_w, target_h)
 }
 
-/// Convert captured BGRA pixels to RGB, apply aspect-preserving downscale and JPEG-encode.
-fn encode_bgra_to_jpeg(
-    pixels: &[u8],
-    width: u32,
-    height: u32,
-    max_width: u32,
-) -> Result<(Vec<u8>, u32, u32)> {
+#[cfg(target_os = "windows")]
+fn encode_rgb_to_jpeg(rgb_bytes: Vec<u8>, width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
     if width == 0 || height == 0 {
         bail!("cannot encode an empty image");
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| anyhow!("image dimensions overflow: {width}x{height}"))?;
-    if pixels.len() < expected {
-        bail!(
-            "captured pixel buffer too small: expected {expected} bytes, got {}",
-            pixels.len()
-        );
-    }
-
-    let (target_w, target_h) = downscale_dimensions(width, height, max_width);
-    let (final_img, img_w, img_h) = if target_w != width || target_h != height {
-        // Downscale directly from BGRA into the target RGB buffer (avoids allocating
-        // a full-resolution ~25 MB intermediate RGB frame on 4K displays).
-        let src = &pixels[..expected];
-        let mut rgb_bytes = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
-        let src_w = width as usize;
-        let src_h = height as usize;
-        let dst_w = target_w as usize;
-        let dst_h = target_h as usize;
-        for dy in 0..dst_h {
-            let y0 = dy * src_h / dst_h;
-            let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
-            for dx in 0..dst_w {
-                let x0 = dx * src_w / dst_w;
-                let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
-                let mut r_sum = 0u32;
-                let mut g_sum = 0u32;
-                let mut b_sum = 0u32;
-                let mut count = 0u32;
-                for sy in y0..y1 {
-                    let row = sy * src_w * 4;
-                    for sx in x0..x1 {
-                        let off = row + sx * 4;
-                        b_sum += src[off] as u32;
-                        g_sum += src[off + 1] as u32;
-                        r_sum += src[off + 2] as u32;
-                        count += 1;
-                    }
-                }
-                let inv = count.max(1);
-                rgb_bytes.push((r_sum / inv) as u8);
-                rgb_bytes.push((g_sum / inv) as u8);
-                rgb_bytes.push((b_sum / inv) as u8);
-            }
-        }
-        let resized = image::RgbImage::from_raw(target_w, target_h, rgb_bytes)
-            .ok_or_else(|| anyhow!("failed to build downscaled RgbImage"))?;
-        (resized, target_w, target_h)
-    } else {
-        let mut rgb_bytes = Vec::with_capacity((width as usize) * (height as usize) * 3);
-        for px in pixels[..expected].as_chunks::<4>().0 {
-            rgb_bytes.push(px[2]);
-            rgb_bytes.push(px[1]);
-            rgb_bytes.push(px[0]);
-        }
-        let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
-            .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
-        (rgb, width, height)
-    };
-
+    let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
+        .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
     let mut jpeg_bytes = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 75);
     encoder
-        .encode(
-            final_img.as_raw(),
-            img_w,
-            img_h,
-            image::ExtendedColorType::Rgb8,
-        )
+        .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
         .context("failed to encode screenshot to JPEG")?;
-
-    Ok((jpeg_bytes, img_w, img_h))
+    Ok((jpeg_bytes, width, height))
 }
 
-/// Captures a rectangle of the screen (in physical virtual-screen coordinates) as BGRA bytes.
+/// Captures a screen rectangle directly into a top-down BGRA DIB (optionally scaled
+/// by GDI `StretchBlt`) and converts directly into packed RGB bytes with RAII handle cleanup.
 #[cfg(target_os = "windows")]
-fn capture_bgra_rect(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>> {
+fn capture_rgb_rect_scaled(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    target_w: i32,
+    target_h: i32,
+) -> Result<Vec<u8>> {
     use std::mem::size_of;
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HALFTONE, HDC, HGDIOBJ,
+        ReleaseDC, SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
     };
 
-    if width <= 0 || height <= 0 {
-        bail!("invalid capture dimensions: {width}x{height}");
+    struct ScreenDcGuard(HDC);
+    impl Drop for ScreenDcGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { ReleaseDC(0, self.0) };
+            }
+        }
     }
+
+    struct MemDcGuard(HDC);
+    impl Drop for MemDcGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { DeleteDC(self.0) };
+            }
+        }
+    }
+
+    struct BitmapGuard {
+        mem_dc: HDC,
+        bitmap: HGDIOBJ,
+        old_obj: HGDIOBJ,
+    }
+    impl Drop for BitmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.old_obj != 0 {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                if self.bitmap != 0 {
+                    DeleteObject(self.bitmap);
+                }
+            }
+        }
+    }
+
+    if width <= 0 || height <= 0 || target_w <= 0 || target_h <= 0 {
+        bail!("invalid capture dimensions: {width}x{height} -> {target_w}x{target_h}");
+    }
+
+    let pixel_count = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .ok_or_else(|| anyhow!("screen capture dimensions overflow: {target_w}x{target_h}"))?;
+    let bgra_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("screen capture byte length overflow: {target_w}x{target_h}"))?;
+    let rgb_len = pixel_count
+        .checked_mul(3)
+        .ok_or_else(|| anyhow!("screen capture RGB length overflow: {target_w}x{target_h}"))?;
 
     ensure_dpi_aware();
 
@@ -576,93 +896,74 @@ fn capture_bgra_rect(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>>
         if screen_dc == 0 {
             bail!("GetDC(NULL) failed");
         }
+        let _screen_guard = ScreenDcGuard(screen_dc);
 
         let mem_dc = CreateCompatibleDC(screen_dc);
         if mem_dc == 0 {
-            ReleaseDC(0, screen_dc);
             bail!("CreateCompatibleDC failed");
         }
+        let _mem_guard = MemDcGuard(mem_dc);
 
-        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-        if bitmap == 0 {
-            DeleteDC(mem_dc);
-            ReleaseDC(0, screen_dc);
-            bail!("CreateCompatibleBitmap failed");
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: target_w,
+                // Negative height produces a top-down DIB.
+                biHeight: -target_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed(); 1],
+        };
+
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if bitmap == 0 || bits.is_null() {
+            if bitmap != 0 {
+                DeleteObject(bitmap);
+            }
+            bail!("CreateDIBSection failed");
         }
 
         let old_obj = SelectObject(mem_dc, bitmap);
-        let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY);
-        // Win32 GetDIBits requires the bitmap NOT be selected into a DC.
-        SelectObject(mem_dc, old_obj);
-
-        let mut pixels = Vec::new();
-        let mut dib_ok = 0;
-
-        if blt_ok != 0 {
-            let byte_len = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or_else(|| anyhow!("screen capture dimensions overflow: {width}x{height}"))?;
-            pixels = vec![0u8; byte_len];
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    // Negative height produces a top-down DIB.
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                },
-                bmiColors: [std::mem::zeroed(); 1],
-            };
-
-            dib_ok = GetDIBits(
-                mem_dc,
-                bitmap,
-                0,
-                height as u32,
-                pixels.as_mut_ptr() as *mut _,
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
+        let _bmp_guard = BitmapGuard {
+            mem_dc,
+            bitmap,
+            old_obj,
+        };
+        if old_obj == 0 {
+            bail!("SelectObject failed for screen capture DIB");
         }
 
-        DeleteObject(bitmap);
-        DeleteDC(mem_dc);
-        ReleaseDC(0, screen_dc);
-
+        let blt_ok = if target_w == width && target_h == height {
+            BitBlt(mem_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY)
+        } else {
+            SetStretchBltMode(mem_dc, HALFTONE);
+            SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
+            StretchBlt(
+                mem_dc, 0, 0, target_w, target_h, screen_dc, x, y, width, height, SRCCOPY,
+            )
+        };
         if blt_ok == 0 {
-            bail!("BitBlt failed");
-        }
-        if dib_ok == 0 {
-            bail!("GetDIBits failed");
+            bail!("BitBlt/StretchBlt screen capture failed");
         }
 
-        Ok(pixels)
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn capture_screen_bgra() -> Result<(Vec<u8>, u32, u32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-    };
-
-    ensure_dpi_aware();
-    unsafe {
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        if screen_w <= 0 || screen_h <= 0 {
-            bail!("invalid screen dimensions: {screen_w}x{screen_h}");
+        let _ = GdiFlush();
+        let bgra_slice = std::slice::from_raw_parts(bits as *const u8, bgra_len);
+        let mut rgb_bytes = Vec::with_capacity(rgb_len);
+        for px in bgra_slice.as_chunks::<4>().0 {
+            let [b, g, r, _a] = *px;
+            rgb_bytes.push(r);
+            rgb_bytes.push(g);
+            rgb_bytes.push(b);
         }
-        let pixels = capture_bgra_rect(0, 0, screen_w, screen_h)?;
-        Ok((pixels, screen_w as u32, screen_h as u32))
+        Ok(rgb_bytes)
     }
 }
 
@@ -703,9 +1004,32 @@ pub fn virtual_screen_rect() -> Result<ScreenRect> {
 /// proportionally while preserving aspect ratio.
 #[cfg(target_os = "windows")]
 pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
-    let (pixels, screen_w, screen_h) = capture_screen_bgra()?;
-    let (jpeg_bytes, img_w, img_h) =
-        encode_bgra_to_jpeg(&pixels, screen_w, screen_h, max_width)?;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    ensure_dpi_aware();
+    let (screen_w_i, screen_h_i) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
+    };
+    if screen_w_i <= 0 || screen_h_i <= 0 {
+        bail!("invalid screen dimensions: {screen_w_i}x{screen_h_i}");
+    }
+    let screen_w = screen_w_i as u32;
+    let screen_h = screen_h_i as u32;
+    let (target_w, target_h) = downscale_dimensions(screen_w, screen_h, max_width);
+    let rgb = capture_rgb_rect_scaled(
+        0,
+        0,
+        screen_w_i,
+        screen_h_i,
+        target_w as i32,
+        target_h as i32,
+    )?;
+    let (jpeg_bytes, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
     Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h))
 }
 
@@ -742,19 +1066,26 @@ pub fn capture_region_jpeg(
             bounds.y
         )
     })?;
-    let pixels = capture_bgra_rect(clamped.x, clamped.y, clamped.width, clamped.height)
-        .with_context(|| {
-            format!(
-                "failed to capture screen region {}x{}+{}+{}",
-                clamped.width, clamped.height, clamped.x, clamped.y
-            )
-        })?;
-    let (jpeg, img_w, img_h) = encode_bgra_to_jpeg(
-        &pixels,
+    let (target_w, target_h) = downscale_dimensions(
         clamped.width as u32,
         clamped.height as u32,
         max_width,
-    )?;
+    );
+    let rgb = capture_rgb_rect_scaled(
+        clamped.x,
+        clamped.y,
+        clamped.width,
+        clamped.height,
+        target_w as i32,
+        target_h as i32,
+    )
+    .with_context(|| {
+        format!(
+            "failed to capture screen region {}x{}+{}+{}",
+            clamped.width, clamped.height, clamped.x, clamped.y
+        )
+    })?;
+    let (jpeg, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
     Ok((jpeg, img_w, img_h, clamped))
 }
 
@@ -985,20 +1316,31 @@ mod ai_cursor {
 
 #[cfg(target_os = "windows")]
 fn set_real_cursor(x: i32, y: i32) -> Result<()> {
+    let bounds = virtual_screen_rect().ok();
+    set_real_cursor_in_bounds(x, y, bounds)
+}
+
+#[cfg(target_os = "windows")]
+fn set_real_cursor_in_bounds(x: i32, y: i32, bounds: Option<ScreenRect>) -> Result<()> {
     use std::mem::size_of;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
     };
 
-    if let Ok(bounds) = virtual_screen_rect()
+    // Mark this movement as AI-driven so the user-override watcher ignores it.
+    note_ai_cursor_target(x, y);
+
+    if let Some(bounds) = bounds
         && bounds.width > 1
         && bounds.height > 1
     {
-        let nx = (((x - bounds.x) as i64) * 65_535 + (bounds.width as i64) / 2)
-            / ((bounds.width - 1).max(1) as i64);
-        let ny = (((y - bounds.y) as i64) * 65_535 + (bounds.height as i64) / 2)
-            / ((bounds.height - 1).max(1) as i64);
+        let width_i64 = i64::from(bounds.width);
+        let height_i64 = i64::from(bounds.height);
+        let nx = ((i64::from(x) - i64::from(bounds.x)) * 65_535 + width_i64 / 2)
+            / (width_i64 - 1).max(1);
+        let ny = ((i64::from(y) - i64::from(bounds.y)) * 65_535 + height_i64 / 2)
+            / (height_i64 - 1).max(1);
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -1034,6 +1376,239 @@ fn get_real_cursor() -> Option<(i32, i32)> {
     let mut pt = POINT { x: 0, y: 0 };
     let ok = unsafe { GetCursorPos(&mut pt) };
     if ok != 0 { Some((pt.x, pt.y)) } else { None }
+}
+
+#[cfg(target_os = "windows")]
+fn window_class_name(hwnd: isize) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return String::new();
+    }
+    buf.get(..len as usize)
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn post_target_class_ignores_messages(class_lower: &str) -> bool {
+    class_lower.is_empty()
+        || class_lower.contains("chrome_widgetwin")
+        || class_lower.contains("applicationframewindow")
+        || class_lower.contains("corewindow")
+        || class_lower.contains("winuidesktop")
+        || class_lower.contains("electron")
+        || class_lower.contains("mozillawindowclass")
+}
+
+#[cfg(target_os = "windows")]
+fn post_target_at_point(px: i32, py: i32) -> Option<(isize, i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClientRect, WindowFromPoint,
+    };
+    let hwnd = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+    if hwnd == 0 {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let root_class_lower = if root != 0 {
+        window_class_name(root).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let class_lower = window_class_name(hwnd).to_ascii_lowercase();
+    if class_lower == "jarvisaicursoroverlay"
+        || root_class_lower == "jarvisaicursoroverlay"
+        || post_target_class_ignores_messages(&class_lower)
+        || post_target_class_ignores_messages(&root_class_lower)
+    {
+        return None;
+    }
+    let mut pt = POINT { x: px, y: py };
+    if unsafe { ScreenToClient(hwnd, &mut pt) } == 0 {
+        return None;
+    }
+    let mut client_rect = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetClientRect(hwnd, &mut client_rect) } == 0
+        || pt.x < client_rect.left
+        || pt.y < client_rect.top
+        || pt.x >= client_rect.right
+        || pt.y >= client_rect.bottom
+    {
+        // Title bars, borders, and non-client areas need real input fallback.
+        return None;
+    }
+    Some((hwnd, pt.x, pt.y))
+}
+
+#[cfg(target_os = "windows")]
+fn make_mouse_lparam(x: i32, y: i32) -> isize {
+    let lo = (x as u16) as usize;
+    let hi = (y as u16) as usize;
+    ((hi << 16) | lo) as isize
+}
+
+#[cfg(target_os = "windows")]
+fn post_mouse_click(px: i32, py: i32, button: &str, double_click: bool) -> bool {
+    use std::thread;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_RBUTTONDBLCLK: u32 = 0x0206;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MBUTTONDBLCLK: u32 = 0x0209;
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_MBUTTON: usize = 0x0010;
+
+    let Some((hwnd, cx, cy)) = post_target_at_point(px, py) else {
+        return false;
+    };
+    let (down, up, dbl, mk) = match button.trim().to_ascii_lowercase().as_str() {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON),
+    };
+    let lp = make_mouse_lparam(cx, cy);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp);
+        if double_click {
+            if PostMessageW(hwnd, down, mk, lp) == 0
+                || PostMessageW(hwnd, up, 0, lp) == 0
+            {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+            if PostMessageW(hwnd, dbl, mk, lp) == 0
+                || PostMessageW(hwnd, up, 0, lp) == 0
+            {
+                return false;
+            }
+        } else if PostMessageW(hwnd, down, mk, lp) == 0
+            || PostMessageW(hwnd, up, 0, lp) == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn post_mouse_stroke_path(points: &[(i32, i32)], step_delay_ms: u64) -> Result<bool> {
+    use std::thread;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const MK_LBUTTON: usize = 0x0001;
+
+    let Some(&(sx, sy)) = points.first() else {
+        return Ok(false);
+    };
+    let Some((hwnd, cx, cy)) = post_target_at_point(sx, sy) else {
+        return Ok(false);
+    };
+    let start_lp = make_mouse_lparam(cx, cy);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, start_lp);
+        if PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, start_lp) == 0 {
+            return Ok(false);
+        }
+    }
+    let mut stroke_res = Ok(());
+    let mut last_lp = start_lp;
+    let mut button_down = true;
+    for (step_idx, &(px, py)) in points.iter().skip(1).enumerate() {
+        if action_call_cancelled() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, last_lp);
+            }
+            button_down = false;
+            stroke_res = Err(anyhow!("Desktop action was cancelled mid-stroke."));
+            break;
+        }
+        if is_paused() || emergency_stop_requested() {
+            // Release the posted button cleanly before waiting for "resume".
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, last_lp);
+            }
+            button_down = false;
+            if let Err(err) = wait_if_paused() {
+                stroke_res = Err(err);
+                break;
+            }
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, last_lp);
+                if PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, last_lp) == 0 {
+                    stroke_res = Err(anyhow!("failed to resume posted mouse stroke."));
+                    break;
+                }
+            }
+            button_down = true;
+        }
+        if emergency_stop_requested() {
+            stroke_res = Err(anyhow!("Emergency stop triggered mid-stroke."));
+            break;
+        }
+        let mut pt = windows_sys::Win32::Foundation::POINT { x: px, y: py };
+        let ok = unsafe {
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) != 0
+        };
+        if ok {
+            last_lp = make_mouse_lparam(pt.x, pt.y);
+        } else {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, last_lp);
+            }
+            button_down = false;
+            stroke_res = Err(anyhow!("Target window became invalid mid-stroke."));
+            break;
+        }
+        ai_cursor::show_at(px, py);
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, last_lp);
+        }
+        // Posted messages are queued in order, so they do not need per-point
+        // sleeps; yield briefly every 8 points to keep the target UI responsive.
+        if step_delay_ms > 0 && step_idx % 8 == 0 {
+            thread::sleep(Duration::from_millis(step_delay_ms.min(2)));
+        }
+    }
+    if button_down {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, last_lp);
+        }
+    }
+    stroke_res.map(|()| true)
+}
+
+#[cfg(target_os = "windows")]
+fn post_mouse_wheel(px: i32, py: i32, delta: i32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    let Some((hwnd, _cx, _cy)) = post_target_at_point(px, py) else {
+        return false;
+    };
+    let wheel_units = delta.clamp(-200, 200).saturating_mul(120) as i16;
+    let wparam = ((wheel_units as u16) as usize) << 16;
+    let lparam = make_mouse_lparam(px, py);
+    unsafe { PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam) != 0 }
 }
 
 #[cfg(target_os = "windows")]
@@ -1084,6 +1659,13 @@ fn send_mouse_input(flags: u32, mouse_data: u32) -> Result<()> {
 struct CursorRestoreGuard(Option<(i32, i32)>);
 
 #[cfg(target_os = "windows")]
+impl CursorRestoreGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Drop for CursorRestoreGuard {
     fn drop(&mut self) {
         if let Some((sx, sy)) = self.0.take() {
@@ -1104,42 +1686,91 @@ pub(crate) fn execute_mouse_stroke_path(points: &[(i32, i32)], step_delay_ms: u6
         return Ok(());
     }
     ensure_dpi_aware();
+    wait_if_paused()?;
+    suppress_foreground_watch(600);
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
-    let saved = if separate { get_real_cursor() } else { None };
-    let _restore_guard = CursorRestoreGuard(saved);
+    let Some(&(sx, sy)) = points.first() else {
+        return Ok(());
+    };
 
-    let (sx, sy) = points[0];
+    if separate {
+        ai_cursor::show_at(sx, sy);
+        if post_mouse_stroke_path(points, step_delay_ms)? {
+            return Ok(());
+        }
+    }
+
+    let bounds = virtual_screen_rect().ok();
+    let saved = if separate { get_real_cursor() } else { None };
+    let mut restore_guard = CursorRestoreGuard(saved);
+
     if separate {
         ai_cursor::show_at(sx, sy);
     }
-    set_real_cursor(sx, sy)?;
-    thread::sleep(Duration::from_millis(8));
+    set_real_cursor_in_bounds(sx, sy, bounds)?;
+    thread::sleep(Duration::from_millis(4));
     send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0)?;
-    thread::sleep(Duration::from_millis(6));
+    thread::sleep(Duration::from_millis(3));
 
+    let mut button_down = true;
+    let mut last_point = (sx, sy);
     let mut move_res = Ok(());
     for &(px, py) in points.iter().skip(1) {
+        if action_call_cancelled() {
+            let _ = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
+            button_down = false;
+            restore_guard.disarm();
+            move_res = Err(anyhow!("Desktop action was cancelled mid-stroke."));
+            break;
+        }
+        if is_paused() || emergency_stop_requested() {
+            // Never leave the user's physical mouse button held while paused.
+            let _ = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
+            button_down = false;
+            if let Err(err) = wait_if_paused() {
+                restore_guard.disarm();
+                move_res = Err(err);
+                break;
+            }
+            if let Err(err) = set_real_cursor_in_bounds(last_point.0, last_point.1, bounds) {
+                restore_guard.disarm();
+                move_res = Err(err);
+                break;
+            }
+            if let Err(err) = send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0) {
+                restore_guard.disarm();
+                move_res = Err(err);
+                break;
+            }
+            button_down = true;
+        }
         if emergency_stop_requested() {
+            restore_guard.disarm();
             move_res = Err(anyhow!("Emergency stop triggered mid-stroke."));
             break;
         }
         if separate {
             ai_cursor::show_at(px, py);
         }
-        if let Err(err) = set_real_cursor(px, py) {
+        if let Err(err) = set_real_cursor_in_bounds(px, py, bounds) {
             move_res = Err(err);
             break;
         }
+        last_point = (px, py);
         if step_delay_ms > 0 {
             thread::sleep(Duration::from_millis(step_delay_ms));
         }
     }
 
-    let up_res = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
-    if separate {
-        thread::sleep(Duration::from_millis(8));
-    } else if step_delay_ms > 0 {
-        thread::sleep(Duration::from_millis(4));
+    let up_res = if button_down {
+        send_mouse_input(MOUSEEVENTF_LEFTUP, 0)
+    } else {
+        Ok(())
+    };
+    if separate && move_res.is_ok() {
+        thread::sleep(Duration::from_millis(3));
+    } else if step_delay_ms > 0 && move_res.is_ok() {
+        thread::sleep(Duration::from_millis(2));
     }
     move_res.and(up_res)
 }
@@ -1164,8 +1795,11 @@ pub fn mouse_click(
     };
 
     ensure_dpi_aware();
+    wait_if_paused()?;
+    suppress_foreground_watch(600);
 
-    let (down_flag, up_flag) = match button.trim().to_ascii_lowercase().as_str() {
+    let button_key = button.trim().to_ascii_lowercase();
+    let (down_flag, up_flag) = match button_key.as_str() {
         "" | "left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -1173,41 +1807,65 @@ pub fn mouse_click(
     };
 
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
-    let saved = if separate { get_real_cursor() } else { None };
-    let _restore_guard = CursorRestoreGuard(saved);
     let target = match (x, y) {
         (Some(px), Some(py)) => Some((px, py)),
-        _ if separate => ai_cursor::get_pos(),
-        _ => None,
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("mouse_click requires both 'x' and 'y' when specifying coordinates.");
+        }
+        (None, None) if separate => ai_cursor::get_pos(),
+        (None, None) => None,
     };
+    if separate && target.is_none() {
+        bail!("No AI cursor position available; specify x and y in Separate cursor mode.");
+    }
+
+    if separate && let Some((px, py)) = target {
+        ai_cursor::show_at(px, py);
+        if !double_click
+            && matches!(button_key.as_str(), "" | "left")
+            && crate::ui_automation::click_at_point_cursor_free(px, py).unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if post_mouse_click(px, py, &button_key, double_click) {
+            return Ok(());
+        }
+    }
+
+    let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
 
     if let Some((px, py)) = target {
         if separate {
             ai_cursor::show_at(px, py);
         }
         set_real_cursor(px, py)?;
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(2));
     }
 
     let clicks = if double_click { 2 } else { 1 };
     let mut click_res = Ok(());
     for i in 0..clicks {
+        if let Err(err) = wait_if_paused() {
+            click_res = Err(err);
+            break;
+        }
         if let Err(err) = send_mouse_input(down_flag, 0) {
             click_res = Err(err);
             break;
         }
-        thread::sleep(Duration::from_millis(8));
+        thread::sleep(Duration::from_millis(4));
         if let Err(err) = send_mouse_input(up_flag, 0) {
             click_res = Err(err);
             break;
         }
         if i + 1 < clicks {
-            thread::sleep(Duration::from_millis(35));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
     if saved.is_some() {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(4));
     }
 
     click_res
@@ -1225,55 +1883,20 @@ pub fn mouse_click(
 
 #[cfg(target_os = "windows")]
 pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32) -> Result<()> {
-    use std::thread;
-    use std::time::Duration;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    };
-
     ensure_dpi_aware();
-    let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
-    let saved = if separate { get_real_cursor() } else { None };
-    let _restore_guard = CursorRestoreGuard(saved);
-
-    if separate {
-        ai_cursor::show_at(x1, y1);
-    }
-    set_real_cursor(x1, y1)?;
-    thread::sleep(Duration::from_millis(10));
-    send_mouse_input(MOUSEEVENTF_LEFTDOWN, 0)?;
-    thread::sleep(Duration::from_millis(12));
-
-    let steps = 10;
+    wait_if_paused()?;
+    let steps = 10i32;
     let dx = f64::from(x2) - f64::from(x1);
     let dy = f64::from(y2) - f64::from(y1);
-    let mut move_res = Ok(());
+    let mut pts: Vec<(i32, i32)> = Vec::with_capacity(12);
+    pts.push((x1, y1));
     for step in 1..=steps {
-        if emergency_stop_requested() {
-            move_res = Err(anyhow!("Emergency stop triggered mid-drag."));
-            break;
-        }
-        let t = step as f64 / steps as f64;
+        let t = f64::from(step) / f64::from(steps);
         let ix = (f64::from(x1) + dx * t).round() as i32;
         let iy = (f64::from(y1) + dy * t).round() as i32;
-        if separate {
-            ai_cursor::show_at(ix, iy);
-        }
-        if let Err(err) = set_real_cursor(ix, iy) {
-            move_res = Err(err);
-            break;
-        }
-        thread::sleep(Duration::from_millis(4));
+        pts.push((ix, iy));
     }
-
-    thread::sleep(Duration::from_millis(10));
-    let up_res = send_mouse_input(MOUSEEVENTF_LEFTUP, 0);
-
-    if saved.is_some() {
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    move_res.and(up_res)
+    execute_mouse_stroke_path(&pts, 4)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1288,21 +1911,37 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
 
     ensure_dpi_aware();
+    wait_if_paused()?;
+    suppress_foreground_watch(600);
     let separate = crate::config::cursor_mode() == crate::config::CursorMode::Separate;
-    let saved = if separate { get_real_cursor() } else { None };
-    let _restore_guard = CursorRestoreGuard(saved);
     let target = match (x, y) {
         (Some(px), Some(py)) => Some((px, py)),
-        _ if separate => ai_cursor::get_pos(),
-        _ => None,
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("mouse_click requires both 'x' and 'y' when specifying coordinates.");
+        }
+        (None, None) if separate => ai_cursor::get_pos(),
+        (None, None) => None,
     };
+    if separate && target.is_none() {
+        bail!("No AI cursor position available; specify x and y in Separate cursor mode.");
+    }
+
+    if separate && let Some((px, py)) = target {
+        ai_cursor::show_at(px, py);
+        if post_mouse_wheel(px, py, delta) {
+            return Ok(());
+        }
+    }
+
+    let saved = if separate { get_real_cursor() } else { None };
+    let _restore_guard = CursorRestoreGuard(saved);
 
     if let Some((px, py)) = target {
         if separate {
             ai_cursor::show_at(px, py);
         }
         set_real_cursor(px, py)?;
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(6));
     }
 
     // Standard Win32 WHEEL_DELTA is 120 per notch; positive scrolls up, negative scrolls down.
@@ -1310,7 +1949,7 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
     let scroll_res = send_mouse_input(MOUSEEVENTF_WHEEL, wheel_units as u32);
 
     if saved.is_some() {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(4));
     }
 
     scroll_res
@@ -1332,13 +1971,60 @@ pub fn keyboard_type(text: &str) -> Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    const MAX_TYPE_CHARS: usize = 20_000;
+    if text.chars().count() > MAX_TYPE_CHARS {
+        bail!("keyboard_type text is too long (max {MAX_TYPE_CHARS} characters)");
+    }
 
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    let send_batch = |inputs: &mut Vec<INPUT>, contains_enter: &mut bool| -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        if *contains_enter {
+            suppress_foreground_watch(600);
+        }
+        if crate::ui_automation::focused_element_is_password()
+            .map_err(|err| anyhow!("{err:#}"))?
+        {
+            bail!("Refusing to type into a password/sensitive field.");
+        }
+        wait_if_paused()?;
+        if emergency_stop_requested() {
+            bail!("Emergency stop triggered during keyboard typing.");
+        }
+        if action_call_cancelled() {
+            bail!("Desktop keyboard action was cancelled.");
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != inputs.len() as u32 {
+            bail!(
+                "SendInput(keyboard_type) sent {sent} of {} events",
+                inputs.len()
+            );
+        }
+        inputs.clear();
+        *contains_enter = false;
+        Ok(())
+    };
+
+    const BATCH_EVENTS: usize = 512;
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(BATCH_EVENTS);
+    let mut contains_enter = false;
     let mut prev_cr = false;
 
-    for code_unit in text.encode_utf16() {
-        if code_unit == b'\r' as u16 {
-            prev_cr = true;
+    for ch in text.chars() {
+        if ch == '\r' || (ch == '\n' && !prev_cr) {
+            prev_cr = ch == '\r';
+            if inputs.len() + 2 > BATCH_EVENTS {
+                send_batch(&mut inputs, &mut contains_enter)?;
+            }
+            contains_enter = true;
             inputs.push(INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -1363,84 +2049,56 @@ pub fn keyboard_type(text: &str) -> Result<()> {
                     },
                 },
             });
+            if inputs.len() >= BATCH_EVENTS {
+                send_batch(&mut inputs, &mut contains_enter)?;
+            }
             continue;
         }
-        if code_unit == b'\n' as u16 {
-            if prev_cr {
-                prev_cr = false;
-                continue;
-            }
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_RETURN,
-                        wScan: 0,
-                        dwFlags: 0,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_RETURN,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+        if ch == '\n' && prev_cr {
+            prev_cr = false;
             continue;
         }
         prev_cr = false;
 
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: code_unit,
-                    dwFlags: KEYEVENTF_UNICODE,
-                    time: 0,
-                    dwExtraInfo: 0,
+        let mut utf16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut utf16_buf);
+        let needed = encoded.len().saturating_mul(2);
+        // Never split a UTF-16 surrogate pair across two SendInput batches.
+        if inputs.len() + needed > BATCH_EVENTS {
+            send_batch(&mut inputs, &mut contains_enter)?;
+        }
+        for &code_unit in encoded.iter() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: code_unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        });
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: 0,
-                    wScan: code_unit,
-                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: code_unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        });
+            });
+        }
+        if inputs.len() >= BATCH_EVENTS {
+            send_batch(&mut inputs, &mut contains_enter)?;
+        }
     }
 
-    if inputs.is_empty() {
-        return Ok(());
-    }
-
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<INPUT>() as i32,
-        )
-    };
-    if sent != inputs.len() as u32 {
-        bail!(
-            "SendInput(keyboard_type) sent {sent} of {} events",
-            inputs.len()
-        );
-    }
+    send_batch(&mut inputs, &mut contains_enter)?;
     Ok(())
 }
 
@@ -1533,8 +2191,9 @@ fn parse_single_vk(token: &str) -> Result<u16> {
 
             // Single ASCII alphanumeric character
             let bytes = lower.as_bytes();
-            if bytes.len() == 1 {
-                let b = bytes[0];
+            if bytes.len() == 1
+                && let Some(&b) = bytes.first()
+            {
                 if b.is_ascii_lowercase() {
                     return Ok(b.to_ascii_uppercase() as u16);
                 }
@@ -1554,6 +2213,7 @@ fn is_extended_vk(vk: u16) -> bool {
     matches!(
         vk,
         0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+            | 0x2C  // PrintScreen (Snapshot)
             | 0x2D  // Insert
             | 0x2E  // Delete
             | 0x5B  // LWin
@@ -1574,6 +2234,7 @@ pub fn keyboard_press(combo: &str) -> Result<()> {
 
     let keys = parse_key_combo(combo)?;
     let mut inputs: Vec<INPUT> = Vec::with_capacity(keys.len() * 2);
+    suppress_foreground_watch(600);
 
     // Key down in order
     for &vk in &keys {
@@ -1662,18 +2323,39 @@ pub fn list_windows() -> Vec<WindowInfo> {
             if dwm_hr == 0 && cloaked != 0 {
                 return 1;
             }
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
-                return 1;
-            }
-            let mut buf = vec![0u16; (len as usize) + 1];
-            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let mut buf = [0u16; 256];
+            let mut copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if copied <= 0 {
                 return 1;
             }
-            let title = String::from_utf16_lossy(&buf[..copied as usize])
-                .trim()
-                .to_string();
+            let title = if copied >= buf.len() as i32 - 1 {
+                let len = GetWindowTextLengthW(hwnd);
+                if len > copied {
+                    let mut long_buf = vec![0u16; (len as usize) + 1];
+                    copied = GetWindowTextW(hwnd, long_buf.as_mut_ptr(), long_buf.len() as i32);
+                    if copied <= 0 {
+                        return 1;
+                    }
+                    long_buf
+                        .get(..copied as usize)
+                        .map(String::from_utf16_lossy)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                } else {
+                    buf.get(..copied as usize)
+                        .map(String::from_utf16_lossy)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                }
+            } else {
+                buf.get(..copied as usize)
+                    .map(String::from_utf16_lossy)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            };
             if title.is_empty() {
                 return 1;
             }
@@ -1687,8 +2369,8 @@ pub fn list_windows() -> Vec<WindowInfo> {
             if GetWindowRect(hwnd, &mut rect) == 0 {
                 return 1;
             }
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
+            let width = rect.right.saturating_sub(rect.left);
+            let height = rect.bottom.saturating_sub(rect.top);
             if width <= 0 || height <= 0 {
                 return 1;
             }
@@ -1719,11 +2401,28 @@ pub fn list_windows() -> Vec<WindowInfo> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn focus_window(title_query: &str) -> Result<String> {
+pub(crate) fn focus_hwnd(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
 
+    if hwnd == 0 {
+        return;
+    }
+    suppress_foreground_watch(800);
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn focus_window(title_query: &str) -> Result<String> {
     let query = title_query.trim();
     if query.is_empty() {
         bail!("title_query cannot be empty");
@@ -1733,16 +2432,7 @@ pub fn focus_window(title_query: &str) -> Result<String> {
     let matched = rank_window(&windows, query)
         .ok_or_else(|| anyhow!("no visible window found matching '{query}'"))?;
 
-    unsafe {
-        if IsIconic(matched.hwnd) != 0 {
-            ShowWindow(matched.hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(matched.hwnd, SW_SHOW);
-        }
-        let _ = BringWindowToTop(matched.hwnd);
-        let _ = SetForegroundWindow(matched.hwnd);
-    }
-
+    focus_hwnd(matched.hwnd);
     Ok(matched.title)
 }
 
@@ -1807,31 +2497,48 @@ fn enumerate_monitors() -> Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR> {
     monitors
 }
 
-/// Restores a minimized window and returns its refreshed bounds so snap/resize/move
-/// never compute coordinates from Windows' iconic `(-32000, -32000)` sentinel rect.
+/// Restores a minimized or maximized window and returns its refreshed bounds so
+/// snap/resize/move never compute coordinates from iconic `(-32000, -32000)` sentinel
+/// rects or leave `WS_MAXIMIZE` set.
 #[cfg(target_os = "windows")]
 fn restore_if_iconic(matched: &WindowInfo) -> WindowInfo {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, SW_RESTORE, ShowWindow,
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, SW_RESTORE, ShowWindow,
+        WINDOWPLACEMENT,
     };
 
     let mut refreshed = matched.clone();
+    suppress_foreground_watch(600);
     unsafe {
-        if IsIconic(matched.hwnd) != 0 {
+        let was_iconic = IsIconic(matched.hwnd) != 0;
+        let was_zoomed = IsZoomed(matched.hwnd) != 0;
+        if was_iconic || was_zoomed {
+            let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+            placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let got_placement = GetWindowPlacement(matched.hwnd, &mut placement) != 0;
             ShowWindow(matched.hwnd, SW_RESTORE);
-            let mut r = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
+            let r = if was_iconic && got_placement {
+                placement.rcNormalPosition
+            } else {
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(matched.hwnd, &mut rect) != 0 {
+                    rect
+                } else if got_placement {
+                    placement.rcNormalPosition
+                } else {
+                    return refreshed;
+                }
             };
-            if GetWindowRect(matched.hwnd, &mut r) != 0 {
-                refreshed.x = r.left;
-                refreshed.y = r.top;
-                refreshed.width = (r.right - r.left).max(1);
-                refreshed.height = (r.bottom - r.top).max(1);
-            }
+            refreshed.x = r.left;
+            refreshed.y = r.top;
+            refreshed.width = r.right.saturating_sub(r.left).max(1);
+            refreshed.height = r.bottom.saturating_sub(r.top).max(1);
         }
     }
     refreshed
@@ -1904,6 +2611,7 @@ pub fn maximize_window(query: &str) -> Result<String> {
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    suppress_foreground_watch(800);
     unsafe {
         ShowWindow(matched.hwnd, SW_MAXIMIZE);
         let _ = BringWindowToTop(matched.hwnd);
@@ -1924,6 +2632,7 @@ pub fn minimize_window(query: &str) -> Result<String> {
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    suppress_foreground_watch(800);
     unsafe {
         ShowWindow(matched.hwnd, SW_MINIMIZE);
     }
@@ -1991,6 +2700,7 @@ pub fn close_window(query: &str) -> Result<String> {
     ensure_dpi_aware();
     let matched = rank_window(&list_windows(), query)
         .ok_or_else(|| anyhow!("no visible window found matching '{}'", query.trim()))?;
+    suppress_foreground_watch(800);
     let ok = unsafe { PostMessageW(matched.hwnd, WM_CLOSE, 0, 0) };
     if ok == 0 {
         bail!("PostMessageW(WM_CLOSE) failed for '{}'", matched.title);
@@ -2025,7 +2735,10 @@ pub fn move_window_to_monitor(query: &str, direction: MonitorDirection) -> Resul
         .ok_or_else(|| anyhow!("current monitor not found in display enumeration"))?;
     let target_index = step_monitor_index(current_index, monitors.len(), direction)
         .ok_or_else(|| anyhow!("no target monitor available"))?;
-    let work = monitor_work_area(monitors[target_index])?;
+    let Some(&target_mon) = monitors.get(target_index) else {
+        bail!("no target monitor available");
+    };
+    let work = monitor_work_area(target_mon)?;
     let width = matched.width.min(work.width).max(1);
     let height = matched.height.min(work.height).max(1);
     let x = work.x + (work.width - width) / 2;
@@ -2144,9 +2857,27 @@ pub fn hide_other_windows(query: &str) -> Result<String> {
         (matched.hwnd, Some(matched.title))
     };
 
+    let own_pid = std::process::id();
     let mut hidden = 0usize;
+    suppress_foreground_watch(1200);
     for window in &windows {
         if window.hwnd == keep_hwnd {
+            continue;
+        }
+        let mut win_pid: u32 = 0;
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                window.hwnd,
+                &mut win_pid,
+            );
+        }
+        if win_pid == own_pid {
+            continue;
+        }
+        if window.title.eq_ignore_ascii_case("Program Manager")
+            || window_class_name(window.hwnd)
+                .eq_ignore_ascii_case("Shell_TrayWnd")
+        {
             continue;
         }
         unsafe {
@@ -2212,10 +2943,13 @@ pub fn clean_app_target(target: &str) -> String {
         ];
         for phrase in TRAILING_PHRASES {
             if tokens.len() > phrase.len()
-                && tokens[tokens.len() - phrase.len()..]
-                    .iter()
-                    .zip(phrase.iter())
-                    .all(|(got, want)| got.eq_ignore_ascii_case(want))
+                && tokens
+                    .get(tokens.len() - phrase.len()..)
+                    .is_some_and(|tail| {
+                        tail.iter()
+                            .zip(phrase.iter())
+                            .all(|(got, want)| got.eq_ignore_ascii_case(want))
+                    })
             {
                 tokens.truncate(tokens.len() - phrase.len());
                 break;
@@ -2327,16 +3061,21 @@ fn edit_distance(a: &str, b: &str) -> usize {
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0usize; b.len() + 1];
     for (i, ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
+        if let Some(slot) = cur.get_mut(0) {
+            *slot = i + 1;
+        }
         for (j, cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            cur[j + 1] = (prev[j + 1] + 1)
-                .min(cur[j] + 1)
-                .min(prev[j] + cost);
+            let del = prev.get(j + 1).copied().unwrap_or(0) + 1;
+            let ins = cur.get(j).copied().unwrap_or(0) + 1;
+            let sub = prev.get(j).copied().unwrap_or(0) + cost;
+            if let Some(slot) = cur.get_mut(j + 1) {
+                *slot = del.min(ins).min(sub);
+            }
         }
         std::mem::swap(&mut prev, &mut cur);
     }
-    prev[b.len()]
+    prev.get(b.len()).copied().unwrap_or(a.len().max(b.len()))
 }
 
 fn fuzzy_app_score(candidate_compact: &str, query_compact: &str) -> u32 {
@@ -2454,34 +3193,14 @@ impl AppQueryMatcher {
 /// logic (tested without touching the Start Menu).
 pub fn rank_app_candidates(candidates: &[(PathBuf, String)], query: &str) -> Option<PathBuf> {
     let matcher = AppQueryMatcher::new(query);
-    rank_app_candidates_with_matcher(candidates, &matcher)
+    rank_candidates_by(candidates, &matcher, normalized_app_key)
 }
 
 fn rank_app_candidates_with_matcher(
     candidates: &[(PathBuf, String)],
     matcher: &AppQueryMatcher,
 ) -> Option<PathBuf> {
-    let mut best: Option<(u32, usize, &PathBuf)> = None;
-    for (path, name) in candidates {
-        let candidate = normalized_app_key(name);
-        let Some(score) = matcher.score_normalized(&candidate) else {
-            continue;
-        };
-        let name_len = candidate.len();
-        let better = match best {
-            None => true,
-            Some((best_score, best_len, best_path)) => {
-                (score > best_score)
-                    || (score == best_score
-                        && (name_len < best_len
-                            || (name_len == best_len && path < best_path)))
-            }
-        };
-        if better {
-            best = Some((score, name_len, path));
-        }
-    }
-    best.map(|(_, _, path)| path.clone())
+    rank_candidates_by(candidates, matcher, normalized_app_key)
 }
 
 /// Ranks a pre-normalized candidate index (used for the cached Start Menu index).
@@ -2489,12 +3208,21 @@ fn rank_prepared_candidates(
     candidates: &[(PathBuf, String)],
     matcher: &AppQueryMatcher,
 ) -> Option<PathBuf> {
+    rank_candidates_by(candidates, matcher, str::to_owned)
+}
+
+fn rank_candidates_by(
+    candidates: &[(PathBuf, String)],
+    matcher: &AppQueryMatcher,
+    normalize: impl Fn(&str) -> String,
+) -> Option<PathBuf> {
     let mut best: Option<(u32, usize, &PathBuf)> = None;
-    for (path, normalized) in candidates {
-        let Some(score) = matcher.score_normalized(normalized) else {
+    for (path, name) in candidates {
+        let candidate = normalize(name);
+        let Some(score) = matcher.score_normalized(&candidate) else {
             continue;
         };
-        let name_len = normalized.len();
+        let name_len = candidate.len();
         let better = match best {
             None => true,
             Some((best_score, best_len, best_path)) => {
@@ -2547,228 +3275,22 @@ fn collect_shortcuts_recursive(
     }
 }
 
-fn collect_shortcut_stems_recursive(dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_shortcut_stems_recursive(&path, depth - 1, out);
-            continue;
-        }
-        let is_shortcut = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
-        if !is_shortcut {
-            continue;
-        }
-        if let Some(stem) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(stem.to_string());
-        }
-    }
-}
-
-fn useful_app_vocabulary_name(name: &str) -> bool {
+fn is_launchable_steam_game_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.len() < 2 {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    const SKIP_PARTS: &[&str] = &[
-        "uninstall",
-        "readme",
-        "help",
-        "documentation",
-        "manual",
-        "website",
-        "release notes",
-        "license",
-        "support",
-        "configuration",
-        "reset utility",
-        "cert kit",
-        "steps recorder",
-        "telemetry",
-        "tools for",
-        "redistributable",
-        "proton",
-        "runtime",
-        "private browsing",
-        "system configuration",
-        "resource monitor",
-        "performance monitor",
-        "event viewer",
-        "component services",
-        "computer management",
-        "disk cleanup",
-        "dfrgui",
-        "magnify",
-        "narrator",
-        "voiceaccess",
-        "livecaptions",
-        "on-screen keyboard",
-        "character map",
-        "odbc",
-        "spreadsheet compare",
-        "documentation for",
-        "appmodel",
-        "windows app cert",
-        "windows software development",
-        "administrative tools",
-        "command prompt",
-        "control panel",
-        "file explorer",
-        "windows powershell",
-        "python",
-        "idle (",
-        "luatools",
-        "git ",
-        "git faqs",
-        "registry editor",
-        "task manager",
-        "task scheduler",
-        "system information",
-        "print management",
-        "recoverydrive",
-        "remote desktop",
-        "skype for business",
-        "office language",
-        "visual studio installer",
-        "windows defender",
-        "wsl",
-        "node.js",
-        "application verifier",
-        "developer command prompt",
-        "developer powershell",
-        "x64 native tools",
-        "x64_x86",
-        "x86 native tools",
-        "intel® graphics",
-        "intel® driver",
-        "iscsi initiator",
-        "memory diagnostics",
-        "safe exam",
-        "seb ",
-    ];
-    if SKIP_PARTS.iter().any(|part| lower.contains(part)) {
-        return false;
-    }
-    !matches!(
-        lower.as_str(),
-        "run"
-            | "access"
-            | "sample desktop apps"
-            | "sample uwp apps"
-            | "msi"
-            | "debug"
-            | "settings"
-            | "services"
-            | "documents"
-            | "pictures"
-            | "music"
-            | "videos"
-    )
-}
-
-/// Higher-priority (smaller rank) names are placed first in Whisper's compact decoder prompt.
-fn app_vocab_priority(name: &str) -> usize {
-    let lower = name.trim().to_ascii_lowercase();
-    const PRIORITY: &[&str] = &[
-        "steam",
-        "discord",
-        "firefox",
-        "brave",
-        "microsoft edge",
-        "opencode",
-        "antigravity",
-        "antigravity ide",
-        "visual studio code",
-        "ollama",
-        "hermes",
-        "blitz",
-        "obsidian",
-        "league of legends",
-        "riot client",
-        "teamfight tactics",
-        "ubisoft connect",
-        "nuvio",
-        "spotify",
-        "tom clancy's rainbow six siege",
-        "excel",
-        "word",
-        "outlook (classic)",
-        "onenote",
-        "powerpoint",
-        "sticky notes (new)",
-        "steelseries gg",
-    ];
-    PRIORITY
-        .iter()
-        .position(|candidate| *candidate == lower)
-        .unwrap_or(1000)
-}
-
-fn shortcut_vocabulary_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        roots.push(
-            PathBuf::from(appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
-        roots.push(
-            PathBuf::from(programdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        roots.push(PathBuf::from(&profile).join("Desktop"));
-    }
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        roots.push(PathBuf::from(public).join("Desktop"));
-    }
-    roots
-}
-
-fn collect_shortcut_vocabulary() -> Vec<String> {
-    let mut all = Vec::new();
-    for root in shortcut_vocabulary_roots() {
-        if !root.is_dir() {
-            continue;
-        }
-        let mut names = Vec::new();
-        collect_shortcut_stems_recursive(&root, 4, &mut names);
-        names.sort_by_key(|a| a.to_ascii_lowercase());
-        all.extend(names);
-    }
-    all
+    !lower.contains("steamworks common redistributables")
+        && !lower.contains("steam linux runtime")
+        && !lower.starts_with("proton ")
+        && lower != "proton"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledSteamGame {
     pub appid: String,
     pub name: String,
-}
-
-fn unescape_valve_value(value: &str) -> String {
-    value.replace("\\\\", "\\").replace("\\\"", "\"")
 }
 
 fn valve_value_after_key(line: &str, key: &str) -> Option<String> {
@@ -2911,7 +3433,7 @@ fn discover_steam_games() -> Vec<InstalledSteamGame> {
             let Some(game) = parse_steam_appmanifest_text(&text) else {
                 continue;
             };
-            if useful_app_vocabulary_name(&game.name)
+            if is_launchable_steam_game_name(&game.name)
                 && seen.insert(game.appid.clone())
             {
                 games.push(game);
@@ -2925,240 +3447,6 @@ fn discover_steam_games() -> Vec<InstalledSteamGame> {
 #[cfg(not(target_os = "windows"))]
 fn discover_steam_games() -> Vec<InstalledSteamGame> {
     Vec::new()
-}
-
-/// Names of installed apps/games (Start Menu shortcuts, desktop shortcuts, and Steam
-/// library manifests) used to bias Whisper's decoder prompt and clean up transcripts.
-pub fn installed_app_names() -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push = |name: &str| {
-        let trimmed = name.trim();
-        if !useful_app_vocabulary_name(trimmed) {
-            return;
-        }
-        let key = trimmed.to_ascii_lowercase();
-        if seen.insert(key) {
-            out.push(trimmed.to_string());
-        }
-    };
-    for game in discover_steam_games() {
-        push(&game.name);
-    }
-    let mut shortcuts = collect_shortcut_vocabulary();
-    shortcuts.sort_by(|a, b| {
-        app_vocab_priority(a)
-            .cmp(&app_vocab_priority(b))
-            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
-    });
-    for name in shortcuts {
-        push(&name);
-    }
-    out
-}
-
-pub fn cached_installed_app_names() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(installed_app_names)
-}
-
-fn app_name_aliases(canonical: &str) -> &'static [&'static str] {
-    let base = normalized_app_key(canonical);
-    match base.as_str() {
-        "steam" => &["scheme", "seem", "steam game"],
-        "dead by daylight" => &["dbd", "dead by day light", "that by daylight"],
-        "schedule i" => &["schedule 1", "schedule one"],
-        "hearts of iron iv" => &["hearts of iron 4", "hearts of iron four"],
-        "mortal kombat 11" => &["mortal kombat eleven"],
-        "tom clancy s rainbow six siege" => &[
-            "rainbow six siege",
-            "rainbow 6 siege",
-            "r6",
-            "r6s",
-        ],
-        "visual studio code" => &["vs code", "vscode"],
-        "buckshot roulette" => &["buckshot"],
-        _ => &[],
-    }
-}
-
-#[derive(Debug)]
-struct AppPhrasePattern {
-    words: Vec<String>,
-    compact: String,
-    canonical: String,
-    alias: bool,
-}
-
-fn app_phrase_patterns(app_names: &[String]) -> Vec<AppPhrasePattern> {
-    let mut patterns = Vec::new();
-    let mut seen = HashSet::new();
-    for app in app_names {
-        let app = app.trim();
-        if app.is_empty() {
-            continue;
-        }
-        let variants = std::iter::once((app, false)).chain(
-            app_name_aliases(app)
-                .iter()
-                .map(|alias| (*alias, true)),
-        );
-        for (variant, alias) in variants {
-            let key = normalized_app_key(variant);
-            if key.is_empty() || !seen.insert(key.clone()) {
-                continue;
-            }
-            let words: Vec<String> = key.split_whitespace().map(ToOwned::to_owned).collect();
-            let compact = words.concat();
-            patterns.push(AppPhrasePattern {
-                words,
-                compact,
-                canonical: app.to_string(),
-                alias,
-            });
-        }
-    }
-    patterns.sort_by(|a, b| {
-        b.words
-            .len()
-            .cmp(&a.words.len())
-            .then_with(|| a.alias.cmp(&b.alias))
-    });
-    patterns
-}
-
-/// Corrects known installed app/game names in a transcript: fixes spacing/capitalization,
-/// common phonetic variants, and a one-word prefix mishearing after open/launch/play
-/// commands (e.g. "open that by daylight" -> "open Dead by Daylight").
-pub fn normalize_installed_app_phrases(text: &str, app_names: &[String]) -> String {
-    if text.is_empty() || app_names.is_empty() {
-        return text.to_string();
-    }
-    let patterns = app_phrase_patterns(app_names);
-    if patterns.is_empty() {
-        return text.to_string();
-    }
-    let mut words: Vec<(usize, usize, String)> = Vec::new();
-    let mut start: Option<usize> = None;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_alphanumeric() {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(s) = start.take() {
-            words.push((s, idx, text[s..idx].to_ascii_lowercase()));
-        }
-    }
-    if let Some(s) = start {
-        words.push((s, text.len(), text[s..].to_ascii_lowercase()));
-    }
-    if words.is_empty() {
-        return text.to_string();
-    }
-    let context_verb = |index: usize| -> bool {
-        let from = index.saturating_sub(3);
-        words[from..index].iter().any(|(_, _, w)| {
-            matches!(
-                w.as_str(),
-                "open" | "launch" | "start" | "play" | "run" | "focus" | "switch" | "load" | "bring"
-            )
-        })
-    };
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut cursor = 0usize;
-    let mut i = 0usize;
-    while i < words.len() {
-        let context = context_verb(i);
-        if !context {
-            i += 1;
-            continue;
-        }
-        let mut best: Option<(u8, usize, String)> = None;
-        for pat in &patterns {
-            let n = pat.words.len();
-            if !pat.alias && i + n <= words.len() {
-                let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
-                if exact {
-                    let quality = 5u8;
-                    let replace = best
-                        .as_ref()
-                        .is_none_or(|(q, m, _)| quality > *q || (quality == *q && n > *m));
-                    if replace {
-                        best = Some((quality, n, pat.canonical.clone()));
-                    }
-                    continue;
-                }
-            }
-            if pat.alias && i + n <= words.len() {
-                let exact = (0..n).all(|k| words[i + k].2 == pat.words[k]);
-                if exact {
-                    let quality = 4u8;
-                    let replace = best
-                        .as_ref()
-                        .is_none_or(|(q, m, _)| quality > *q || (quality == *q && n > *m));
-                    if replace {
-                        best = Some((quality, n, pat.canonical.clone()));
-                    }
-                    continue;
-                }
-            }
-            // Compact match tolerates spacing differences ("dead by day light").
-            if n >= 2 {
-                let max_window = (n + 2).min(words.len().saturating_sub(i));
-                let mut matched_compact = false;
-                for window in (n - 1).max(1)..=max_window {
-                    let joined = (0..window)
-                        .map(|k| words[i + k].2.as_str())
-                        .collect::<String>();
-                    if joined == pat.compact {
-                        let quality = 4u8;
-                        let replace = best
-                            .as_ref()
-                            .is_none_or(|(q, m, _)| quality > *q || (quality == *q && window > *m));
-                        if replace {
-                            best = Some((quality, window, pat.canonical.clone()));
-                        }
-                        matched_compact = true;
-                        break;
-                    }
-                }
-                if !matched_compact && i + n <= words.len() {
-                    let matches = (0..n)
-                        .filter(|k| words[i + *k].2 == pat.words[*k])
-                        .count();
-                    let joined = (0..n)
-                        .map(|k| words[i + k].2.as_str())
-                        .collect::<String>();
-                    let fuzzy = fuzzy_app_score(&joined, &pat.compact) > 0;
-                    if matches + 1 >= n || fuzzy {
-                        let quality = 2u8;
-                        let replace = best.as_ref().is_none_or(|(q, m, _)| {
-                            quality > *q || (quality == *q && n > *m)
-                        });
-                        if replace {
-                            best = Some((quality, n, pat.canonical.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((_, count, replacement)) = best {
-            let span_start = words[i].0;
-            let span_end = words[i + count - 1].1;
-            out.push_str(&text[cursor..span_start]);
-            out.push_str(&replacement);
-            cursor = span_end;
-            i += count;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-pub fn normalize_installed_app_phrases_cached(text: &str) -> String {
-    normalize_installed_app_phrases(text, cached_installed_app_names())
 }
 
 fn rank_steam_games(games: &[InstalledSteamGame], query: &str) -> Option<InstalledSteamGame> {
@@ -3183,8 +3471,31 @@ fn rank_steam_games(games: &[InstalledSteamGame], query: &str) -> Option<Install
 }
 
 #[cfg(target_os = "windows")]
+struct SteamGamesCache {
+    scanned_at: Instant,
+    games: Vec<InstalledSteamGame>,
+}
+
+#[cfg(target_os = "windows")]
 fn find_steam_game(query: &str) -> Option<InstalledSteamGame> {
-    rank_steam_games(&discover_steam_games(), query)
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+    static CACHE: OnceLock<Mutex<Option<SteamGamesCache>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.scanned_at.elapsed() < CACHE_TTL
+    {
+        return rank_steam_games(&entry.games, query);
+    }
+    let games = discover_steam_games();
+    let found = rank_steam_games(&games, query);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(SteamGamesCache {
+            scanned_at: Instant::now(),
+            games,
+        });
+    }
+    found
 }
 
 #[cfg(target_os = "windows")]
@@ -3312,7 +3623,7 @@ fn find_installed_executable(query: &str) -> Option<PathBuf> {
                         }
                     }
                 }
-                if let Some(exe) = rank_app_candidates(&exes, query) {
+                if let Some(exe) = rank_app_candidates_with_matcher(&exes, &matcher) {
                     return Some(exe);
                 }
             } else if path.is_file() {
@@ -3365,24 +3676,36 @@ fn resolve_windows_app(query: &str) -> Option<PathBuf> {
 }
 
 pub fn launch_app(target: &str) -> Result<()> {
+    launch_app_with_policy(target, None)
+}
+
+pub(crate) fn launch_app_with_policy(
+    target: &str,
+    policy_cfg: Option<&crate::config::DesktopControlConfig>,
+) -> Result<()> {
     let trimmed = target.trim().trim_matches('"');
     if trimmed.is_empty() {
         bail!("launch target cannot be empty");
     }
+    suppress_foreground_watch(2500);
 
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
-        || lower.starts_with("shell:")
-        || lower.contains("://")
     {
+        if let Some(cfg) = policy_cfg {
+            check_url_policy(trimmed, cfg)?;
+        }
         open::that_detached(trimmed)
             .with_context(|| format!("failed to open URL '{trimmed}'"))?;
         return Ok(());
     }
     if lower.starts_with("www.") {
         let url = format!("https://{trimmed}");
+        if let Some(cfg) = policy_cfg {
+            check_url_policy(&url, cfg)?;
+        }
         open::that_detached(&url).with_context(|| format!("failed to open URL '{url}'"))?;
         return Ok(());
     }
@@ -3392,35 +3715,61 @@ pub fn launch_app(target: &str) -> Result<()> {
         bail!("launch target cannot be empty");
     }
 
-    // Existing absolute/relative paths (executables, files, folders, shortcuts).
-    let direct = Path::new(trimmed);
-    if direct.exists() {
-        #[cfg(target_os = "windows")]
-        {
-            return launch_windows_path(direct);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            return open::that_detached(direct)
-                .with_context(|| format!("failed to open {}", direct.display()));
+    let looks_like_path = |s: &str| {
+        Path::new(s).is_absolute()
+            || s.contains('\\')
+            || s.contains('/')
+            || s.contains(':')
+            || s.starts_with('.')
+    };
+
+    // Only treat as a direct filesystem path when it actually looks like a path
+    // (avoiding CWD collisions such as `logs`, `models`, or `skills`).
+    if looks_like_path(trimmed) {
+        let direct = Path::new(trimmed);
+        if direct.exists() {
+            if let Some(cfg) = policy_cfg {
+                check_app_policy(trimmed, cfg)?;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return launch_windows_path(direct);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return open::that_detached(direct)
+                    .with_context(|| format!("failed to open {}", direct.display()));
+            }
         }
     }
-    let direct_cleaned = Path::new(&cleaned);
-    if direct_cleaned.exists() {
-        #[cfg(target_os = "windows")]
-        {
-            return launch_windows_path(direct_cleaned);
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            return open::that_detached(direct_cleaned)
-                .with_context(|| format!("failed to open {}", direct_cleaned.display()));
+    if looks_like_path(&cleaned) {
+        let direct_cleaned = Path::new(&cleaned);
+        if direct_cleaned.exists() {
+            if let Some(cfg) = policy_cfg {
+                check_app_policy(&cleaned, cfg)?;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                return launch_windows_path(direct_cleaned);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                return open::that_detached(direct_cleaned)
+                    .with_context(|| format!("failed to open {}", direct_cleaned.display()));
+            }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
         if let Some(resolved) = resolve_windows_app(&cleaned) {
+            if let Some(cfg) = policy_cfg {
+                let resolved_str = resolved.to_string_lossy();
+                check_app_policy(&resolved_str, cfg)?;
+                if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str()) {
+                    check_app_policy(stem, cfg)?;
+                }
+            }
             tracing::info!(
                 requested = %trimmed,
                 cleaned = %cleaned,
@@ -3430,6 +3779,10 @@ pub fn launch_app(target: &str) -> Result<()> {
             return launch_windows_path(&resolved);
         }
         if let Some(game) = find_steam_game(&cleaned) {
+            if let Some(cfg) = policy_cfg {
+                check_app_policy(&game.name, cfg)?;
+                check_app_policy("steam", cfg)?;
+            }
             let url = format!("steam://rungameid/{}", game.appid);
             tracing::info!(
                 requested = %trimmed,
@@ -3450,6 +3803,7 @@ pub fn launch_app(target: &str) -> Result<()> {
 
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = policy_cfg;
         bail!("desktop_control is only supported on Windows")
     }
 }
@@ -3997,7 +4351,10 @@ fn tool_specs() -> Vec<ToolSpec> {
                                     "type": "string",
                                     "enum": ["left", "right", "top_left", "top_right", "bottom_left", "bottom_right", "center", "maximize"]
                                 },
-                                "monitor": { "type": "integer" },
+                                "monitor": {
+                                    "type": "integer",
+                                    "description": "Optional 0-based monitor index from list_monitors."
+                                },
                                 "launch_if_missing": { "type": "boolean" }
                             },
                             "required": ["app", "layout"]
@@ -4008,23 +4365,6 @@ fn tool_specs() -> Vec<ToolSpec> {
             }),
         },
     ]
-}
-
-/// OpenAI function-calling tool definitions for all desktop control tools.
-pub fn tool_definitions_openai() -> Vec<Value> {
-    tool_specs()
-        .into_iter()
-        .map(|spec| {
-            json!({
-                "type": "function",
-                "function": {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.parameters,
-                }
-            })
-        })
-        .collect()
 }
 
 /// MCP `tools/list` tool definitions for all desktop control tools.
@@ -4090,11 +4430,9 @@ pub(crate) fn looks_like_url(target: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("www.")
         || lower.starts_with("mailto:")
-        || lower.starts_with("shell:")
-        || lower.contains("://")
 }
 
-fn is_read_only_safe_tool(name: &str) -> bool {
+pub(crate) fn is_read_only_safe_tool(name: &str) -> bool {
     matches!(
         name,
         "list_windows"
@@ -4109,12 +4447,6 @@ fn is_read_only_safe_tool(name: &str) -> bool {
     )
 }
 
-/// Execute a desktop control tool by name with JSON arguments using the default safety policy.
-#[allow(dead_code)]
-pub fn execute_tool(name: &str, args: &Value) -> Result<ToolExecutionOutput> {
-    execute_tool_with_config(name, args, &crate::config::DesktopControlConfig::default())
-}
-
 /// Executes a desktop control tool with emergency-stop gating, allow/deny policy, risky-action
 /// confirmation setting, password protection, and JSONL/in-memory audit logging.
 pub fn execute_tool_with_config(
@@ -4122,12 +4454,49 @@ pub fn execute_tool_with_config(
     args: &Value,
     cfg: &crate::config::DesktopControlConfig,
 ) -> Result<ToolExecutionOutput> {
-    if emergency_stop_requested() && !is_read_only_safe_tool(name) {
+    execute_tool_with_config_inner(name, args, cfg, None)
+}
+
+/// Executes a desktop tool tied to an [`action_cancel_generation`] snapshot so a queued
+/// or paused call can be cancelled cleanly when its turn is stopped.
+pub fn execute_tool_with_config_cancelled(
+    name: &str,
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+    expected_generation: u64,
+) -> Result<ToolExecutionOutput> {
+    execute_tool_with_config_inner(name, args, cfg, Some(expected_generation))
+}
+
+fn execute_tool_with_config_inner(
+    name: &str,
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+    expected_generation: Option<u64>,
+) -> Result<ToolExecutionOutput> {
+    if expected_generation.is_some_and(|g| g != action_cancel_generation()) {
+        bail!("Desktop action was cancelled.");
+    }
+    let _cancel_guard = CallCancelGuard::enter(expected_generation);
+    let read_only = is_read_only_safe_tool(name);
+    let _activity_guard = if read_only {
+        None
+    } else {
+        Some(ActionActivityGuard::enter())
+    };
+    if !read_only {
+        wait_if_paused()?;
+    }
+    if action_call_cancelled() {
+        bail!("Desktop action was cancelled.");
+    }
+    if emergency_stop_requested() && !read_only {
         bail!("Emergency stop is active; desktop actions are paused until re-armed.");
     }
     if !cfg.enabled {
         bail!("Desktop control is disabled in Settings.");
     }
+    crate::config::set_cursor_mode(cfg.cursor_mode);
     match name {
         "launch_app" => {
             let target = req_str(args, "target")?;
@@ -4150,14 +4519,19 @@ pub fn execute_tool_with_config(
             }
         }
         "list_elements" | "find_element" | "click_element" | "set_text" | "select_menu_item" => {
-            if let Some(window) = args.get("window").and_then(Value::as_str) {
-                let trimmed = window.trim();
-                if !trimmed.is_empty() {
-                    check_window_policy(trimmed, cfg)?;
-                    if let Some(matched) = find_window_matching(trimmed) {
-                        check_window_policy(&matched.title, cfg)?;
-                    }
+            let supplied = args
+                .get("window")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(window) = supplied {
+                check_window_policy(&window, cfg)?;
+                if let Some(matched) = find_window_matching(&window) {
+                    check_window_policy(&matched.title, cfg)?;
                 }
+            } else if let Some(fg_title) = foreground_window_title() {
+                check_window_policy(&fg_title, cfg)?;
             }
         }
         "system_power" => {
@@ -4168,9 +4542,6 @@ pub fn execute_tool_with_config(
             if is_destructive_key_combo(combo) {
                 risky_action_allowed(&format!("keyboard_press '{combo}'"), cfg)?;
             }
-        }
-        "keyboard_type" if crate::ui_automation::focused_element_is_password() => {
-            bail!("Refusing to write into a password/sensitive field.");
         }
         _ => {}
     }
@@ -4318,7 +4689,7 @@ fn execute_tool_inner(
             })
         }
         "focus_window" => {
-            let query = req_str(args, "title_query")?;
+            let query = req_window_query(args)?;
             let matched = focus_window(query)?;
             Ok(ToolExecutionOutput {
                 text: format!("Focused window: {matched}"),
@@ -4328,7 +4699,7 @@ fn execute_tool_inner(
         }
         "launch_app" => {
             let target = req_str(args, "target")?;
-            launch_app(target)?;
+            launch_app_with_policy(target, Some(cfg))?;
             Ok(ToolExecutionOutput {
                 text: format!("Launched '{target}'."),
                 image_base64: None,
@@ -4352,6 +4723,7 @@ fn execute_tool_inner(
             }
             let mut results = Vec::with_capacity(steps.len());
             for (idx, step) in steps.iter().enumerate() {
+                wait_if_paused()?;
                 if emergency_stop_requested() {
                     bail!("Emergency stop triggered before step {}.", idx + 1);
                 }
@@ -4362,6 +4734,7 @@ fn execute_tool_inner(
                             opt_i32(step, "ms").unwrap_or(100).clamp(0, 3000) as u64;
                         let total = remaining;
                         while remaining > 0 {
+                            wait_if_paused()?;
                             if emergency_stop_requested() {
                                 bail!("Emergency stop triggered during wait at step {}.", idx + 1);
                             }
@@ -4376,7 +4749,8 @@ fn execute_tool_inner(
                     | "click_element" | "set_text" | "select_menu_item" | "resize_window"
                     | "snap_window" | "maximize_window" | "minimize_window"
                     | "move_window_to_monitor" | "draw_strokes" | "draw_shapes" => {
-                        let out = execute_tool_with_config(action, step, cfg)
+                        let current_gen = CALL_CANCEL_GENERATION.with(std::cell::Cell::get);
+                        let out = execute_tool_with_config_inner(action, step, cfg, current_gen)
                             .with_context(|| format!("step {} ('{action}') failed", idx + 1))?;
                         results.push(format!("{}. {}", idx + 1, out.text));
                     }
@@ -4613,6 +4987,7 @@ fn execute_tool_inner(
         "list_monitors" => {
             #[cfg(target_os = "windows")]
             {
+                ensure_dpi_aware();
                 let monitors = enumerate_monitors();
                 let mut lines = Vec::with_capacity(monitors.len());
                 for (idx, hm) in monitors.iter().enumerate() {
@@ -4629,16 +5004,16 @@ fn execute_tool_inner(
                         let w = info.rcWork;
                         let primary = if (info.dwFlags & 1) != 0 { " (primary)" } else { "" };
                         lines.push(format!(
-                            "Monitor {}{primary}: bounds=({},{} {}x{}), work=({},{} {}x{})",
+                            "Monitor {} (index {idx}){primary}: bounds=({},{} {}x{}), work=({},{} {}x{})",
                             idx + 1,
                             r.left,
                             r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
+                            r.right.saturating_sub(r.left),
+                            r.bottom.saturating_sub(r.top),
                             w.left,
                             w.top,
-                            w.right - w.left,
-                            w.bottom - w.top
+                            w.right.saturating_sub(w.left),
+                            w.bottom.saturating_sub(w.top)
                         ));
                     }
                 }
@@ -4695,8 +5070,8 @@ fn execute_tool_inner(
                                 windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT,
                             >() as i32,
                         );
-                        if sent == 0 {
-                            bail!("failed to send media key event ({label})");
+                        if sent != 2 {
+                            bail!("failed to send complete media key event ({label}: sent {sent}/2)");
                         }
                     }
                 }
@@ -4733,10 +5108,14 @@ fn execute_tool_inner(
         }
         "set_timer" => {
             let label = req_str(args, "label")?;
-            let seconds = args
+            let raw_seconds = args
                 .get("seconds")
-                .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n.max(1) as u64)))
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
                 .ok_or_else(|| anyhow!("missing or invalid integer argument 'seconds'"))?;
+            if raw_seconds < 1 {
+                bail!("argument 'seconds' must be at least 1");
+            }
+            let seconds = raw_seconds as u64;
             let timer = crate::system_tools::set_timer(label, seconds)?;
             Ok(ToolExecutionOutput {
                 text: format!(

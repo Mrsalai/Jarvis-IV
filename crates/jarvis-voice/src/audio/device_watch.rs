@@ -1,19 +1,8 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 //! Subscribes to Windows Core Audio endpoint notifications so the orchestrator can hot-swap
 //! microphone/output devices when the default device changes or hardware is added/removed.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioDeviceChangeKind {
@@ -23,14 +12,14 @@ pub enum AudioDeviceChangeKind {
 }
 
 pub struct AudioDeviceWatcher {
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
 impl AudioDeviceWatcher {
     /// Starts the watcher thread. Returns `None` if the thread cannot be spawned.
     pub fn start(callback: impl Fn(AudioDeviceChangeKind) + Send + Sync + 'static) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_thread = Arc::clone(&stop);
         let callback = Arc::new(callback);
         let join = std::thread::Builder::new()
@@ -58,7 +47,10 @@ impl AudioDeviceWatcher {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.stop.0.lock() {
+            *guard = true;
+            self.stop.1.notify_all();
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -67,17 +59,14 @@ impl AudioDeviceWatcher {
 
 impl Drop for AudioDeviceWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.stop();
     }
 }
 
 #[cfg(windows)]
 fn run_windows_watcher(
     callback: Arc<dyn Fn(AudioDeviceChangeKind) + Send + Sync>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
 ) -> anyhow::Result<()> {
     use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, deinitialize, initialize_mta};
 
@@ -113,8 +102,14 @@ fn run_windows_watcher(
             })?;
 
         tracing::info!("subscribed to Windows audio endpoint notifications");
-        while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(100));
+        let (lock, cvar) = &*stop;
+        if let Ok(mut stopped) = lock.lock() {
+            while !*stopped {
+                match cvar.wait(stopped) {
+                    Ok(next) => stopped = next,
+                    Err(_) => break,
+                }
+            }
         }
         Ok(())
     })();

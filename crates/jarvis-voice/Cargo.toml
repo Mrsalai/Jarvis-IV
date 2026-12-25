@@ -16,6 +16,7 @@ doctest = false
 anyhow = { workspace = true }
 cpal = { workspace = true }
 crossbeam-channel = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 ort = { workspace = true }
 reqwest = { workspace = true, features = ["rustls", "stream", "system-proxy"] }

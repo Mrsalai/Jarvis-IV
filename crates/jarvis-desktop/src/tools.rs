@@ -1,6 +1,6 @@
 //! Adapts `desktop_control` tool specifications into `rig-ecs` tools.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use jarvis_policy::EmergencyStop;
 use rig_core::completion::ToolDefinition;
@@ -81,29 +81,57 @@ pub fn register_desktop_tools_shared(
     registered
 }
 
-/// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`.
-///
-/// Returns the number of tools successfully registered.
-pub fn register_desktop_tools(
-    world: &mut World,
-    cfg: DesktopControlConfig,
-    emergency_stop: EmergencyStop,
-) -> usize {
-    register_desktop_tools_shared(world, Arc::new(RwLock::new(cfg)), emergency_stop)
+fn tool_footprint(name: &str) -> Touches {
+    if desktop_control::is_read_only_safe_tool(name) {
+        Touches::Independent
+    } else {
+        Touches::Writes(Scope::Anything)
+    }
 }
 
-fn tool_footprint(name: &str) -> Touches {
-    match name {
-        "list_windows"
-        | "list_elements"
-        | "find_element"
-        | "capture_screen"
-        | "get_system_status"
-        | "list_monitors"
-        | "find_files"
-        | "list_timers"
-        | "get_clipboard" => Touches::Independent,
-        _ => Touches::Writes(Scope::Anything),
+/// Cached background worker pool for desktop tool execution. Reusing worker
+/// threads avoids paying OS thread spawn latency on every mouse/keyboard/tool call.
+type DesktopToolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct DesktopToolPool {
+    sender: std::sync::mpsc::Sender<DesktopToolJob>,
+}
+
+impl DesktopToolPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<DesktopToolPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
+            let (tx, rx) = std::sync::mpsc::channel::<DesktopToolJob>();
+            let receiver = Arc::new(std::sync::Mutex::new(rx));
+            for idx in 0..worker_count {
+                let worker_rx = Arc::clone(&receiver);
+                let spawn = std::thread::Builder::new()
+                    .name(format!("jarvis-desktop-tool-{idx}"))
+                    .spawn(move || loop {
+                        let job = match worker_rx.lock() {
+                            Ok(guard) => guard.recv(),
+                            Err(_) => break,
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    });
+                if spawn.is_err() {
+                    break;
+                }
+            }
+            Self { sender: tx }
+        })
+    }
+
+    fn submit(&self, job: DesktopToolJob) -> Result<(), String> {
+        self.sender
+            .send(job)
+            .map_err(|_| "desktop tool worker pool unavailable".to_owned())
     }
 }
 
@@ -114,7 +142,9 @@ async fn run_desktop_tool(
     emergency_stop: EmergencyStop,
 ) -> Result<ToolOutput, ToolExecutionError> {
     if emergency_stop.is_active() {
-        desktop_control::request_emergency_stop();
+        if !desktop_control::emergency_stop_requested() {
+            desktop_control::request_emergency_stop();
+        }
     } else if desktop_control::emergency_stop_requested() {
         desktop_control::clear_emergency_stop();
     }
@@ -147,38 +177,53 @@ async fn run_desktop_tool(
         }
     }
 
-    let state = Arc::new(std::sync::Mutex::new(OneshotState {
-        value: None,
-        waker: None,
-    }));
+    type ToolOutcome = Result<desktop_control::ToolExecutionOutput, ToolExecutionError>;
+    let call_generation = desktop_control::action_cancel_generation();
+    let state: Arc<std::sync::Mutex<OneshotState<ToolOutcome>>> =
+        Arc::new(std::sync::Mutex::new(OneshotState {
+            value: None,
+            waker: None,
+        }));
     let tx = Arc::clone(&state);
-    std::thread::Builder::new()
-        .name("jarvis-desktop-tool".to_owned())
-        .spawn(move || {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut effective_cfg = cfg
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
-                // When a call reaches execution, it was already allowed or explicitly approved.
-                effective_cfg.allow_risky_actions = true;
-                desktop_control::execute_tool_with_config(&name, &args, &effective_cfg)
-                    .map_err(|err| ToolExecutionError::other(format!("{err:#}")))
-            }))
-            .unwrap_or_else(|_| Err(ToolExecutionError::other("desktop tool thread panicked")));
-            if let Ok(mut guard) = tx.lock() {
-                guard.value = Some(outcome);
-                if let Some(waker) = guard.waker.take() {
-                    waker.wake();
-                }
+    let job: DesktopToolJob = Box::new(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if desktop_control::action_cancel_generation() != call_generation {
+                return Err(ToolExecutionError::other("Desktop tool call was cancelled."));
             }
-        })
-        .map_err(|err| ToolExecutionError::other(format!("failed to spawn tool thread: {err}")))?;
+            let mut effective_cfg = match cfg.read() {
+                Ok(g) => g.clone(),
+                Err(_) => {
+                    return Err(ToolExecutionError::other(
+                        "Desktop control configuration is unavailable (lock poisoned).",
+                    ));
+                }
+            };
+            // Risky-action gating is handled upstream in `jarvis-policy` via `Stage::Gate`.
+            // When a call reaches execution, it was already allowed or explicitly approved.
+            effective_cfg.allow_risky_actions = true;
+            desktop_control::execute_tool_with_config_cancelled(
+                &name,
+                &args,
+                &effective_cfg,
+                call_generation,
+            )
+            .map_err(|err| ToolExecutionError::other(format!("{err:#}")))
+        }))
+        .unwrap_or_else(|_| Err(ToolExecutionError::other("desktop tool worker panicked")));
+        if let Ok(mut guard) = tx.lock() {
+            guard.value = Some(outcome);
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        }
+    });
+    DesktopToolPool::global()
+        .submit(job)
+        .map_err(ToolExecutionError::other)?;
 
     let result = OneshotFuture(state)
         .await
-        .ok_or_else(|| ToolExecutionError::other("desktop tool thread exited without responding"))??;
+        .ok_or_else(|| ToolExecutionError::other("desktop tool worker exited without responding"))??;
 
     if let Some(b64) = result.image_base64 {
         let media_type = match result.image_mime {

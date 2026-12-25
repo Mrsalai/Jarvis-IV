@@ -221,16 +221,29 @@ pub fn progress_bar_style(_theme: &Theme) -> progress_bar::Style {
 /// Sidebar navigation button.
 pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
-        let bg = if active {
-            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.16)
-        } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.08)
-        } else {
-            Color::TRANSPARENT
+        let (bg, text_color) = match status {
+            button::Status::Disabled => (Color::TRANSPARENT, TEXT_MUTED),
+            button::Status::Pressed => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.22),
+                CYAN_CORE,
+            ),
+            button::Status::Hovered if active => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.20),
+                CYAN_CORE,
+            ),
+            button::Status::Hovered => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.08),
+                TEXT_PRIMARY,
+            ),
+            button::Status::Active if active => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.16),
+                CYAN_CORE,
+            ),
+            button::Status::Active => (Color::TRANSPARENT, TEXT_PRIMARY),
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { CYAN_CORE } else { TEXT_PRIMARY },
+            text_color,
             border: Border {
                 color: if active {
                     Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.45)
@@ -309,16 +322,24 @@ pub fn assistant_bubble_style(_theme: &Theme) -> container::Style {
 /// Segmented pill tab button used inside Settings sub-navigation.
 pub fn pill_tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
-        let bg = if active {
-            CYAN_CORE
-        } else if matches!(status, button::Status::Hovered) {
-            Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.14)
-        } else {
-            BG_ELEVATED
+        let (bg, text_color) = match status {
+            button::Status::Disabled => (BG_SURFACE, TEXT_MUTED),
+            button::Status::Pressed if active => (Color::from_rgb(0.08, 0.68, 0.80), BG_DEEP),
+            button::Status::Pressed => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.22),
+                TEXT_PRIMARY,
+            ),
+            button::Status::Hovered if active => (Color::from_rgb(0.25, 0.88, 0.96), BG_DEEP),
+            button::Status::Hovered => (
+                Color::from_rgba(CYAN_CORE.r, CYAN_CORE.g, CYAN_CORE.b, 0.14),
+                TEXT_PRIMARY,
+            ),
+            button::Status::Active if active => (CYAN_CORE, BG_DEEP),
+            button::Status::Active => (BG_ELEVATED, TEXT_PRIMARY),
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { BG_DEEP } else { TEXT_PRIMARY },
+            text_color,
             border: Border {
                 color: if active {
                     Color::TRANSPARENT

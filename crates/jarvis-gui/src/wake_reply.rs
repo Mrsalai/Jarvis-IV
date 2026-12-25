@@ -21,8 +21,6 @@ pub struct WakeGreeter {
     last_index: Option<usize>,
 }
 
-pub use jarvis_voice::is_sleep_phrase;
-
 impl WakeGreeter {
     /// Creates a fresh greeter with no previous selection.
     pub fn new() -> Self {

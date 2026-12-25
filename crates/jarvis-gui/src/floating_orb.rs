@@ -2,8 +2,6 @@
 //! to an Iced 0.14 canvas, preserving the exact animation curves, palette,
 //! topology, telemetry reticle, and voice-reactive matrix sphere.
 
-#![allow(clippy::indexing_slicing)]
-
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
 
@@ -11,9 +9,7 @@ use iced::widget::canvas::{Frame, Path, Stroke};
 use iced::{Color, Point, Rectangle};
 
 use crate::arc_reactor::ReactorPhase;
-use crate::floating_hud::{
-    ORB_RADIUS_FRACTION, orb_presence_radius_factor, orb_reveal_alpha, speaking_scale_factor,
-};
+use crate::floating_hud::{ORB_RADIUS_FRACTION, orb_presence_radius_factor, orb_reveal_alpha};
 
 #[derive(Clone, Copy)]
 struct Vec3 {
@@ -117,11 +113,11 @@ fn icosahedron() -> (Vec<Vec3>, Vec<(usize, usize)>) {
         .collect();
 
     let mut edges = Vec::new();
-    for i in 0..verts.len() {
-        for j in (i + 1)..verts.len() {
-            let dx = verts[i].x - verts[j].x;
-            let dy = verts[i].y - verts[j].y;
-            let dz = verts[i].z - verts[j].z;
+    for (i, vi) in verts.iter().enumerate() {
+        for (j, vj) in verts.iter().enumerate().skip(i + 1) {
+            let dx = vi.x - vj.x;
+            let dy = vi.y - vj.y;
+            let dz = vi.z - vj.z;
             let d = (dx * dx + dy * dy + dz * dz).sqrt();
             if d < 1.15 {
                 edges.push((i, j));
@@ -134,11 +130,11 @@ fn icosahedron() -> (Vec<Vec3>, Vec<(usize, usize)>) {
 fn build_topology(outer_count: usize, max_chord: f32) -> MatrixTopology {
     let outer_verts = fibonacci_sphere(outer_count);
     let mut outer_edges = Vec::new();
-    for i in 0..outer_verts.len() {
-        for j in (i + 1)..outer_verts.len() {
-            let dx = outer_verts[i].x - outer_verts[j].x;
-            let dy = outer_verts[i].y - outer_verts[j].y;
-            let dz = outer_verts[i].z - outer_verts[j].z;
+    for (i, vi) in outer_verts.iter().enumerate() {
+        for (j, vj) in outer_verts.iter().enumerate().skip(i + 1) {
+            let dx = vi.x - vj.x;
+            let dy = vi.y - vj.y;
+            let dz = vi.z - vj.z;
             let d = (dx * dx + dy * dy + dz * dz).sqrt();
             if d < max_chord {
                 // Deterministic pseudo-random phase offset per edge for staggered neural pulses.
@@ -200,6 +196,11 @@ fn palette_for_phase(phase: ReactorPhase) -> MatrixPalette {
             secondary: rgb(0x2D, 0xD4, 0xBF),
             hot_core: rgb(0xEC, 0xFD, 0xF5),
         },
+        ReactorPhase::Paused => MatrixPalette {
+            primary: rgb(0xF5, 0xB4, 0x1A),
+            secondary: rgb(0xB4, 0x6A, 0x0E),
+            hot_core: rgb(0xFF, 0xF3, 0xCC),
+        },
         ReactorPhase::Muted => MatrixPalette {
             primary: rgb(0x64, 0x74, 0x8B),
             secondary: rgb(0x47, 0x55, 0x69),
@@ -248,14 +249,9 @@ fn rgb_f32_to_color(rgb: [f32; 3]) -> Color {
 }
 
 fn damp_rgb(cur: &mut [f32; 3], target: [f32; 3], k: f32) {
-    for i in 0..3 {
-        cur[i] += (target[i] - cur[i]) * k;
+    for (c, t) in cur.iter_mut().zip(target.iter()) {
+        *c += (*t - *c) * k;
     }
-}
-
-fn dynamics_for_phase(_phase: ReactorPhase, energy: f32) -> (f32, f32, f32) {
-    let e = energy.clamp(0.0, 1.0);
-    (0.85, 0.85, 0.55 + e * 0.25)
 }
 
 /// Continuously interpolated state for the floating holographic orb so phase switches
@@ -263,12 +259,9 @@ fn dynamics_for_phase(_phase: ReactorPhase, energy: f32) -> (f32, f32, f32) {
 /// J.A.R.V.I.S. speech (`Speaking`) drive the same 360-degree voice-reactive animation.
 #[derive(Clone, Copy)]
 pub struct OrbAnimState {
-    pub last_phase: ReactorPhase,
     primary: [f32; 3],
     secondary: [f32; 3],
     hot_core: [f32; 3],
-    pub spin_mult: f32,
-    pub pulse_speed: f32,
     pub activity: f32,
     pub energy: f32,
     pub spin_phase: f32,
@@ -276,15 +269,12 @@ pub struct OrbAnimState {
     pub voice_pulse: f32,
     pub voice_active: f32,
     pub thinking_active: f32,
-    pub orb_scale: f32,
-    pub transition_burst: f32,
 }
 
 impl OrbAnimState {
     /// Creates the interpolated orb animation state for `phase`.
     pub fn new(phase: ReactorPhase) -> Self {
         let pal = palette_for_phase(phase);
-        let (spin_mult, pulse_speed, activity) = dynamics_for_phase(phase, 0.10);
         let voice_target = if matches!(phase, ReactorPhase::Speaking | ReactorPhase::Listening) {
             1.0
         } else {
@@ -296,29 +286,22 @@ impl OrbAnimState {
             0.0
         };
         Self {
-            last_phase: phase,
             primary: color_to_rgb_f32(pal.primary),
             secondary: color_to_rgb_f32(pal.secondary),
             hot_core: color_to_rgb_f32(pal.hot_core),
-            spin_mult,
-            pulse_speed,
-            activity,
+            activity: 0.575,
             energy: 0.10,
             spin_phase: 0.0,
             pulse_phase: 0.0,
             voice_pulse: 0.0,
             voice_active: voice_target,
             thinking_active: think_target,
-            orb_scale: speaking_scale_factor(phase, 0.0),
-            transition_burst: 0.0,
         }
     }
 
     /// Advances the animation by `dt` seconds with current phase and mic/TTS levels.
     pub fn update(&mut self, dt: f32, phase: ReactorPhase, in_level: f32, out_level: f32) {
         let dt = dt.clamp(0.0, 0.1);
-        self.last_phase = phase;
-        self.transition_burst = 0.0;
 
         // Fast-attack, smooth-release voice envelope shared between user mic and Jarvis TTS.
         let raw_voice = match phase {
@@ -339,9 +322,7 @@ impl OrbAnimState {
         damp_rgb(&mut self.secondary, color_to_rgb_f32(pal.secondary), k_color);
         damp_rgb(&mut self.hot_core, color_to_rgb_f32(pal.hot_core), k_color);
 
-        let (t_spin, t_pulse, t_act) = dynamics_for_phase(phase, target_energy);
-        self.spin_mult += (t_spin - self.spin_mult) * k_smooth;
-        self.pulse_speed += (t_pulse - self.pulse_speed) * k_smooth;
+        let t_act = 0.55 + target_energy.clamp(0.0, 1.0) * 0.25;
         self.activity += (t_act - self.activity) * k_smooth;
         self.energy += (target_energy - self.energy) * (1.0 - (-dt * 16.0).exp());
 
@@ -358,11 +339,14 @@ impl OrbAnimState {
         self.voice_active += (voice_target - self.voice_active) * k_smooth;
         self.thinking_active += (think_target - self.thinking_active) * k_smooth;
 
-        // Keep orb size constant across mode switches; only colors cross-fade.
-        self.orb_scale = 1.0;
-
-        self.spin_phase = (self.spin_phase + dt * self.spin_mult) % (TAU * 1000.0);
-        self.pulse_phase = (self.pulse_phase + dt * self.pulse_speed) % (TAU * 1000.0);
+        self.spin_phase += dt * 0.85;
+        self.pulse_phase += dt * 0.85;
+        if self.spin_phase > TAU * 10_000.0 {
+            self.spin_phase = self.spin_phase.rem_euclid(TAU * 1000.0);
+        }
+        if self.pulse_phase > TAU * 10_000.0 {
+            self.pulse_phase = self.pulse_phase.rem_euclid(TAU * 1000.0);
+        }
     }
 
     fn palette(&self) -> MatrixPalette {
@@ -404,16 +388,15 @@ pub fn draw_floating_orb(
 
     let width = bounds.width;
     let height = bounds.height;
+    if width <= 0.5 || height <= 0.5 {
+        return;
+    }
     let half = width.min(height) * 0.5;
     let base_radius = width.min(height) * ORB_RADIUS_FRACTION;
     let max_radius = half * 0.82;
-    let burst = anim.transition_burst.clamp(0.0, 1.0);
     let bob = (time * 1.55).sin() * 1.15 * presence;
     let center = Point::new(width * 0.5, height * 0.5 + bob);
-    let radius = (base_radius
-        * orb_presence_radius_factor(presence, appearing)
-        * anim.orb_scale)
-        .min(max_radius);
+    let radius = (base_radius * orb_presence_radius_factor(presence, appearing)).min(max_radius);
     let (primary, secondary, hot_core) = anim.palette_colors();
     let hover_boost = if hovered { 1.18 } else { 1.0 };
 
@@ -423,7 +406,7 @@ pub fn draw_floating_orb(
     for i in 0..3 {
         let start = spin * (1.0 + i as f32 * 0.23) + i as f32 * 2.094_395;
         let sweep = 0.58 + 0.22 * (time * 1.15 + i as f32 * 1.7).sin().abs();
-        let ring_a = (42.0 + anim.energy * 58.0 + burst * 100.0) * hover_boost;
+        let ring_a = (42.0 + anim.energy * 58.0) * hover_boost;
         let arc_r = ring_r * (1.0 - i as f32 * 0.045);
         let arc_col = if i == 1 { secondary } else { primary };
         draw_arc(
@@ -442,7 +425,7 @@ pub fn draw_floating_orb(
         );
         frame.fill(
             &Path::circle(head, 1.35),
-            with_alpha(hot_core, (110.0 + burst * 100.0) * hover_boost, alpha),
+            with_alpha(hot_core, 110.0 * hover_boost, alpha),
         );
     }
 
@@ -463,11 +446,7 @@ pub fn draw_floating_orb(
         let col = mix_color(primary, hot_core, 0.35 + depth * 0.45);
         frame.fill(
             &Path::circle(p, size),
-            with_alpha(
-                col,
-                (35.0 + depth * 95.0) * twinkle * (0.75 + burst * 0.5),
-                alpha,
-            ),
+            with_alpha(col, (35.0 + depth * 95.0) * twinkle * 0.75, alpha),
         );
     }
 
@@ -530,14 +509,12 @@ fn draw_matrix(
     let voice_active = anim.voice_active.clamp(0.0, 1.0);
     let voice_pulse = anim.voice_pulse.clamp(0.0, 1.0);
     let thinking_active = anim.thinking_active.clamp(0.0, 1.0);
-    let burst = anim.transition_burst.clamp(0.0, 1.0);
-
     let rot_y = spin_phase * 0.42;
     let rot_x = 0.28 + (spin_phase * 0.23).sin() * 0.24;
     let rot_z = (spin_phase * 0.17).cos() * 0.15;
     let fov = 3.2;
 
-    let speech_expand = voice_active * voice_pulse * 0.16 + burst * 0.035;
+    let speech_expand = voice_active * voice_pulse * 0.16;
     let scan_y = (spin_phase * 1.15).sin() * 0.95;
 
     let outer_len = topo.outer_verts.len().min(MAX_OUTER_VERTS);
@@ -552,28 +529,52 @@ fn draw_matrix(
             .rotate_y(rot_y)
             .rotate_x(rot_x)
             .rotate_z(rot_z);
-        outer_scan_buf[idx] = (1.0 - ((scaled.y - scan_y).abs() / 0.28)).clamp(0.0, 1.0);
-        projected_outer_buf[idx] = project(scaled, center, radius * 0.88, fov);
+        if let Some(slot) = outer_scan_buf.get_mut(idx) {
+            *slot = (1.0 - ((scaled.y - scan_y).abs() / 0.28)).clamp(0.0, 1.0);
+        }
+        if let Some(slot) = projected_outer_buf.get_mut(idx) {
+            *slot = project(scaled, center, radius * 0.88, fov);
+        }
     }
-    let projected_outer = &projected_outer_buf[..outer_len];
-    let outer_scan = &outer_scan_buf[..outer_len];
+    let projected_outer = projected_outer_buf.get(..outer_len).unwrap_or(&[]);
+    let outer_scan = outer_scan_buf.get(..outer_len).unwrap_or(&[]);
 
-    // Layer 2: Back-hemisphere neural lattice (z < 0).
+    // Layer 2: Back-hemisphere neural lattice (z < 0), batched into 3 depth buckets.
+    const BACK_BUCKETS: usize = 3;
+    let mut back_paths: [Vec<(Point, Point)>; BACK_BUCKETS] =
+        [Vec::new(), Vec::new(), Vec::new()];
     for &(i, j, _h) in &topo.outer_edges {
-        let a = &projected_outer[i];
-        let b = &projected_outer[j];
+        let (Some(a), Some(b)) = (projected_outer.get(i), projected_outer.get(j)) else {
+            continue;
+        };
         let z_avg = (a.z + b.z) * 0.5;
         if z_avg < 0.0 {
             let depth = ((z_avg + 1.1) / 1.1).clamp(0.0, 1.0);
-            let edge_alpha = (28.0 + depth * 54.0) * (0.70 + activity * 0.30);
-            let width = (0.65 + depth * 0.50) * (if is_full { 1.0 } else { 0.8 });
-            frame.stroke(
-                &Path::line(a.pos, b.pos),
-                Stroke::default()
-                    .with_color(with_alpha(pal.secondary, edge_alpha, alpha))
-                    .with_width(width),
-            );
+            let bucket = ((depth * BACK_BUCKETS as f32) as usize).min(BACK_BUCKETS - 1);
+            if let Some(list) = back_paths.get_mut(bucket) {
+                list.push((a.pos, b.pos));
+            }
         }
+    }
+    for (bucket, segs) in back_paths.into_iter().enumerate() {
+        if segs.is_empty() {
+            continue;
+        }
+        let depth = (bucket as f32 + 0.5) / BACK_BUCKETS as f32;
+        let edge_alpha = (28.0 + depth * 54.0) * (0.70 + activity * 0.30);
+        let width = (0.65 + depth * 0.50) * (if is_full { 1.0 } else { 0.8 });
+        let path = Path::new(|builder| {
+            for (p0, p1) in segs {
+                builder.move_to(p0);
+                builder.line_to(p1);
+            }
+        });
+        frame.stroke(
+            &path,
+            Stroke::default()
+                .with_color(with_alpha(pal.secondary, edge_alpha, alpha))
+                .with_width(width),
+        );
     }
 
     for p in projected_outer {
@@ -638,26 +639,22 @@ fn draw_matrix(
     }
 
     // Layer 4: Inner molten plasma core, holographic star flare & counter-rotating icosahedron.
-    let core_pulse = 0.92 + 0.08 * (time * 3.8).sin() + e * 0.34 + burst * 0.14;
+    let core_pulse = 0.92 + 0.08 * (time * 3.8).sin() + e * 0.34;
     frame.stroke(
         &Path::circle(center, radius * 0.34 * core_pulse),
         Stroke::default()
-            .with_color(with_alpha(
-                pal.secondary,
-                55.0 + e * 65.0 + burst * 60.0,
-                alpha,
-            ))
+            .with_color(with_alpha(pal.secondary, 55.0 + e * 65.0, alpha))
             .with_width(1.0),
     );
     frame.fill(
         &Path::circle(center, radius * 0.29 * core_pulse),
-        with_alpha(pal.primary, 82.0 + e * 72.0 + burst * 45.0, alpha),
+        with_alpha(pal.primary, 82.0 + e * 72.0, alpha),
     );
     frame.fill(
         &Path::circle(center, radius * 0.21 * core_pulse),
         with_alpha(
             mix_color(pal.primary, pal.hot_core, 0.48),
-            125.0 + e * 65.0 + burst * 45.0,
+            125.0 + e * 65.0,
             alpha,
         ),
     );
@@ -667,11 +664,10 @@ fn draw_matrix(
     );
 
     if is_full {
-        // Subtle rotating 4-point holographic star flare that intensifies on voice/thinking/switch.
-        let flare_boost =
-            0.14 + (voice_active * 0.06 + thinking_active * 0.07) + e * 0.14 + burst * 0.10;
+        // Subtle rotating 4-point holographic star flare that intensifies on voice/thinking.
+        let flare_boost = 0.14 + (voice_active * 0.06 + thinking_active * 0.07) + e * 0.14;
         let flare_len = radius * flare_boost * core_pulse;
-        let flare_a = (95.0 + e * 125.0 + burst * 75.0).clamp(0.0, 245.0);
+        let flare_a = (95.0 + e * 125.0).clamp(0.0, 245.0);
         let flare_base = spin_phase * 0.65;
         for f_idx in 0..2 {
             let ang = flare_base + f_idx as f32 * (PI * 0.5);
@@ -691,7 +687,6 @@ fn draw_matrix(
                     .with_width(0.9),
             );
         }
-
     }
 
     if (e > 0.06 || voice_active > 0.08) && is_full {
@@ -718,15 +713,18 @@ fn draw_matrix(
             .rotate_y(-rot_y * 1.85)
             .rotate_x(-rot_x * 1.2)
             .rotate_z(spin_phase * 0.35);
-        core_proj_buf[idx] = project(p, center, radius * 0.9, fov);
+        if let Some(slot) = core_proj_buf.get_mut(idx) {
+            *slot = project(p, center, radius * 0.9, fov);
+        }
     }
-    let core_proj = &core_proj_buf[..core_len];
+    let core_proj = core_proj_buf.get(..core_len).unwrap_or(&[]);
 
     for &(i, j) in &topo.core_edges {
-        let a = &core_proj[i];
-        let b = &core_proj[j];
+        let (Some(a), Some(b)) = (core_proj.get(i), core_proj.get(j)) else {
+            continue;
+        };
         let z_avg = (a.z + b.z) * 0.5;
-        let edge_alpha = (95.0 + (z_avg + 0.6) * 115.0 + burst * 45.0).clamp(60.0, 240.0);
+        let edge_alpha = (95.0 + (z_avg + 0.6) * 115.0).clamp(60.0, 240.0);
         frame.stroke(
             &Path::line(a.pos, b.pos),
             Stroke::default()
@@ -740,29 +738,50 @@ fn draw_matrix(
     }
 
     // Layer 4.5: Dynamic synaptic core-to-shell filaments during speech or thinking.
-    let fil_gate = (voice_active * e * 1.4).max(thinking_active * 0.85).max(e - 0.10);
-    if is_full && fil_gate > 0.08 {
-        let mut fil_order = [0usize; MAX_OUTER_VERTS];
-        let mut fil_len = 0usize;
+    // Fixed 5-slot top-K scan avoids sorting all outer vertices every frame.
+    let fil_gate = (voice_active * e * 1.4)
+        .max(thinking_active * 0.85)
+        .max(e - 0.10);
+    if is_full && fil_gate > 0.08 && !core_proj.is_empty() {
+        let mut top: [(usize, f32); 5] = [(0, f32::NEG_INFINITY); 5];
+        let mut fil_count = 0usize;
         for (idx, p) in projected_outer.iter().enumerate() {
-            if p.z > 0.25 {
-                fil_order[fil_len] = idx;
-                fil_len += 1;
+            if p.z <= 0.25 {
+                continue;
+            }
+            let scan = outer_scan.get(idx).copied().unwrap_or(0.0);
+            let score = p.z + scan * 0.6;
+            if let Some(last) = top.last()
+                && score <= last.1
+            {
+                continue;
+            }
+            let mut pos = fil_count.min(4);
+            while pos > 0 {
+                if let Some(&prev) = top.get(pos - 1)
+                    && score > prev.1
+                {
+                    if let Some(dst) = top.get_mut(pos) {
+                        *dst = prev;
+                    }
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(dst) = top.get_mut(pos) {
+                *dst = (idx, score);
+            }
+            if fil_count < 5 {
+                fil_count += 1;
             }
         }
-        fil_order[..fil_len].sort_by(|&a, &b| {
-            let score_a = projected_outer[a].z + outer_scan[a] * 0.6;
-            let score_b = projected_outer[b].z + outer_scan[b] * 0.6;
-            score_b.total_cmp(&score_a)
-        });
-        let fil_count = fil_len.min(5);
-        if core_proj.is_empty() {
-            return;
-        }
-        for (slot, &outer_idx) in fil_order[..fil_count].iter().enumerate() {
+        for (slot, &(outer_idx, _)) in top.iter().take(fil_count).enumerate() {
             let core_idx = (outer_idx + slot * 3 + (time * 2.0) as usize) % core_proj.len();
-            let a = &core_proj[core_idx];
-            let b = &projected_outer[outer_idx];
+            let (Some(a), Some(b)) = (core_proj.get(core_idx), projected_outer.get(outer_idx))
+            else {
+                continue;
+            };
             let flicker = 0.55 + 0.45 * (time * 9.5 + slot as f32 * 2.1).sin().abs();
             let fil_a = (flicker * (45.0 + fil_gate * 155.0)).clamp(0.0, 235.0);
             frame.stroke(
@@ -782,12 +801,15 @@ fn draw_matrix(
 
     // Layer 5: Front-hemisphere synaptic web + scan wave flare + traveling neural data pulses.
     for &(i, j, hash) in &topo.outer_edges {
-        let a = &projected_outer[i];
-        let b = &projected_outer[j];
+        let (Some(a), Some(b)) = (projected_outer.get(i), projected_outer.get(j)) else {
+            continue;
+        };
         let z_avg = (a.z + b.z) * 0.5;
         if z_avg >= 0.0 {
             let depth = z_avg.clamp(0.0, 1.1);
-            let scan_boost = (outer_scan[i] + outer_scan[j]) * 0.5;
+            let scan_i = outer_scan.get(i).copied().unwrap_or(0.0);
+            let scan_j = outer_scan.get(j).copied().unwrap_or(0.0);
+            let scan_boost = (scan_i + scan_j) * 0.5;
             let edge_alpha = ((76.0 + depth * 145.0) * (0.72 + activity * 0.35)
                 + scan_boost * 95.0)
                 .clamp(0.0, 255.0);
@@ -832,37 +854,47 @@ fn draw_matrix(
     let mut front_order = [0usize; MAX_OUTER_VERTS];
     let mut front_len = 0usize;
     for (idx, p) in projected_outer.iter().enumerate() {
-        if p.z >= 0.0 {
-            front_order[front_len] = idx;
+        if p.z >= 0.0
+            && let Some(slot) = front_order.get_mut(front_len)
+        {
+            *slot = idx;
             front_len += 1;
         }
     }
-    front_order[..front_len].sort_by(|&a, &b| projected_outer[a].z.total_cmp(&projected_outer[b].z));
-    for &idx in &front_order[..front_len] {
-        let p = &projected_outer[idx];
-        let depth = p.z.clamp(0.0, 1.1);
-        let scan_boost = outer_scan[idx];
-        let node_r = (radius * (0.026 + scan_boost * 0.011) * p.scale).clamp(1.1, 3.8);
-        frame.fill(
-            &Path::circle(p.pos, node_r * (2.2 + scan_boost * 0.8)),
-            with_alpha(
-                pal.primary,
-                28.0 + depth * 52.0 + scan_boost * 55.0,
-                alpha,
-            ),
-        );
-        frame.fill(
-            &Path::circle(p.pos, node_r),
-            with_alpha(
-                mix_color(
+    if let Some(front_slice) = front_order.get_mut(..front_len) {
+        front_slice.sort_by(|&a, &b| {
+            let za = projected_outer.get(a).map_or(0.0, |p| p.z);
+            let zb = projected_outer.get(b).map_or(0.0, |p| p.z);
+            za.total_cmp(&zb)
+        });
+        for &idx in front_slice.iter() {
+            let Some(p) = projected_outer.get(idx) else {
+                continue;
+            };
+            let depth = p.z.clamp(0.0, 1.1);
+            let scan_boost = outer_scan.get(idx).copied().unwrap_or(0.0);
+            let node_r = (radius * (0.026 + scan_boost * 0.011) * p.scale).clamp(1.1, 3.8);
+            frame.fill(
+                &Path::circle(p.pos, node_r * (2.2 + scan_boost * 0.8)),
+                with_alpha(
                     pal.primary,
-                    pal.hot_core,
-                    (0.55 + depth * 0.3 + scan_boost * 0.45).clamp(0.0, 1.0),
+                    28.0 + depth * 52.0 + scan_boost * 55.0,
+                    alpha,
                 ),
-                (175.0 + depth * 75.0 + scan_boost * 45.0).clamp(0.0, 255.0),
-                alpha,
-            ),
-        );
+            );
+            frame.fill(
+                &Path::circle(p.pos, node_r),
+                with_alpha(
+                    mix_color(
+                        pal.primary,
+                        pal.hot_core,
+                        (0.55 + depth * 0.3 + scan_boost * 0.45).clamp(0.0, 1.0),
+                    ),
+                    (175.0 + depth * 75.0 + scan_boost * 45.0).clamp(0.0, 255.0),
+                    alpha,
+                ),
+            );
+        }
     }
 
     // Layer 5.5 & 6: Precision Stark HUD telemetry reticle, orbital data motes & dual-layer corona.
@@ -876,14 +908,13 @@ fn draw_matrix(
             activity,
             e,
             thinking_active,
-            burst,
             hovered,
             pal,
             alpha,
         );
 
         let bars = 48usize;
-        let inner_r = radius * (1.03 + burst * 0.02);
+        let inner_r = radius * 1.03;
         let max_bar_r = radius * 1.195;
         for i in 0..bars {
             let frac = i as f32 / bars as f32;
@@ -899,7 +930,7 @@ fn draw_matrix(
             let p0 = Point::new(center.x + c * r_in, center.y + s * r_in);
             let p1 = Point::new(center.x + c * r_out, center.y + s * r_out);
             let bar_col = mix_color(pal.primary, pal.hot_core, wave * (0.35 + e * 0.55));
-            let bar_alpha = (65.0 + wave * 95.0 + e * 85.0 + burst * 45.0).clamp(0.0, 255.0);
+            let bar_alpha = (65.0 + wave * 95.0 + e * 85.0).clamp(0.0, 255.0);
             let line = Path::line(p0, p1);
             frame.stroke(
                 &line,
@@ -925,17 +956,15 @@ fn draw_stark_hud_reticle(
     activity: f32,
     energy: f32,
     thinking_active: f32,
-    burst: f32,
     hovered: bool,
     pal: MatrixPalette,
     alpha: f32,
 ) {
     let hover_boost = if hovered { 42.0 } else { 0.0 };
-    let base_a = (62.0 + activity * 65.0 + energy * 55.0 + burst * 60.0 + hover_boost)
-        .clamp(0.0, 240.0);
+    let base_a = (62.0 + activity * 65.0 + energy * 55.0 + hover_boost).clamp(0.0, 240.0);
 
     // Inner counter-rotating segmented telemetry arc ring (batched into one Path).
-    let arc_r = radius * (1.055 + burst * 0.025);
+    let arc_r = radius * 1.055;
     let arc_spin = -spin_phase * 0.28;
     let arc_path = Path::new(|builder| {
         const SEG_STEPS: usize = 8;
@@ -984,7 +1013,7 @@ fn draw_stark_hud_reticle(
     }
 
     // Outer subtle degree micro-tick ring (batched into 2 Paths: minor + cardinal).
-    let tick_in = radius * (1.078 + burst * 0.022);
+    let tick_in = radius * 1.078;
     let tick_spin = spin_phase * 0.09;
     let minor_len = radius * 0.018;
     let card_len = radius * (0.042 + if hovered { 0.014 } else { 0.0 });
@@ -1102,6 +1131,12 @@ fn draw_gyro_ring(
         Vec3::new(x2, y1, z2)
     };
 
+    const GYRO_BUCKETS: usize = 4;
+    let mut ring_buckets: [Vec<(Point, Point)>; GYRO_BUCKETS] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut tick_buckets: [Vec<(Point, Point)>; GYRO_BUCKETS] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+
     for seg in 0..segments {
         let base_a = spin + (seg as f32 / segments as f32) * TAU;
         let mut prev: Option<Projected> = None;
@@ -1113,25 +1148,19 @@ fn draw_gyro_ring(
             if let Some(p0) = prev {
                 let z_avg = (p0.z + cur.z) * 0.5;
                 let depth = ((z_avg + 1.0) * 0.5).clamp(0.0, 1.0);
-                let edge_alpha = 36.0 + depth * 155.0;
-                let width = 0.9 + depth * 1.1;
-                frame.stroke(
-                    &Path::line(p0.pos, cur.pos),
-                    Stroke::default()
-                        .with_color(with_alpha(color, edge_alpha, alpha))
-                        .with_width(width),
-                );
+                let bucket = ((depth * GYRO_BUCKETS as f32) as usize).min(GYRO_BUCKETS - 1);
+                if let Some(list) = ring_buckets.get_mut(bucket) {
+                    list.push((p0.pos, cur.pos));
+                }
             }
             if with_ticks && s % 4 == 0 {
                 let inner_3 = rot_xy(cos_a * 0.94, sin_a * 0.94);
                 let p_in = project(inner_3, center, radius, fov);
                 let depth = ((cur.z + 1.0) * 0.5).clamp(0.0, 1.0);
-                frame.stroke(
-                    &Path::line(p_in.pos, cur.pos),
-                    Stroke::default()
-                        .with_color(with_alpha(hot_color, 35.0 + depth * 130.0, alpha))
-                        .with_width(1.0),
-                );
+                let bucket = ((depth * GYRO_BUCKETS as f32) as usize).min(GYRO_BUCKETS - 1);
+                if let Some(list) = tick_buckets.get_mut(bucket) {
+                    list.push((p_in.pos, cur.pos));
+                }
             }
             prev = Some(cur);
         }
@@ -1145,6 +1174,43 @@ fn draw_gyro_ring(
         frame.fill(
             &Path::circle(pip.pos, 1.5 + depth * 1.2),
             with_alpha(hot_color, 70.0 + depth * 175.0, alpha),
+        );
+    }
+
+    for (bucket, segs) in ring_buckets.into_iter().enumerate() {
+        if segs.is_empty() {
+            continue;
+        }
+        let depth = (bucket as f32 + 0.5) / GYRO_BUCKETS as f32;
+        let path = Path::new(|builder| {
+            for (p0, p1) in segs {
+                builder.move_to(p0);
+                builder.line_to(p1);
+            }
+        });
+        frame.stroke(
+            &path,
+            Stroke::default()
+                .with_color(with_alpha(color, 36.0 + depth * 155.0, alpha))
+                .with_width(0.9 + depth * 1.1),
+        );
+    }
+    for (bucket, segs) in tick_buckets.into_iter().enumerate() {
+        if segs.is_empty() {
+            continue;
+        }
+        let depth = (bucket as f32 + 0.5) / GYRO_BUCKETS as f32;
+        let path = Path::new(|builder| {
+            for (p0, p1) in segs {
+                builder.move_to(p0);
+                builder.line_to(p1);
+            }
+        });
+        frame.stroke(
+            &path,
+            Stroke::default()
+                .with_color(with_alpha(hot_color, 35.0 + depth * 130.0, alpha))
+                .with_width(1.0),
         );
     }
 }

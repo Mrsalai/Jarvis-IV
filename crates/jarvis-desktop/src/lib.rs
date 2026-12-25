@@ -9,10 +9,7 @@ pub mod tools;
 pub mod ui_automation;
 
 pub use config::{CursorMode, DesktopControlConfig, cursor_mode, set_cursor_mode};
-pub use tools::{DESKTOP_TOOL_COUNT, register_desktop_tools};
+pub use tools::{DESKTOP_TOOL_COUNT, register_desktop_tools_shared};
 
 #[cfg(test)]
 mod tests;
-
-/// Plugin name for logs and ownership markers.
-pub const ORIGIN: &str = "jarvis-desktop";

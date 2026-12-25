@@ -1,15 +1,34 @@
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
-fn temp_home(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("jarvis-gui-test-{label}-{nanos}"));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jarvis-gui-test-{label}-{pid}-{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_home(label: &str) -> TempDirGuard {
+    TempDirGuard::new(label)
 }
 
 #[test]
@@ -27,7 +46,7 @@ fn wizard_step_navigation_bounds() {
 #[test]
 fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     let dir = temp_home("roundtrip");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
 
     assert!(!is_jarvis_configured(&home));
 
@@ -59,14 +78,12 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     assert_eq!(loaded.desktop.cursor_mode, jarvis_desktop::CursorMode::Separate);
     assert!(!loaded.persona.voice_concise);
     assert_eq!(loaded.hud.auto_hide_seconds, 25);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn skills_loader_reads_top_level_and_nested_skill_files() {
     let dir = temp_home("skills");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
     home.ensure_dirs();
 
     let _ = std::fs::write(home.skills_dir().join("notes.md"), "Keep notes concise.");
@@ -81,8 +98,6 @@ fn skills_loader_reads_top_level_and_nested_skill_files() {
     assert!(loaded.contains("### Skill: calendar"));
     assert!(loaded.contains("Prefer 30-minute meetings."));
     assert!(!loaded.contains("J.A.R.V.I.S. Skills"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -90,14 +105,14 @@ fn model_health_detects_missing_and_present_models() {
     let dir = temp_home("health");
     let settings = jarvis_voice::JarvisVoiceSettings::default();
 
-    let empty_health = ModelHealth::inspect(&dir, &settings);
+    let empty_health = ModelHealth::inspect(&dir.path(), &settings);
     assert!(!empty_health.all_required_present());
 
-    let oww = dir.join("openwakeword");
-    let vad = dir.join("vad");
-    let whisper = dir.join("whisper").join("openai__whisper-small.en");
+    let oww = dir.path().join("openwakeword");
+    let vad = dir.path().join("vad");
+    let whisper = dir.path().join("whisper").join("openai__whisper-small.en");
     let whisper_onnx = whisper.join("onnx");
-    let piper = dir.join("piper");
+    let piper = dir.path().join("piper");
     for folder in [&oww, &vad, &whisper, &whisper_onnx, &piper] {
         let _ = std::fs::create_dir_all(folder);
     }
@@ -115,16 +130,14 @@ fn model_health_detects_missing_and_present_models() {
     }
 
     // Missing Whisper ONNX encoder/decoder weights must fail the Whisper check.
-    let missing_weights = ModelHealth::inspect(&dir, &settings);
+    let missing_weights = ModelHealth::inspect(&dir.path(), &settings);
     assert!(!missing_weights.all_required_present());
 
     let _ = std::fs::write(whisper_onnx.join("encoder_model.onnx"), b"enc");
     let _ = std::fs::write(whisper_onnx.join("decoder_model.onnx"), b"dec");
 
-    let ok_health = ModelHealth::inspect(&dir, &settings);
+    let ok_health = ModelHealth::inspect(&dir.path(), &settings);
     assert!(ok_health.all_required_present());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -134,6 +147,7 @@ fn floating_hud_curves_stay_in_expected_bounds() {
         ReactorPhase::Listening,
         ReactorPhase::Thinking,
         ReactorPhase::Speaking,
+        ReactorPhase::Paused,
         ReactorPhase::Muted,
         ReactorPhase::Error,
         ReactorPhase::EmergencyStop,
@@ -157,7 +171,7 @@ fn floating_hud_curves_stay_in_expected_bounds() {
 #[test]
 fn hud_placement_round_trip() {
     let dir = temp_home("hud-placement");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
 
     assert_eq!(load_hud_placement(&home), HudPlacement::default());
     let saved = HudPlacement {
@@ -168,15 +182,13 @@ fn hud_placement_round_trip() {
     assert_eq!(load_hud_placement(&home), saved);
 
     // Simulate an app restart: a fresh PortableHome reads the same saved position.
-    let restarted_home = PortableHome::at(dir.clone());
+    let restarted_home = PortableHome::at(dir.path());
     let restored = load_hud_placement(&restarted_home);
     assert_eq!(restored.point(), saved.point());
     assert_eq!(
         restored.point().map(|p| (p.x, p.y)),
         Some((120.0, 240.0))
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -210,7 +222,10 @@ fn sleep_phrases_are_recognized_with_common_variants() {
         "that's all",
         "go to sleep",
     ] {
-        assert!(is_sleep_phrase(phrase), "{phrase:?} should be a sleep phrase");
+        assert!(
+            jarvis_voice::is_sleep_phrase(phrase),
+            "{phrase:?} should be a sleep phrase"
+        );
     }
     for phrase in [
         "thank you for opening notepad",
@@ -218,7 +233,10 @@ fn sleep_phrases_are_recognized_with_common_variants() {
         "what is the weather",
         "open spotify",
     ] {
-        assert!(!is_sleep_phrase(phrase), "{phrase:?} must not be a sleep phrase");
+        assert!(
+            !jarvis_voice::is_sleep_phrase(phrase),
+            "{phrase:?} must not be a sleep phrase"
+        );
     }
 }
 
@@ -242,6 +260,7 @@ fn follow_up_detection_recognizes_questions_and_reply_prompts() {
         "Opening Notepad now.",
         "The weather is sunny and 22 degrees.",
         "All systems operational, sir.",
+        "See https://example.com/search?q=rust for details.",
     ] {
         assert!(
             !reply_expects_follow_up(reply),
@@ -253,7 +272,7 @@ fn follow_up_detection_recognizes_questions_and_reply_prompts() {
 #[test]
 fn agent_bridge_starts_and_shuts_down_cleanly() {
     let dir = temp_home("agent-bridge");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
 
     let started = spawn_agent_bridge(home);
     assert!(started.is_ok(), "bridge failed: {:?}", started.err());
@@ -262,8 +281,6 @@ fn agent_bridge_starts_and_shuts_down_cleanly() {
         handle.send(AgentCommand::SetEmergencyStop(false));
         handle.shutdown();
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -321,7 +338,7 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
     );
 
     let dir = temp_home("llm-roundtrip");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
     let mut cfg = JarvisGuiConfig::default_for(&home);
     cfg.llm = LlmProviderConfig {
         provider: "openai".to_owned(),
@@ -338,14 +355,12 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
     assert_eq!(loaded.llm.api_key, "sk-test-123");
     assert_eq!(loaded.llm.base_url, "https://example.invalid/v1");
     assert_eq!(loaded.default_model.as_deref(), Some("openai/gpt-4o"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn load_gui_config_handles_auto_provider_and_unknown_hud_fields() {
     let dir = temp_home("auto-provider-hud-unknown");
-    let home = PortableHome::at(dir.clone());
+    let home = PortableHome::at(dir.path());
     home.ensure_dirs();
     let toml_text = r#"
 configured = true
@@ -372,8 +387,6 @@ some_future_field = true
         loaded.llm.effective_model_ref().as_deref(),
         Some("openai/gpt-4o")
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -524,7 +537,14 @@ fn cloud_tool_context_flags_desktop_inspection_tools() {
     assert!(describe_cloud_tool_context("list_windows").is_some());
     assert!(describe_cloud_tool_context("list_elements").is_some());
     assert!(describe_cloud_tool_context("find_element").is_some());
+    assert!(describe_cloud_tool_context("generate_image").is_some());
     assert!(describe_cloud_tool_context("mouse_click").is_none());
+    let mut spawn_img = serde_json::Map::new();
+    spawn_img.insert("kind".to_owned(), serde_json::json!("Generate_Image"));
+    assert!(crate::settings_io::describe_cloud_tool_call("spawn_background_task", &spawn_img).is_some());
+    let mut spawn_local = serde_json::Map::new();
+    spawn_local.insert("kind".to_owned(), serde_json::json!("render_picture"));
+    assert!(crate::settings_io::describe_cloud_tool_call("spawn_background_task", &spawn_local).is_none());
 }
 
 #[test]
@@ -563,13 +583,17 @@ fn hud_caption_tail_collapses_whitespace_and_keeps_latest_chars() {
     assert!(long.starts_with('…'));
     assert!(long.ends_with("five six"));
     assert_eq!(long.chars().count(), 12);
+    assert_eq!(format_hud_caption_tail("hello", 0), "");
+    assert_eq!(format_hud_caption_tail("hello", 1), "…");
+    assert_eq!(format_hud_caption_tail("x", 1), "x");
 }
 
 #[test]
 fn safety_presets_apply_and_detect_round_trip() {
     use crate::settings_io::SafetyPreset;
 
-    let home = PortableHome::at(temp_home("safety-presets"));
+    let dir = temp_home("safety-presets");
+    let home = PortableHome::at(dir.path());
     let mut cfg = JarvisGuiConfig::default_for(&home);
 
     for preset in SafetyPreset::ALL {
@@ -614,9 +638,8 @@ fn system_status_and_timer_crud_work() {
 
 #[test]
 fn chat_history_round_trip_and_caps_at_100() {
-    let dir = std::env::temp_dir().join("jarvis_chat_history_cap_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let home = PortableHome::at(dir.clone());
+    let dir = temp_home("chat-history");
+    let home = PortableHome::at(dir.path());
     home.ensure_dirs();
 
     let entries: Vec<(String, String)> = (0..120)
@@ -627,31 +650,27 @@ fn chat_history_round_trip_and_caps_at_100() {
     assert_eq!(loaded.len(), 100);
     assert_eq!(loaded.first().map(|(_, m)| m.as_str()), Some("msg-20"));
     assert_eq!(loaded.last().map(|(_, m)| m.as_str()), Some("msg-119"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn list_skill_names_finds_top_level_and_nested_skills() {
-    let dir = std::env::temp_dir().join("jarvis_skill_names_list_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let nested = dir.join("beta");
+    let dir = temp_home("skill-names");
+    let nested = dir.path().join("beta");
     let _ = std::fs::create_dir_all(&nested);
-    let _ = std::fs::write(dir.join("README.md"), "# ignore me");
-    let _ = std::fs::write(dir.join("alpha.md"), "alpha skill");
+    let _ = std::fs::write(dir.path().join("README.md"), "# ignore me");
+    let _ = std::fs::write(dir.path().join("alpha.md"), "alpha skill");
     let _ = std::fs::write(nested.join("SKILL.md"), "beta skill");
 
-    let names = crate::settings_io::list_skill_names(&dir);
+    let names = crate::settings_io::list_skill_names(&dir.path());
     assert_eq!(names, vec!["alpha".to_owned(), "beta".to_owned()]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn memory_persists_across_reloads_and_deduplicates() {
     use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
 
-    let dir = std::env::temp_dir().join("jarvis_memory_persist_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("memory").join("memories.json");
+    let dir = temp_home("memory-persist");
+    let path = dir.path().join("memory").join("jarvis.db");
 
     let mem = SharedMemory::load(path.clone(), 50);
     let first = mem.upsert(
@@ -683,23 +702,26 @@ fn memory_persists_across_reloads_and_deduplicates() {
     );
     assert_eq!(reloaded.forget("Alex"), 1);
     assert!(reloaded.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn memory_auto_learn_extracts_preferences_facts_corrections_and_blocks_secrets() {
     use crate::memory::SharedMemory;
 
-    let dir = std::env::temp_dir().join("jarvis_memory_autolearn_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("memory").join("memories.json");
+    let dir = temp_home("memory-autolearn");
+    let path = dir.path().join("memory").join("jarvis.db");
     let mem = SharedMemory::load(path, 50);
 
-    let outcome =
-        mem.learn_from_user_message("My name is Alex. I prefer dark mode. Remember that I use VS Code.");
+    let outcome = mem.learn_from_user_message(
+        "My name is Faiza. I prefer dark mode. Remember my target is v1.2.",
+    );
     assert_eq!(outcome.learned.len(), 3);
     assert_eq!(mem.len(), 3);
+    let entries = mem.snapshot_entries();
+    assert!(
+        entries.iter().any(|e| e.content.contains("my target is v1.2")),
+        "expected 'remember my' to preserve 'my ' and not split on decimal dot: {entries:?}"
+    );
 
     let secret_outcome = mem.learn_from_user_message(
         "My API key is sk-1234567890abcdef1234567890abcdef please remember that.",
@@ -710,17 +732,14 @@ fn memory_auto_learn_extracts_preferences_facts_corrections_and_blocks_secrets()
     let forget_outcome = mem.learn_from_user_message("Forget my dark mode");
     assert!(forget_outcome.forgotten >= 1);
     assert_eq!(mem.len(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn memory_habit_learning_promotes_repeated_tool_actions() {
     use crate::memory::{MemoryCategory, SharedMemory};
 
-    let dir = std::env::temp_dir().join("jarvis_memory_habit_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("memory").join("memories.json");
+    let dir = temp_home("memory-habit");
+    let path = dir.path().join("memory").join("jarvis.db");
     let mem = SharedMemory::load(path.clone(), 50);
 
     let mut args = serde_json::Map::new();
@@ -730,19 +749,19 @@ fn memory_habit_learning_promotes_repeated_tool_actions() {
     assert!(mem.learn_from_tool_usage("launch_app", &args, true).is_none());
     let promoted = mem.learn_from_tool_usage("launch_app", &args, true);
     assert!(promoted.is_some_and(|e| e.category == MemoryCategory::Habit));
+    // Subsequent calls must not re-emit promotion notification.
+    assert!(mem.learn_from_tool_usage("launch_app", &args, true).is_none());
 
     let reloaded = SharedMemory::load(path, 50);
     assert_eq!(reloaded.len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn memory_prompt_context_respects_budget_and_prioritizes_pinned() {
     use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
 
-    let dir = std::env::temp_dir().join("jarvis_memory_prompt_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.join("memory").join("memories.json");
+    let dir = temp_home("memory-prompt");
+    let path = dir.path().join("memory").join("jarvis.db");
     let mem = SharedMemory::load(path, 50);
 
     let _ = mem.upsert(
@@ -763,8 +782,6 @@ fn memory_prompt_context_respects_budget_and_prioritizes_pinned() {
     let block = mem.format_prompt_context("coding in Rust", 220);
     assert!(block.contains("Pinned user rule"));
     assert!(block.chars().count() <= 220);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -774,11 +791,9 @@ fn memory_fts5_stemmed_recall_and_legacy_json_migration() {
         encode_embedding,
     };
 
-    let dir = std::env::temp_dir().join("jarvis_memory_fts5_migration_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::create_dir_all(&dir);
-    let db_path = dir.join("jarvis.db");
-    let legacy_path = dir.join("memories.json");
+    let dir = temp_home("memory-fts5-migration");
+    let db_path = dir.path().join("jarvis.db");
+    let legacy_path = dir.path().join("memories.json");
 
     let legacy_json = r#"{
         "version": 1,
@@ -817,8 +832,6 @@ fn memory_fts5_stemmed_recall_and_legacy_json_migration() {
     let v1 = vec![0.6f32, 0.8f32, 0.0f32];
     let round_tripped = decode_embedding(&encode_embedding(&v1));
     assert!((cosine_similarity(&v1, &round_tripped) - 1.0).abs() < 1e-5);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -865,9 +878,9 @@ fn desktop_action_confirmation_helpers_work() {
 fn background_task_manager_renders_picture_concurrently() {
     use crate::multitask::{BackgroundTaskManager, ProviderSnapshot};
 
-    let dir = std::env::temp_dir().join("jarvis_bg_task_test");
-    let _ = std::fs::remove_dir_all(&dir);
-    jarvis_desktop::config::set_pictures_dir(dir.clone());
+    let dir = temp_home("bg-task");
+    let prev_pictures = jarvis_desktop::config::pictures_dir();
+    jarvis_desktop::config::set_pictures_dir(dir.path());
 
     let (tx, rx) = crossbeam_channel::unbounded();
     let mgr = BackgroundTaskManager::new(
@@ -875,7 +888,7 @@ fn background_task_manager_renders_picture_concurrently() {
         ProviderSnapshot::new(crate::settings_io::LlmProviderConfig::default()),
         jarvis_desktop::config::DesktopControlConfig::default(),
         jarvis_policy::EmergencyStop::default(),
-        dir.clone(),
+        dir.path(),
     );
 
     let id = mgr
@@ -898,6 +911,34 @@ fn background_task_manager_renders_picture_concurrently() {
         evt,
         Some(AgentEvent::BackgroundTaskFinished { ok: true, .. })
     ));
-    assert!(dir.join("bg_test.png").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(dir.path().join("bg_test.png").is_file());
+    jarvis_desktop::config::set_pictures_dir(prev_pictures);
+}
+
+#[test]
+fn load_gui_config_recovers_from_bak_and_preserves_corrupt_file() {
+    let dir = temp_home("settings-bak-corrupt");
+    let home = PortableHome::at(dir.path());
+    home.ensure_dirs();
+
+    // Missing settings.toml should fall back to settings.toml.bak.
+    let mut cfg = JarvisGuiConfig::default_for(&home);
+    cfg.default_model = Some("openai/gpt-4o-mini".to_owned());
+    assert!(save_gui_config(&home, &cfg).is_ok());
+    let settings_path = home.settings();
+    let backup_path = settings_path.with_file_name("settings.toml.bak");
+    assert!(std::fs::rename(&settings_path, &backup_path).is_ok());
+
+    let recovered = load_gui_config(&home);
+    assert!(recovered.configured);
+    assert_eq!(
+        recovered.default_model.as_deref(),
+        Some("openai/gpt-4o-mini")
+    );
+
+    // Corrupt settings.toml should be copied to settings.toml.corrupt and return defaults.
+    assert!(std::fs::write(&settings_path, "this is = [not valid toml").is_ok());
+    let fallback = load_gui_config(&home);
+    assert!(!fallback.configured);
+    assert!(settings_path.with_file_name("settings.toml.corrupt").is_file());
 }

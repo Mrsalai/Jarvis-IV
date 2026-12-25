@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use bevy_ecs::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
 /// Controls whether AI mouse actions move the user's real cursor directly or use
@@ -20,7 +19,7 @@ pub enum CursorMode {
 }
 
 /// Settings read from `[jarvis_desktop]` in `settings.toml`.
-#[derive(Resource, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopControlConfig {
     /// Register and allow desktop control tools when true.
@@ -28,6 +27,7 @@ pub struct DesktopControlConfig {
     /// Maximum width in pixels for captured screenshots.
     pub screenshot_max_width: u32,
     /// System-audio listen duration kept for schema compatibility.
+    #[allow(dead_code)]
     pub listen_seconds: u32,
     /// Allows destructive desktop actions inside the tool executor itself.
     /// Pair with `[jarvis_policy] allow_risky_actions` for gate confirmation.

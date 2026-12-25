@@ -70,10 +70,12 @@ pub fn classify_tool_call(
     args: &Map<String, Value>,
     settings: &JarvisPolicySettings,
 ) -> (ActionTier, Option<String>) {
+    let normalized_name = name.trim().to_ascii_lowercase();
+    let name = normalized_name.as_str();
     if settings
         .auto_allow_tools
         .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(name))
+        .any(|entry| entry.trim().eq_ignore_ascii_case(name))
     {
         return (ActionTier::Safe, None);
     }
@@ -81,7 +83,7 @@ pub fn classify_tool_call(
     if settings
         .extra_tier2_tools
         .iter()
-        .any(|entry| entry.eq_ignore_ascii_case(name))
+        .any(|entry| entry.trim().eq_ignore_ascii_case(name))
     {
         return (
             ActionTier::Risky,
@@ -161,23 +163,29 @@ pub fn classify_tool_call(
         }
         "spawn_background_task" => {
             if let Some(payload) = args.get("payload").and_then(Value::as_object) {
-                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-                match kind {
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                match kind.as_str() {
                     "generate_image" | "render_picture" => {
-                        return classify_tool_call(kind, payload, settings);
+                        return classify_tool_call(&kind, payload, settings);
                     }
                     "desktop_workflow" => {
-                        if payload.contains_key("steps") {
-                            return classify_tool_call("desktop_actions", payload, settings);
-                        }
-                        if payload.contains_key("slots") {
-                            return classify_tool_call("arrange_workspace", payload, settings);
-                        }
-                        if payload.contains_key("shapes") {
-                            return classify_tool_call("draw_shapes", payload, settings);
-                        }
-                        if payload.contains_key("strokes") {
-                            return classify_tool_call("draw_strokes", payload, settings);
+                        for (key, tool_name) in [
+                            ("steps", "desktop_actions"),
+                            ("slots", "arrange_workspace"),
+                            ("shapes", "draw_shapes"),
+                            ("strokes", "draw_strokes"),
+                        ] {
+                            if payload.contains_key(key) {
+                                let (tier, reason) = classify_tool_call(tool_name, payload, settings);
+                                if tier == ActionTier::Risky {
+                                    return (ActionTier::Risky, reason);
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -195,6 +203,8 @@ pub fn app_list_refusal(
     args: &Map<String, Value>,
     settings: &JarvisPolicySettings,
 ) -> Option<String> {
+    let normalized_name = name.trim().to_ascii_lowercase();
+    let name = normalized_name.as_str();
     if name == "desktop_actions" {
         if let Some(steps) = args.get("steps").and_then(Value::as_array) {
             for step in steps {
@@ -215,7 +225,9 @@ pub fn app_list_refusal(
     if name == "arrange_workspace" {
         if let Some(slots) = args.get("slots").and_then(Value::as_array) {
             for slot in slots {
-                if let Some(app) = slot.get("app").and_then(Value::as_str) {
+                if let Some(slot_obj) = slot.as_object()
+                    && let Some(app) = first_non_empty(slot_obj, &["app", "target", "title_query"])
+                {
                     let mut sub = Map::new();
                     sub.insert("target".to_owned(), Value::String(app.to_owned()));
                     if let Some(refusal) = app_list_refusal("launch_app", &sub, settings) {
@@ -227,15 +239,28 @@ pub fn app_list_refusal(
         return None;
     }
 
-    if name == "spawn_background_task"
-        && let Some(payload) = args.get("payload").and_then(Value::as_object)
-    {
-        if payload.contains_key("steps") {
-            return app_list_refusal("desktop_actions", payload, settings);
+    if name == "spawn_background_task" {
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "desktop_workflow"
+            && let Some(payload) = args.get("payload").and_then(Value::as_object)
+        {
+            if payload.contains_key("steps")
+                && let Some(refusal) = app_list_refusal("desktop_actions", payload, settings)
+            {
+                return Some(refusal);
+            }
+            if payload.contains_key("slots")
+                && let Some(refusal) = app_list_refusal("arrange_workspace", payload, settings)
+            {
+                return Some(refusal);
+            }
         }
-        if payload.contains_key("slots") {
-            return app_list_refusal("arrange_workspace", payload, settings);
-        }
+        return None;
     }
 
     if !matches!(

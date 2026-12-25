@@ -1,12 +1,3 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 //! Lightweight adaptive acoustic echo canceller (NLMS) operating on 16 kHz mono PCM.
 //!
 //! The playback thread taps exactly the TTS samples consumed by the audio output device and
@@ -14,6 +5,7 @@
 //! echo from microphone frames before wake-word / VAD / barge-in detection, so Jarvis does
 //! not interrupt itself or falsely trigger on its own voice.
 
+use crate::audio::playback::EchoChunk;
 use std::collections::VecDeque;
 
 pub const AEC_SAMPLE_RATE: u32 = 16_000;
@@ -161,15 +153,23 @@ impl EchoCanceller {
         } = self;
         for (idx, sample) in mic.iter_mut().enumerate() {
             let mic_sample = *sample;
-            let x = reference.get(idx).copied().unwrap_or(0.0);
+            let raw_x = reference.get(idx).copied().unwrap_or(0.0);
+            let x = if raw_x.is_finite() { raw_x } else { 0.0 };
             // Move backwards through the mirrored ring so history[*pos..*pos + LEN] is
             // [x[n], x[n-1], x[n-2], ...].
-            *pos = (*pos + FILTER_LEN - 1) & (FILTER_LEN - 1);
-            let old_x = history[*pos];
-            history[*pos] = x;
-            history[*pos + FILTER_LEN] = x;
+            let next_pos = (*pos + FILTER_LEN - 1) & (FILTER_LEN - 1);
+            *pos = next_pos;
+            let old_x = history.get(next_pos).copied().unwrap_or(0.0);
+            if let Some(slot) = history.get_mut(next_pos) {
+                *slot = x;
+            }
+            if let Some(slot) = history.get_mut(next_pos + FILTER_LEN) {
+                *slot = x;
+            }
 
-            let window = &history[*pos..*pos + FILTER_LEN];
+            let Some(window) = history.get(next_pos..next_pos + FILTER_LEN) else {
+                continue;
+            };
             *norm_recalc_counter = norm_recalc_counter.wrapping_add(1);
             let predicted;
             if *norm_recalc_counter >= FILTER_LEN as u32 {
@@ -182,14 +182,16 @@ impl EchoCanceller {
                     .iter()
                     .zip(window.as_chunks::<4>().0.iter())
                 {
-                    p0 += wc[0] * tc[0];
-                    p1 += wc[1] * tc[1];
-                    p2 += wc[2] * tc[2];
-                    p3 += wc[3] * tc[3];
-                    n0 += tc[0] * tc[0];
-                    n1 += tc[1] * tc[1];
-                    n2 += tc[2] * tc[2];
-                    n3 += tc[3] * tc[3];
+                    let [w0, w1, w2, w3] = *wc;
+                    let [t0, t1, t2, t3] = *tc;
+                    p0 += w0 * t0;
+                    p1 += w1 * t1;
+                    p2 += w2 * t2;
+                    p3 += w3 * t3;
+                    n0 += t0 * t0;
+                    n1 += t1 * t1;
+                    n2 += t2 * t2;
+                    n3 += t3 * t3;
                 }
                 predicted = (p0 + p1) + (p2 + p3);
                 *norm = (n0 + n1) + (n2 + n3);
@@ -201,15 +203,17 @@ impl EchoCanceller {
                     .iter()
                     .zip(window.as_chunks::<4>().0.iter())
                 {
-                    p0 += wc[0] * tc[0];
-                    p1 += wc[1] * tc[1];
-                    p2 += wc[2] * tc[2];
-                    p3 += wc[3] * tc[3];
+                    let [w0, w1, w2, w3] = *wc;
+                    let [t0, t1, t2, t3] = *tc;
+                    p0 += w0 * t0;
+                    p1 += w1 * t1;
+                    p2 += w2 * t2;
+                    p3 += w3 * t3;
                 }
                 predicted = (p0 + p1) + (p2 + p3);
                 *norm = (*norm + x * x - old_x * old_x).max(0.0);
             }
-            let norm = *norm;
+            let norm_val = *norm;
             let residual = *sample - predicted;
             if residual.is_finite() {
                 *sample = residual.clamp(-2.0, 2.0);
@@ -251,32 +255,41 @@ impl EchoCanceller {
                     *double_talk_hold -= 1;
                 }
                 let step = MU * if double_talk { DTD_STEP_SCALE } else { 1.0 }
-                    / (norm + REGULARIZATION);
+                    / (norm_val + REGULARIZATION);
                 let gain = step * *sample;
                 if gain.is_finite() {
-                    for (w, tap) in weights.iter_mut().zip(window.iter()) {
-                        *w += gain * *tap;
+                    for (wc, tc) in weights
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(window.as_chunks::<4>().0.iter())
+                    {
+                        let [w0, w1, w2, w3] = wc;
+                        let [t0, t1, t2, t3] = *tc;
+                        *w0 += gain * t0;
+                        *w1 += gain * t1;
+                        *w2 += gain * t2;
+                        *w3 += gain * t3;
                     }
                 }
                 if *reference_run > DTD_WARMUP_SAMPLES && *mic_ema > DTD_FLOOR {
                     if double_talk {
                         // Never let sustained near-end speech raise the single-talk baseline.
                         if ratio_now < *ratio_baseline {
-                            *ratio_baseline +=
-                                (ratio_now - *ratio_baseline) * 0.05;
+                            *ratio_baseline += (ratio_now - *ratio_baseline) * 0.05;
                         }
                     } else {
-                        *ratio_baseline +=
-                            (ratio_now - *ratio_baseline) * RATIO_BASELINE_RATE;
+                        *ratio_baseline += (ratio_now - *ratio_baseline) * RATIO_BASELINE_RATE;
                     }
                 }
-            } else if self.tail_remaining == 0 {
-                *reference_run = 0;
-                *double_talk_hold = 0;
-                *residual_ema = 0.0;
-                *mic_ema = 0.0;
-                *ratio_baseline = 0.0;
             }
+        }
+        if !reference_active && self.tail_remaining == 0 {
+            *reference_run = 0;
+            *double_talk_hold = 0;
+            *residual_ema = 0.0;
+            *mic_ema = 0.0;
+            *ratio_baseline = 0.0;
         }
         *processing_frames += mic.len() as u64;
         true
@@ -288,11 +301,11 @@ impl EchoCanceller {
 #[derive(Default)]
 pub struct EchoReferenceReader {
     pending: VecDeque<f32>,
-    block_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
+    block_rx: Option<std::sync::mpsc::Receiver<EchoChunk>>,
 }
 
 impl EchoReferenceReader {
-    pub fn new(block_rx: std::sync::mpsc::Receiver<Vec<f32>>) -> Self {
+    pub fn new(block_rx: std::sync::mpsc::Receiver<EchoChunk>) -> Self {
         Self {
             pending: VecDeque::new(),
             block_rx: Some(block_rx),
@@ -306,17 +319,37 @@ impl EchoReferenceReader {
         }
     }
 
-    pub fn fill(&mut self, out: &mut Vec<f32>, len: usize) {
+    pub fn fill(&mut self, out: &mut Vec<f32>, len: usize, wait_for_more: bool) {
         out.clear();
         out.reserve(len);
         if let Some(rx) = self.block_rx.as_ref() {
             while let Ok(block) = rx.try_recv() {
-                self.pending.extend(block);
+                self.pending.extend(block.as_slice().iter().copied());
             }
             let max_pending = FILTER_LEN.max(len * 2);
             if self.pending.len() > max_pending {
                 let excess = self.pending.len() - max_pending;
                 self.pending.drain(..excess);
+            }
+            // If playback is active and the reference tap is briefly behind, block via
+            // recv_timeout instead of sleeping 200 us (which rounds to 15.6 ms on Windows).
+            if wait_for_more && !self.pending.is_empty() && self.pending.len() < len {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3);
+                while self.pending.len() < len {
+                    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(remaining) {
+                        Ok(block) => {
+                            self.pending.extend(block.as_slice().iter().copied());
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             let take = len.min(self.pending.len());
             out.extend(self.pending.drain(..take));

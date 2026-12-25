@@ -70,6 +70,35 @@ fn classifies_safe_reversible_and_risky_calls() {
 }
 
 #[test]
+fn nested_kinds_and_tool_names_are_normalized_before_policy_checks() {
+    let settings = JarvisPolicySettings {
+        app_denylist: vec!["regedit".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+    let workflow = json!({
+        "kind": " Desktop_Workflow ",
+        "payload": {
+            "steps": [{ "action": "CLOSE_WINDOW", "title_query": "regedit" }]
+        }
+    });
+    let map = workflow.as_object().cloned().unwrap_or_default();
+    assert_eq!(
+        classify_tool_call("spawn_background_task", &map, &settings).0,
+        ActionTier::Risky
+    );
+    assert!(app_list_refusal("Launch_App", &json!({"target":"regedit"}).as_object().cloned().unwrap_or_default(), &settings).is_some());
+
+    let slots = json!({
+        "kind": "Desktop_Workflow",
+        "payload": {
+            "slots": [{ "app": "regedit" }]
+        }
+    });
+    let slots_map = slots.as_object().cloned().unwrap_or_default();
+    assert!(app_list_refusal("spawn_background_task", &slots_map, &settings).is_some());
+}
+
+#[test]
 fn app_allowlist_and_denylist_filter_targets() {
     let settings = JarvisPolicySettings {
         app_allowlist: vec!["notepad".to_owned(), "code".to_owned()],
@@ -307,4 +336,38 @@ fn policy_blocks_background_escalation_param_spoofing_and_extra_tier2_safe_tools
     let mut www = Map::new();
     www.insert("target".to_owned(), json!("\"www.example.com\""));
     assert!(app_list_refusal("launch_app", &www, &settings).is_none());
+}
+
+#[test]
+fn trims_tool_lists_and_prevents_workflow_multikey_smuggling() {
+    let settings = JarvisPolicySettings {
+        auto_allow_tools: vec!["  focus_window  ".to_owned()],
+        extra_tier2_tools: vec!["  capture_screen ".to_owned(), "arrange_workspace".to_owned()],
+        app_denylist: vec!["regedit".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    assert_eq!(
+        classify_tool_call("focus_window", &Map::new(), &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
+        classify_tool_call("capture_screen", &Map::new(), &settings).0,
+        ActionTier::Risky
+    );
+
+    // Benign `steps` must not shadow risky or denied `slots` in the same payload.
+    let smuggled = json!({
+        "kind": "desktop_workflow",
+        "payload": {
+            "steps": [{ "action": "list_windows" }],
+            "slots": [{ "target": "regedit", "layout": "left" }]
+        }
+    });
+    let smuggled_map = smuggled.as_object().cloned().unwrap_or_default();
+    assert_eq!(
+        classify_tool_call("spawn_background_task", &smuggled_map, &settings).0,
+        ActionTier::Risky
+    );
+    assert!(app_list_refusal("spawn_background_task", &smuggled_map, &settings).is_some());
 }

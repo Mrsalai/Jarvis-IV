@@ -15,7 +15,6 @@ doctest = false
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
-bevy_ecs = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg"] }
 jarvis-policy = { workspace = true }
 open = { workspace = true }

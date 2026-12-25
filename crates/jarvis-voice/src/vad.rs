@@ -1,15 +1,6 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use crate::audio::rms_level;
 use crate::config::VadConfig;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ort::session::Session;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -45,13 +36,6 @@ impl VadDetector {
                     backend: SileroBackend::EnergyFallback,
                 }
             }
-        }
-    }
-
-    #[allow(dead_code)] // Also used as the fast pre-load placeholder until engines finish loading.
-    pub fn energy_fallback() -> Self {
-        Self {
-            backend: SileroBackend::EnergyFallback,
         }
     }
 
@@ -106,11 +90,16 @@ impl VadDetector {
             } => {
                 const TOTAL_LEN: usize = VAD_V5_CONTEXT_SAMPLES + VAD_CHUNK_SAMPLES;
                 let mut input_576 = [0.0f32; TOTAL_LEN];
-                input_576[..VAD_V5_CONTEXT_SAMPLES].copy_from_slice(&context[..]);
+                if let Some(dst) = input_576.get_mut(..VAD_V5_CONTEXT_SAMPLES) {
+                    dst.copy_from_slice(&context[..]);
+                }
                 let copy_len = chunk_512.len().min(VAD_CHUNK_SAMPLES);
-                input_576[VAD_V5_CONTEXT_SAMPLES..VAD_V5_CONTEXT_SAMPLES + copy_len]
-                    .copy_from_slice(&chunk_512[..copy_len]);
-                context.copy_from_slice(&input_576[VAD_CHUNK_SAMPLES..]);
+                if let (Some(dst), Some(src)) = (
+                    input_576.get_mut(VAD_V5_CONTEXT_SAMPLES..VAD_V5_CONTEXT_SAMPLES + copy_len),
+                    chunk_512.get(..copy_len),
+                ) {
+                    dst.copy_from_slice(src);
+                }
 
                 let input_t = ort::value::TensorRef::from_array_view((
                     [1usize, TOTAL_LEN],
@@ -129,12 +118,22 @@ impl VadDetector {
                     "sr" => sr_t
                 ])?;
 
-                let (_os, prob_data) = outputs[0].try_extract_tensor::<f32>()?;
+                let mut out_iter = outputs.values();
+                let out0 = out_iter
+                    .next()
+                    .context("Silero VAD v5 output[0] missing")?;
+                let (_os, prob_data) = out0.try_extract_tensor::<f32>()?;
                 let prob = prob_data.first().copied().unwrap_or(0.0);
 
-                let (_ss, new_state) = outputs[1].try_extract_tensor::<f32>()?;
+                let out1 = out_iter
+                    .next()
+                    .context("Silero VAD v5 output[1] missing")?;
+                let (_ss, new_state) = out1.try_extract_tensor::<f32>()?;
                 if new_state.len() == state.len() {
                     state.copy_from_slice(new_state);
+                }
+                if let Some(tail) = input_576.get(VAD_CHUNK_SAMPLES..) {
+                    context.copy_from_slice(tail);
                 }
 
                 Ok(prob.clamp(0.0, 1.0))
@@ -142,7 +141,10 @@ impl VadDetector {
             SileroBackend::V4 { session, h, c } => {
                 let mut padded = [0.0f32; VAD_CHUNK_SAMPLES];
                 let copy_len = chunk_512.len().min(VAD_CHUNK_SAMPLES);
-                padded[..copy_len].copy_from_slice(&chunk_512[..copy_len]);
+                if let (Some(dst), Some(src)) = (padded.get_mut(..copy_len), chunk_512.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                }
 
                 let input_t = ort::value::TensorRef::from_array_view((
                     [1usize, VAD_CHUNK_SAMPLES],
@@ -166,11 +168,21 @@ impl VadDetector {
                     "c" => c_t
                 ])?;
 
-                let (_os, prob_data) = outputs[0].try_extract_tensor::<f32>()?;
+                let mut out_iter = outputs.values();
+                let out0 = out_iter
+                    .next()
+                    .context("Silero VAD v4 output[0] missing")?;
+                let (_os, prob_data) = out0.try_extract_tensor::<f32>()?;
                 let prob = prob_data.first().copied().unwrap_or(0.0);
 
-                let (_hs, new_h) = outputs[1].try_extract_tensor::<f32>()?;
-                let (_cs, new_c) = outputs[2].try_extract_tensor::<f32>()?;
+                let out1 = out_iter
+                    .next()
+                    .context("Silero VAD v4 output[1] missing")?;
+                let (_hs, new_h) = out1.try_extract_tensor::<f32>()?;
+                let out2 = out_iter
+                    .next()
+                    .context("Silero VAD v4 output[2] missing")?;
+                let (_cs, new_c) = out2.try_extract_tensor::<f32>()?;
                 if new_h.len() == h.len() {
                     h.copy_from_slice(new_h);
                 }
@@ -185,19 +197,6 @@ impl VadDetector {
                 Ok((rms * 18.0).clamp(0.0, 1.0))
             }
         }
-    }
-}
-
-/// Drains all complete `VAD_CHUNK_SAMPLES` chunks from `buf` and invokes `on_chunk` for each,
-/// leaving any partial tail in `buf`.
-pub fn drain_chunks(buf: &mut Vec<f32>, mut on_chunk: impl FnMut(&[f32])) {
-    let mut consumed = 0usize;
-    for chunk in buf.as_chunks::<VAD_CHUNK_SAMPLES>().0 {
-        on_chunk(chunk);
-        consumed += VAD_CHUNK_SAMPLES;
-    }
-    if consumed > 0 {
-        buf.drain(..consumed);
     }
 }
 
@@ -269,6 +268,11 @@ impl UtteranceRecorder {
         self.in_speech
     }
 
+    /// Number of samples counted as active speech (excludes pre-roll audio).
+    pub fn speech_samples(&self) -> usize {
+        self.speech_chunks.saturating_mul(VAD_CHUNK_SAMPLES)
+    }
+
     /// Audio captured for the in-progress utterance (used for streaming partial hypotheses).
     pub fn current_audio(&self) -> &[f32] {
         &self.recorded
@@ -287,8 +291,10 @@ impl UtteranceRecorder {
         let avail = recent.len().min(max_samples);
         let aligned = avail - (avail % VAD_CHUNK_SAMPLES);
         let start = recent.len().saturating_sub(aligned);
-        for chunk in recent[start..].as_chunks::<VAD_CHUNK_SAMPLES>().0 {
-            self.pre_roll.push_back(*chunk);
+        if let Some(slice) = recent.get(start..) {
+            for chunk in slice.as_chunks::<VAD_CHUNK_SAMPLES>().0 {
+                self.pre_roll.push_back(*chunk);
+            }
         }
     }
 
@@ -323,7 +329,9 @@ impl UtteranceRecorder {
                 }
                 let mut arr = [0.0f32; VAD_CHUNK_SAMPLES];
                 let copy_len = chunk.len().min(VAD_CHUNK_SAMPLES);
-                arr[..copy_len].copy_from_slice(&chunk[..copy_len]);
+                if let (Some(dst), Some(src)) = (arr.get_mut(..copy_len), chunk.get(..copy_len)) {
+                    dst.copy_from_slice(src);
+                }
                 self.pre_roll.push_back(arr);
                 self.total_wait_chunks += 1;
                 if self.total_wait_chunks >= self.initial_wait_chunks {

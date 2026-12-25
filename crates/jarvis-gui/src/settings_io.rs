@@ -412,6 +412,38 @@ pub fn describe_cloud_tool_context(tool_name: &str) -> Option<(&'static str, &'s
             "Local file search",
             "Searches Desktop, Documents, and Downloads and sends matching file paths to the cloud LLM.",
         )),
+        "generate_image" => Some((
+            "AI image generation",
+            "Sends your image-generation prompt to the configured cloud image provider.",
+        )),
+        _ => None,
+    }
+}
+
+/// Describes any cloud upload implied by a concrete tool call, including
+/// argument-dependent background task kinds.
+pub fn describe_cloud_tool_call(
+    tool_name: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(desc) = describe_cloud_tool_context(tool_name) {
+        return Some(desc);
+    }
+    match tool_name {
+        "spawn_background_task" => {
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "generate_image" => Some((
+                    "Background AI image",
+                    "Sends a background image-generation prompt to the configured cloud image provider.",
+                )),
+                "llm_subtask" => Some((
+                    "Background LLM subtask",
+                    "Sends the subtask prompt and system instructions to the configured cloud LLM provider.",
+                )),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -457,6 +489,18 @@ impl LlmProviderConfig {
             };
         }
         let provider = self.normalized_provider();
+        if provider == "ollama"
+            && let Some(env_base) = std::env::var_os("OLLAMA_API_BASE_URL")
+        {
+            let env_str = env_base.to_string_lossy();
+            if !env_str.trim().is_empty() {
+                return if is_loopback_base_url(&env_str) {
+                    ExecutionBoundary::Local
+                } else {
+                    ExecutionBoundary::Cloud
+                };
+            }
+        }
         let effective = if provider == "auto" {
             connected_model
                 .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()))
@@ -499,9 +543,19 @@ impl LlmProviderConfig {
         if provider != "auto" {
             let preset = provider_preset(&provider);
             let chosen = if !model.is_empty() {
-                if let Some(stripped) = model.strip_prefix(&format!("{provider}/")) {
-                    stripped.trim()
-                } else if model.contains('/') && provider != "openrouter" {
+                let prefix_with_slash = format!("{provider}/");
+                if model.len() >= prefix_with_slash.len()
+                    && model
+                        .get(..prefix_with_slash.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&prefix_with_slash))
+                {
+                    model.get(prefix_with_slash.len()..).unwrap_or("").trim()
+                } else if provider != "openrouter"
+                    && let Some((head, _)) = model.split_once('/')
+                    && LLM_PROVIDERS
+                        .iter()
+                        .any(|p| p.id != "auto" && p.id.eq_ignore_ascii_case(head.trim()))
+                {
                     return Some(model.to_owned());
                 } else {
                     model
@@ -583,10 +637,6 @@ pub struct ModelCheck {
 pub struct ModelHealth {
     pub models_dir: PathBuf,
     pub checks: Vec<ModelCheck>,
-}
-
-fn non_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 impl ModelHealth {
@@ -736,14 +786,31 @@ pub fn is_jarvis_configured(home: &PortableHome) -> bool {
     toml::from_str::<PortableSettingsFile>(&raw).is_ok_and(|f| f.configured)
 }
 
-/// Loads [`JarvisGuiConfig`] from portable `settings.toml` with sensible defaults.
+/// Returns true when `path` exists as a regular file with non-zero size.
+pub(crate) fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Loads [`JarvisGuiConfig`] from portable `settings.toml` (falling back to `.bak`
+/// if missing, and preserving corrupt files as `.corrupt` before returning defaults).
 pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
     let mut cfg = JarvisGuiConfig::default_for(home);
-    let Ok(raw) = std::fs::read_to_string(home.settings()) else {
-        return cfg;
+    let settings_path = home.settings();
+    let backup_path = settings_path.with_file_name("settings.toml.bak");
+    let raw = match std::fs::read_to_string(&settings_path) {
+        Ok(raw) => raw,
+        Err(_) => match std::fs::read_to_string(&backup_path) {
+            Ok(raw) => raw,
+            Err(_) => return cfg,
+        },
     };
-    let Ok(file) = toml::from_str::<PortableSettingsFile>(&raw) else {
-        return cfg;
+    let file = match toml::from_str::<PortableSettingsFile>(&raw) {
+        Ok(file) => file,
+        Err(_) => {
+            let corrupt_path = settings_path.with_file_name("settings.toml.corrupt");
+            let _ = std::fs::copy(&settings_path, &corrupt_path);
+            return cfg;
+        }
     };
 
     cfg.configured = file.configured;
@@ -815,101 +882,79 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
 
     let body = toml::to_string_pretty(&file)
         .map_err(|err| format!("failed to serialize settings.toml: {err}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, body)
-        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&tmp, &path)
-            .map_err(|err| format!("failed to commit {}: {err}", path.display()))?;
-    }
+    atomic_write_file(&path, body.as_bytes())
+        .map_err(|err| format!("failed to commit {}: {err}", path.display()))?;
 
     Ok(path)
 }
 
-/// Lists discovered skill names in `skills_dir` (`*.md` except `README.md`,
-/// and `<subdir>/SKILL.md`), sorted alphabetically.
-pub fn list_skill_names(skills_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(skills_dir) else {
-        return Vec::new();
-    };
+/// Atomically writes `bytes` to `path` via a unique PID+sequence temp file + `sync_all()`.
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let commit_res = commit_replacing_file(&tmp, path);
+    if commit_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    commit_res
+}
 
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if file_name.eq_ignore_ascii_case("README.md") {
-                continue;
+/// Replaces `path` with `tmp` without ever deleting the live file before a
+/// successful replacement. On Windows rename-over-existing fails, so the live
+/// file is first moved to a side backup and restored on failure.
+fn commit_replacing_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(first_err) => {
+            if !path.exists() {
+                return Err(first_err);
             }
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
-            {
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(file_name)
-                    .to_owned();
-                names.push(name);
-            }
-        } else if path.is_dir() && path.join("SKILL.md").is_file() {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("skill")
-                .to_owned();
-            names.push(name);
         }
     }
-
-    names.sort();
-    names
-}
-
-/// Path to the persistent Control Center chat history JSON file.
-pub fn chat_history_path(home: &PortableHome) -> PathBuf {
-    home.logs_dir().join("chat_history.json")
-}
-
-/// Loads up to the latest 100 chat entries from `logs/chat_history.json`.
-pub fn load_chat_history(home: &PortableHome) -> Vec<(String, String)> {
-    let path = chat_history_path(home);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(entries) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
-        return Vec::new();
-    };
-    let skip = entries.len().saturating_sub(100);
-    entries.into_iter().skip(skip).collect()
-}
-
-/// Saves up to the latest 100 chat entries atomically to `logs/chat_history.json`.
-pub fn save_chat_history(home: &PortableHome, history: &[(String, String)]) {
-    let _ = std::fs::create_dir_all(home.logs_dir());
-    let skip = history.len().saturating_sub(100);
-    let trimmed: Vec<&(String, String)> = history.iter().skip(skip).collect();
-    if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
-        let path = chat_history_path(home);
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::rename(&tmp, &path);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let backup = path.with_file_name(format!("{file_name}.bak"));
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(path, &backup)?;
+    match std::fs::rename(tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::rename(&backup, path);
+            Err(err)
         }
     }
 }
 
-/// Loads all non-empty skill Markdown files from `skills_dir` (`*.md` except
-/// `README.md`, and `<subdir>/SKILL.md`) into a prompt section.
-pub fn load_skills_prompt(skills_dir: &Path) -> String {
+fn discover_skill_files(skills_dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(skills_dir) else {
-        return String::new();
+        return Vec::new();
     };
-
     let mut skill_files: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -944,8 +989,52 @@ pub fn load_skills_prompt(skills_dir: &Path) -> String {
             }
         }
     }
-
     skill_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    skill_files
+}
+
+/// Lists discovered skill names in `skills_dir` (`*.md` except `README.md`,
+/// and `<subdir>/SKILL.md`), sorted alphabetically.
+pub fn list_skill_names(skills_dir: &Path) -> Vec<String> {
+    discover_skill_files(skills_dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Path to the persistent Control Center chat history JSON file.
+pub fn chat_history_path(home: &PortableHome) -> PathBuf {
+    home.logs_dir().join("chat_history.json")
+}
+
+/// Loads up to the latest 100 chat entries from `logs/chat_history.json`.
+pub fn load_chat_history(home: &PortableHome) -> Vec<(String, String)> {
+    let path = chat_history_path(home);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
+        return Vec::new();
+    };
+    let skip = entries.len().saturating_sub(100);
+    entries.into_iter().skip(skip).collect()
+}
+
+/// Saves up to the latest 100 chat entries atomically to `logs/chat_history.json`.
+pub fn save_chat_history(home: &PortableHome, history: &[(String, String)]) {
+    let _ = std::fs::create_dir_all(home.logs_dir());
+    let skip = history.len().saturating_sub(100);
+    let trimmed: Vec<&(String, String)> = history.iter().skip(skip).collect();
+    if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
+        let path = chat_history_path(home);
+        let _ = atomic_write_file(&path, json.as_bytes());
+    }
+}
+
+/// Loads all non-empty skill Markdown files from `skills_dir` (`*.md` except
+/// `README.md`, and `<subdir>/SKILL.md`) into a prompt section.
+pub fn load_skills_prompt(skills_dir: &Path) -> String {
+    let skill_files = discover_skill_files(skills_dir);
 
     const MAX_SKILL_BYTES: usize = 4_096;
     const MAX_TOTAL_SKILL_BYTES: usize = 16_384;
@@ -1069,16 +1158,17 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
         use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let key = hkcu
-            .open_subkey_with_flags(STARTUP_RUN_KEY, KEY_SET_VALUE)
-            .map_err(|err| format!("failed to open Windows startup registry key: {err}"))?;
         if enabled {
+            let (key, _) = hkcu
+                .create_subkey(STARTUP_RUN_KEY)
+                .map_err(|err| format!("failed to open Windows startup registry key: {err}"))?;
             let exe = std::env::current_exe()
                 .map_err(|err| format!("failed to locate jarvis.exe: {err}"))?;
             let command = format!("\"{}\"", exe.display());
             key.set_value(STARTUP_VALUE_NAME, &command)
                 .map_err(|err| format!("failed to enable Launch with Windows: {err}"))?;
-        } else if let Err(err) = key.delete_value(STARTUP_VALUE_NAME)
+        } else if let Ok(key) = hkcu.open_subkey_with_flags(STARTUP_RUN_KEY, KEY_SET_VALUE)
+            && let Err(err) = key.delete_value(STARTUP_VALUE_NAME)
             && err.kind() != std::io::ErrorKind::NotFound
         {
             return Err(format!("failed to disable Launch with Windows: {err}"));

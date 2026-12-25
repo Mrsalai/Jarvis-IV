@@ -166,13 +166,13 @@ pub fn get_system_status_summary() -> String {
         }
 
         // Disk C:\
-        let root_utf16: Vec<u16> = "C:\\\0".encode_utf16().collect();
+        const C_ROOT: [u16; 4] = [b'C' as u16, b':' as u16, b'\\' as u16, 0];
         let mut free_avail: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut total_free: u64 = 0;
         if unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                root_utf16.as_ptr(),
+                C_ROOT.as_ptr(),
                 &mut free_avail,
                 &mut total_bytes,
                 &mut total_free,
@@ -252,7 +252,11 @@ pub fn get_clipboard_text() -> Result<String> {
                 let slice = std::slice::from_raw_parts(ptr, len);
                 let text = String::from_utf16_lossy(slice);
                 windows_sys::Win32::System::Memory::GlobalUnlock(hmem);
-                Ok(text.chars().take(MAX_CLIPBOARD_CHARS).collect())
+                if let Some((byte_idx, _)) = text.char_indices().nth(MAX_CLIPBOARD_CHARS) {
+                    Ok(text.get(..byte_idx).unwrap_or(&text).to_owned())
+                } else {
+                    Ok(text)
+                }
             })();
             windows_sys::Win32::System::DataExchange::CloseClipboard();
             result
@@ -270,9 +274,13 @@ pub fn set_clipboard_text(text: &str) -> Result<usize> {
     {
         const CF_UNICODETEXT: u32 = 13;
         const GMEM_MOVEABLE: u32 = 0x0002;
-        let truncated: String = text.chars().take(MAX_CLIPBOARD_CHARS).collect();
-        let char_count = truncated.chars().count();
-        let mut wide: Vec<u16> = truncated.encode_utf16().collect();
+        let mut char_count = 0usize;
+        let mut wide: Vec<u16> = Vec::with_capacity(text.len().min(MAX_CLIPBOARD_CHARS).saturating_add(1));
+        for ch in text.chars().take(MAX_CLIPBOARD_CHARS) {
+            let mut buf = [0u16; 2];
+            wide.extend_from_slice(ch.encode_utf16(&mut buf));
+            char_count = char_count.saturating_add(1);
+        }
         wide.push(0);
         let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
 
@@ -393,18 +401,34 @@ fn search_dir_recursive(
         {
             continue;
         }
-        let path = entry.path();
-        if name.to_ascii_lowercase().contains(needle) {
-            matches.push(path.clone());
-        }
-        if let Ok(ft) = entry.file_type()
-            && ft.is_dir()
-            && !ft.is_symlink()
+        let is_match = contains_ascii_case_insensitive(&name, needle);
+        let should_recurse = matches.len() < limit
             && depth < MAX_SEARCH_DEPTH
-        {
-            search_dir_recursive(&path, needle, depth.saturating_add(1), limit, visited, matches);
+            && entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+        if is_match || should_recurse {
+            let path = entry.path();
+            if is_match {
+                matches.push(path.clone());
+            }
+            if should_recurse {
+                search_dir_recursive(&path, needle, depth.saturating_add(1), limit, visited, matches);
+            }
         }
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must already be lowercase ASCII).
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    h.len() >= n.len()
+        && h.windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Executes a Windows power action (`"lock"` or `"display_off"`).
@@ -424,13 +448,16 @@ pub fn system_power_action(action: &str) -> Result<String> {
                 const HWND_BROADCAST: windows_sys::Win32::Foundation::HWND = 0xffffisize;
                 const WM_SYSCOMMAND: u32 = 0x0112;
                 const SC_MONITORPOWER: usize = 0xF170;
-                unsafe {
+                let ok = unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                         HWND_BROADCAST,
                         WM_SYSCOMMAND,
                         SC_MONITORPOWER,
                         2,
-                    );
+                    )
+                };
+                if ok == 0 {
+                    bail!("failed to broadcast display-off message");
                 }
                 Ok("Display turned off.".to_owned())
             }

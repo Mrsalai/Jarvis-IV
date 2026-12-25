@@ -1,63 +1,24 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use crate::audio::{TARGET_SAMPLE_RATE, rms_level, store_f32_atomic};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::mpsc;
 
 /// Capacity of the microphone-to-orchestrator channel. Large enough to absorb scheduling
 /// jitter without dropping 16 kHz PCM frames while still keeping memory bounded.
 pub const AUDIO_CHANNEL_DEPTH: usize = 256;
 
-/// Dropped-frame bursts at or above this count within at least one second trigger a
-/// microphone stream restart/self-heal.
-pub const DROPPED_FRAMES_RECOVERY_THRESHOLD: u64 = 100;
-
-/// Returns true when recent backpressure is severe enough to justify rebuilding the capture
-/// stream instead of continuing to drop microphone frames.
-pub fn should_recover_from_drops(dropped_delta: u64, elapsed: std::time::Duration) -> bool {
-    elapsed >= std::time::Duration::from_secs(1) && dropped_delta >= DROPPED_FRAMES_RECOVERY_THRESHOLD
-}
-
 /// Returns true when a CPAL stream error means the capture stream must be rebuilt.
 ///
-/// `Xrun` (WASAPI data-discontinuity flag) and `DeviceChanged` are informational/transient:
-/// the stream keeps delivering audio, and Intel Smart Sound microphone drivers can flag
-/// `Xrun` on many buffers during normal operation. Rebuilding on those errors caused an
-/// endless capture restart loop that dropped almost all microphone audio.
+/// `Xrun` (WASAPI data-discontinuity flag) and `RealtimeDenied` are transient: the stream
+/// keeps delivering audio. `DeviceChanged` requires rebuilding to pick up the new endpoint.
 pub fn stream_error_requires_recovery(kind: cpal::ErrorKind) -> bool {
     !matches!(
         kind,
-        cpal::ErrorKind::Xrun
-            | cpal::ErrorKind::DeviceChanged
-            | cpal::ErrorKind::RealtimeDenied
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
     )
-}
-
-/// Accounts for a microphone channel send attempt without panicking or allocating.
-/// Returns `true` when the frame was queued and `false` when it was dropped (full or closed),
-/// incrementing `dropped` in the latter case.
-fn account_try_send<T>(
-    result: Result<(), mpsc::error::TrySendError<T>>,
-    dropped: &AtomicU64,
-) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(_) => {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-    }
 }
 
 /// 2nd-order Butterworth low-pass biquad filter (anti-aliasing before downsampling).
@@ -104,6 +65,7 @@ struct DcBlocker {
     r: f32,
     prev_x: f32,
     prev_y: f32,
+    initialized: bool,
 }
 
 impl DcBlocker {
@@ -113,11 +75,18 @@ impl DcBlocker {
             r: r as f32,
             prev_x: 0.0,
             prev_y: 0.0,
+            initialized: false,
         }
     }
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        if !self.initialized {
+            self.prev_x = x;
+            self.prev_y = 0.0;
+            self.initialized = true;
+            return 0.0;
+        }
         let y = self.r * (self.prev_y + x - self.prev_x);
         self.prev_x = x;
         self.prev_y = y;
@@ -170,11 +139,11 @@ impl LinearResampler {
         }
         self.filtered_buf.clear();
         self.filtered_buf.reserve(input.len());
-        if let Some(lp) = self.low_pass.as_mut() {
+        if let Some([lp0, lp1]) = self.low_pass.as_mut() {
             for &s in input {
                 let d = self.dc_blocker.process(s);
-                let y = lp[0].process(d);
-                self.filtered_buf.push(lp[1].process(y));
+                let y = lp0.process(d);
+                self.filtered_buf.push(lp1.process(y));
             }
         } else {
             for &s in input {
@@ -192,7 +161,7 @@ impl LinearResampler {
 
         let len = samples.len() as f64;
         if !self.has_prev {
-            self.prev = samples[0];
+            self.prev = samples.first().copied().unwrap_or(0.0);
             self.has_prev = true;
         }
 
@@ -203,10 +172,13 @@ impl LinearResampler {
             let s0 = if idx < 0 {
                 self.prev
             } else {
-                samples[idx as usize]
+                samples.get(idx as usize).copied().unwrap_or(self.prev)
             };
-            let s1 = if idx + 1 < samples.len() as isize {
-                samples[(idx + 1) as usize]
+            let next_idx = idx + 1;
+            let s1 = if next_idx >= 0
+                && let Some(&sample) = samples.get(next_idx as usize)
+            {
+                sample
             } else {
                 break;
             };
@@ -232,13 +204,6 @@ impl AudioCapture {
     }
 }
 
-/// Name of the current Windows default input device, or `None` when none is available.
-pub fn default_input_device_name() -> Option<String> {
-    let host = cpal::default_host();
-    let device = host.default_input_device()?;
-    device.description().ok().map(|d| d.name().to_string())
-}
-
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
     let mut names = Vec::new();
@@ -260,9 +225,9 @@ impl AudioCapture {
     pub fn start(
         preferred_device: Option<&str>,
         tx: mpsc::Sender<Vec<f32>>,
+        recycle_rx: crossbeam_channel::Receiver<Vec<f32>>,
         muted: Arc<AtomicBool>,
         input_level: Arc<AtomicU32>,
-        dropped_frames: Arc<AtomicU64>,
     ) -> Result<(Self, String)> {
         let host = cpal::default_host();
         let wanted = preferred_device.map(str::trim).filter(|s| !s.is_empty());
@@ -343,9 +308,9 @@ impl AudioCapture {
                 in_rate,
                 |s| s,
                 tx,
+                recycle_rx,
                 muted,
                 input_level,
-                dropped_frames,
                 err_fn,
             )?,
             SampleFormat::I16 => build_stream::<i16>(
@@ -353,11 +318,11 @@ impl AudioCapture {
                 &config,
                 channels,
                 in_rate,
-                |s| s as f32 / i16::MAX as f32,
+                |s| s as f32 / 32_768.0,
                 tx,
+                recycle_rx,
                 muted,
                 input_level,
-                dropped_frames,
                 err_fn,
             )?,
             SampleFormat::U16 => build_stream::<u16>(
@@ -367,9 +332,9 @@ impl AudioCapture {
                 in_rate,
                 |s| (s as f32 - 32768.0) / 32768.0,
                 tx,
+                recycle_rx,
                 muted,
                 input_level,
-                dropped_frames,
                 err_fn,
             )?,
             SampleFormat::I32 => build_stream::<i32>(
@@ -377,11 +342,11 @@ impl AudioCapture {
                 &config,
                 channels,
                 in_rate,
-                |s| s as f32 / i32::MAX as f32,
+                |s| (s as f64 / 2_147_483_648.0) as f32,
                 tx,
+                recycle_rx,
                 muted,
                 input_level,
-                dropped_frames,
                 err_fn,
             )?,
             SampleFormat::U8 => build_stream::<u8>(
@@ -391,9 +356,9 @@ impl AudioCapture {
                 in_rate,
                 |s| (s as f32 - 128.0) / 128.0,
                 tx,
+                recycle_rx,
                 muted,
                 input_level,
-                dropped_frames,
                 err_fn,
             )?,
             other => anyhow::bail!("unsupported microphone sample format: {other:?}"),
@@ -413,7 +378,6 @@ impl AudioCapture {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -421,9 +385,9 @@ fn build_stream<T>(
     in_rate: u32,
     to_f32: impl Fn(T) -> f32 + Send + 'static,
     tx: mpsc::Sender<Vec<f32>>,
+    recycle_rx: crossbeam_channel::Receiver<Vec<f32>>,
     muted: Arc<AtomicBool>,
     input_level: Arc<AtomicU32>,
-    dropped_frames: Arc<AtomicU64>,
     err_fn: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream>
 where
@@ -433,6 +397,7 @@ where
     let mut mono = Vec::with_capacity(2048);
     let mut resampled = Vec::with_capacity(1024);
     let mut smooth_level = 0.0f32;
+    let mut ch0_weight = 0.5f32;
 
     device
         .build_input_stream(
@@ -450,28 +415,29 @@ where
                     let mut ch0_sq = 0.0f64;
                     let mut ch1_sq = 0.0f64;
                     for frame in data.chunks(channels) {
-                        if frame.len() >= 2 {
-                            let s0 = to_f32(frame[0]) as f64;
-                            let s1 = to_f32(frame[1]) as f64;
+                        if let (Some(&f0), Some(&f1)) = (frame.first(), frame.get(1)) {
+                            let s0 = f64::from(to_f32(f0));
+                            let s1 = f64::from(to_f32(f1));
                             ch0_sq += s0 * s0;
                             ch1_sq += s1 * s1;
                         }
                     }
-                    if ch0_sq > ch1_sq * 4.0 && ch0_sq > 1e-8 {
-                        for frame in data.chunks(channels) {
-                            mono.push(to_f32(frame[0]));
-                        }
+                    let target_w = if ch0_sq > ch1_sq * 4.0 && ch0_sq > 1e-8 {
+                        1.0
                     } else if ch1_sq > ch0_sq * 4.0 && ch1_sq > 1e-8 {
-                        for frame in data.chunks(channels) {
-                            if frame.len() >= 2 {
-                                mono.push(to_f32(frame[1]));
-                            }
-                        }
+                        0.0
                     } else {
-                        for frame in data.chunks(channels) {
-                            let take = frame.len().min(2);
-                            let sum: f32 = frame[..take].iter().map(|&s| to_f32(s)).sum();
-                            mono.push(sum / take.max(1) as f32);
+                        0.5
+                    };
+                    // Exponentially smooth stereo channel balance so single-channel mics
+                    // never suffer instantaneous 3-6 dB gain clicks on speech onset.
+                    ch0_weight = ch0_weight * 0.85 + target_w * 0.15;
+                    let ch1_weight = 1.0 - ch0_weight;
+                    for frame in data.chunks(channels) {
+                        if let (Some(&f0), Some(&f1)) = (frame.first(), frame.get(1)) {
+                            mono.push(to_f32(f0) * ch0_weight + to_f32(f1) * ch1_weight);
+                        } else if let Some(&f0) = frame.first() {
+                            mono.push(to_f32(f0));
                         }
                     }
                 } else {
@@ -489,7 +455,13 @@ where
                 resampled.clear();
                 resampler.process(&mono, &mut resampled);
                 if !resampled.is_empty() {
-                    let _ = account_try_send(tx.try_send(resampled.clone()), &dropped_frames);
+                    if let Ok(mut buf) = recycle_rx.try_recv() {
+                        buf.clear();
+                        buf.extend_from_slice(&resampled);
+                        let _ = tx.try_send(buf);
+                    } else if tx.capacity() > 0 {
+                        let _ = tx.try_send(resampled.clone());
+                    }
                 }
             },
             err_fn,

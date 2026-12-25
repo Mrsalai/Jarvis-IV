@@ -165,12 +165,12 @@ pub struct LlmWizardView<'a> {
     pub provider: &'a str,
     pub model: &'a str,
     pub api_key: &'a str,
-    pub base_url: &'a str,
     pub show_api_key: bool,
     pub connected_model: Option<&'a str>,
     pub error: Option<&'a str>,
     pub fetched_models: &'a [String],
     pub fetching_models: bool,
+    pub boundary: crate::settings_io::ExecutionBoundary,
 }
 
 /// Renders the complete Setup Wizard view.
@@ -204,7 +204,7 @@ pub fn view_wizard<'a>(
         stepper = stepper.push(
             button(pill)
                 .on_press(Message::WizardGoTo(s))
-                .style(ghost_button)
+                .style(|_theme, _status| button::Style::default())
                 .padding(0),
         );
     }
@@ -358,15 +358,10 @@ fn view_welcome<'a>(
         .into()
     };
 
-    let is_local_provider = preset.id == "ollama"
-        && (llm.base_url.trim().is_empty()
-            || crate::settings_io::is_loopback_base_url(llm.base_url));
-    let boundary_label = if is_local_provider {
-        "LOCAL ONLY"
-    } else {
-        "CLOUD"
+    let (boundary_label, boundary_color) = match llm.boundary {
+        crate::settings_io::ExecutionBoundary::Local => ("LOCAL ONLY", GREEN_OK),
+        crate::settings_io::ExecutionBoundary::Cloud => ("CLOUD", AMBER),
     };
-    let boundary_color = if is_local_provider { GREEN_OK } else { AMBER };
 
     let mut llm_card = column![
         row![
@@ -579,18 +574,33 @@ fn view_models<'a>(
         row![
             column![
                 text("Whisper STT Model").size(12).color(TEXT_MUTED),
-                pick_list(WHISPER_MODELS, Some(selected_whisper), |repo| {
-                    Message::WhisperModelSelected(repo.to_owned())
-                })
-                .width(Length::Fill),
+                if transfer.active {
+                    Element::from(
+                        container(text(selected_whisper).size(13).color(TEXT_MUTED))
+                            .padding([8, 12])
+                            .width(Length::Fill)
+                            .style(elevated_style),
+                    )
+                } else {
+                    pick_list(WHISPER_MODELS, Some(selected_whisper), |repo| {
+                        Message::WhisperModelSelected(repo.to_owned())
+                    })
+                    .width(Length::Fill)
+                    .into()
+                },
             ]
             .spacing(6)
             .width(Length::Fill),
             Space::new().width(16),
             container(
-                checkbox(transfer.include_kokoro)
-                    .label("Include Kokoro British TTS fallback (~95 MB)")
-                    .on_toggle(Message::IncludeKokoroToggled),
+                if transfer.active {
+                    checkbox(transfer.include_kokoro)
+                        .label("Include Kokoro British TTS fallback (~95 MB)")
+                } else {
+                    checkbox(transfer.include_kokoro)
+                        .label("Include Kokoro British TTS fallback (~95 MB)")
+                        .on_toggle(Message::IncludeKokoroToggled)
+                },
             )
             .padding([18, 0]),
         ]
@@ -739,6 +749,22 @@ fn view_audio_voice<'a>(
                         0.10..=0.95,
                         config.voice.wake_word.jarvis_alias_threshold,
                         Message::AliasThresholdChanged,
+                    )
+                    .step(0.01_f32),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text(format!(
+                        "Goodbye Sensitivity: {:.2}",
+                        config.voice.wake_word.goodbye_threshold
+                    ))
+                    .size(13)
+                    .width(230),
+                    slider(
+                        0.45..=0.95,
+                        config.voice.wake_word.goodbye_threshold,
+                        Message::GoodbyeThresholdChanged,
                     )
                     .step(0.01_f32),
                 ]

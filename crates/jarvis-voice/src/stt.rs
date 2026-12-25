@@ -1,12 +1,3 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use crate::config::SttComputeDevice;
 use crate::ort_env::{ExecutionDevice, build_cpu_session, build_gpu_session};
 use anyhow::{Context, Result};
@@ -14,7 +5,6 @@ use anyhow::{Context, Result};
 #[derive(Debug, Clone, serde::Deserialize)]
 struct Config {
     num_mel_bins: usize,
-    #[allow(dead_code)]
     vocab_size: usize,
     #[serde(default)]
     suppress_tokens: Vec<u32>,
@@ -27,6 +17,7 @@ const NO_TIMESTAMPS_TOKEN: &str = "<|notimestamps|>";
 use ort::session::{Session, SessionInputValue};
 use ort::value::DynValue;
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,12 +34,23 @@ const ONNX_DECODER_FIXED_LEN: usize = 64;
 const MAX_PROMPT_TOKENS: usize = 64;
 const MAX_CONSECUTIVE_REPEAT: usize = 6;
 const BEGIN_SUPPRESS_SPACE_TOKEN: u32 = 220;
+/// OpenAI Whisper's temperature fallback ladder: retries a low-confidence decode at a
+/// slightly higher sampling temperature instead of returning a hallucination or repetition loop.
+const FALLBACK_TEMPERATURES: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
+const AVG_LOGPROB_THRESHOLD: f32 = -1.0;
+const NO_SPEECH_THRESHOLD: f32 = 0.6;
 
 fn build_decoder_prompt_tokens(tokenizer: &Tokenizer, prompt: &str) -> Vec<u32> {
     let Some(prev_token) = tokenizer.token_to_id("<|startofprev|>") else {
         return Vec::new();
     };
-    let Ok(encoding) = tokenizer.encode(prompt, false) else {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Whisper's tokenizer expects a leading space before initial-prompt text.
+    let Ok(encoding) = tokenizer.encode(format!(" {trimmed}"), false) else {
         return Vec::new();
     };
     let ids = encoding.get_ids();
@@ -96,16 +98,22 @@ pub fn build_mel_filters(n_mels: usize, n_fft: usize, sample_rate: f64) -> Vec<f
 
     let mut filters = vec![0.0f32; n_mels * n_freqs];
     for i in 0..n_mels {
-        let f_left = hz_pts[i];
-        let f_center = hz_pts[i + 1];
-        let f_right = hz_pts[i + 2];
+        let (Some(&f_left), Some(&f_center), Some(&f_right)) = (
+            hz_pts.get(i),
+            hz_pts.get(i + 1),
+            hz_pts.get(i + 2),
+        ) else {
+            continue;
+        };
         let norm = 2.0 / (f_right - f_left).max(1e-12);
 
         for (k, &f) in fft_freqs.iter().enumerate() {
             let lower = (f - f_left) / (f_center - f_left).max(1e-12);
             let upper = (f_right - f) / (f_right - f_center).max(1e-12);
             let weight = lower.min(upper).max(0.0) * norm;
-            filters[i * n_freqs + k] = weight as f32;
+            if let Some(slot) = filters.get_mut(i * n_freqs + k) {
+                *slot = weight as f32;
+            }
         }
     }
     filters
@@ -137,10 +145,15 @@ fn mel_to_hz_slaney(mel: f64) -> f64 {
 
 /// Common Whisper mishearings of "Jarvis" that should be normalized back to the name.
 const JARVIS_NAME_VARIANTS: &[&str] = &[
-    "travis", "traves", "trevis", "travys", "travas", "jervis", "jervas", "jervys",
+    "traves", "trevis", "travys", "travas", "jervis", "jervas", "jervys",
     "jarvas", "jarves", "jarvis", "jarvus", "jarvys", "jarvix", "jarbis", "jarbys",
-    "harvis", "garvis", "charvis", "chavis", "javis",
+    "jablis", "jables", "jabvis", "jarvish", "harvis", "garvis", "charvis",
+    "chavis", "javis", "jarviss",
 ];
+/// Mishearings that are only normalized to "Jarvis" in vocative positions (start of the
+/// utterance or immediately after a greeting/closing word), so ordinary mentions of these
+/// common words are preserved.
+const JARVIS_VOCATIVE_VARIANTS: &[&str] = &["channels", "channel", "java", "james", "jams"];
 const GREETING_WORDS: &[&str] = &[
     "hey", "ok", "okay", "hi", "hello", "yo", "thanks", "thank", "please", "morning",
     "evening", "good", "goodbye", "bye", "goodnight", "night", "later",
@@ -174,10 +187,12 @@ pub fn normalize_jarvis_transcript(text: &str) -> String {
     let mut replacements: Vec<(usize, usize)> = Vec::new();
     for (index, (start, end, lower)) in words.iter().enumerate() {
         let mut replace = JARVIS_NAME_VARIANTS.contains(&lower.as_str());
-        if matches!(lower.as_str(), "channels" | "channel") {
+        if JARVIS_VOCATIVE_VARIANTS.contains(&lower.as_str()) {
             let leading = index == 0;
             let after_greeting = index > 0
-                && GREETING_WORDS.contains(&words[index - 1].2.as_str());
+                && words
+                    .get(index - 1)
+                    .is_some_and(|prev| GREETING_WORDS.contains(&prev.2.as_str()));
             replace = leading || after_greeting;
         }
         if replace {
@@ -222,24 +237,31 @@ pub fn clean_transcript(raw: &str) -> String {
     normalize_jarvis_transcript(&collapsed)
 }
 
-/// Removes DC offset and sub-bass rumble, gates pure silence (returning `None` so Whisper
-/// never hallucinates `"you"` on dead air), normalizes active-speech RMS with a soft-knee
-/// limiter, and prepends a short silence pad so Whisper's first STFT frame never clips.
+/// Removes DC offset, gates pure silence (returning `None` so Whisper never hallucinates
+/// `"you"` on dead air), linearly normalizes active-speech RMS toward Whisper's training
+/// loudness with a peak-safe headroom cap (no waveshaping/limiter distortion), and prepends
+/// a short silence pad so Whisper's first STFT frame never clips.
 fn condition_audio_for_whisper(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     if pcm_16k.len() < 1600 {
         return None;
     }
-    const ALPHA: f32 = 0.97;
-    const LEAD_PAD: usize = 1_600; // 100 ms leading silence
-    // Initialize prev_x with the first sample so a mic DC offset never creates a turn-on spike.
-    let mut prev_x = if pcm_16k[0].is_finite() {
-        pcm_16k[0]
+    // ~13 Hz single-pole DC blocker: capture already removes sub-bass rumble, so keep the
+    // voice fundamental (80-120 Hz) intact here instead of stacking a second ~70 Hz cut.
+    const ALPHA: f32 = 0.995;
+    let lead_pad = if pcm_16k.len() >= MAX_AUDIO_SAMPLES {
+        0
     } else {
-        0.0
+        1_600 // 100 ms leading silence
     };
+    // Initialize prev_x with the first sample so a mic DC offset never creates a turn-on spike.
+    let mut prev_x = pcm_16k
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     let mut prev_y = 0.0f32;
-    let mut out = Vec::with_capacity(LEAD_PAD + pcm_16k.len());
-    out.resize(LEAD_PAD, 0.0);
+    let mut out = Vec::with_capacity(lead_pad + pcm_16k.len());
+    out.resize(lead_pad, 0.0);
     let mut sum_sq = 0.0f64;
     let mut active_sq = 0.0f64;
     let mut active_count = 0usize;
@@ -271,58 +293,157 @@ fn condition_audio_for_whisper(pcm_16k: &[f32]) -> Option<Vec<f32>> {
         rms
     };
     const TARGET_RMS: f32 = 0.09;
-    let gain = (TARGET_RMS / active_rms.max(1e-4)).clamp(1.0, 8.0);
-    for s in &mut out[LEAD_PAD..] {
-        let v = *s * gain;
-        let a = v.abs();
-        *s = if a <= 0.85 {
-            v
-        } else {
-            v.signum() * (0.85 + 0.14 * ((a - 0.85) / 0.14).tanh())
-        };
+    const MAX_PEAK: f32 = 0.98;
+    let mut gain = (TARGET_RMS / active_rms.max(1e-4)).clamp(0.5, 8.0);
+    if peak > 0.0 && peak * gain > MAX_PEAK {
+        gain = MAX_PEAK / peak;
+    }
+    if gain.is_finite() && (gain - 1.0).abs() > 0.01
+        && let Some(tail) = out.get_mut(lead_pad..)
+    {
+        for s in tail {
+            *s *= gain;
+        }
     }
     Some(out)
 }
 
-struct WhisperDftTable {
-    cos: Vec<f32>, // [N_FREQS * N_FFT]
-    sin: Vec<f32>, // [N_FREQS * N_FFT]
+struct WhisperFftTable {
+    hann: [f32; N_FFT],
+    twiddle_25: [[(f32, f32); 25]; 25], // W_25^(n1 * k1)
+    twiddle_16: [[(f32, f32); 16]; 16], // W_16^(n2 * k2)
+    twiddle_400: [[(f32, f32); 25]; 16], // W_400^(n2 * k1)
 }
 
-fn dft_table() -> &'static WhisperDftTable {
-    static TABLE: OnceLock<WhisperDftTable> = OnceLock::new();
+fn fft_table() -> &'static WhisperFftTable {
+    static TABLE: OnceLock<WhisperFftTable> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let mut hann = [0.0f64; N_FFT];
+        let mut hann = [0.0f32; N_FFT];
         for (n, slot) in hann.iter_mut().enumerate() {
-            *slot = 0.5 * (1.0 - (std::f64::consts::TAU * n as f64 / N_FFT as f64).cos());
+            *slot = (0.5 * (1.0 - (std::f64::consts::TAU * n as f64 / N_FFT as f64).cos())) as f32;
         }
-        let mut cos = Vec::with_capacity(N_FREQS * N_FFT);
-        let mut sin = Vec::with_capacity(N_FREQS * N_FFT);
-        for k in 0..N_FREQS {
-            let freq = std::f64::consts::TAU * k as f64 / N_FFT as f64;
-            for (n, &w) in hann.iter().enumerate() {
-                let angle = freq * n as f64;
-                cos.push((w * angle.cos()) as f32);
-                sin.push((-w * angle.sin()) as f32);
+        let mut twiddle_25 = [[(0.0f32, 0.0f32); 25]; 25];
+        for (k1, row) in twiddle_25.iter_mut().enumerate() {
+            for (n1, cell) in row.iter_mut().enumerate() {
+                let angle = -std::f64::consts::TAU * ((n1 * k1) % 25) as f64 / 25.0;
+                *cell = (angle.cos() as f32, angle.sin() as f32);
             }
         }
-        WhisperDftTable { cos, sin }
+        let mut twiddle_16 = [[(0.0f32, 0.0f32); 16]; 16];
+        for (k2, row) in twiddle_16.iter_mut().enumerate() {
+            for (n2, cell) in row.iter_mut().enumerate() {
+                let angle = -std::f64::consts::TAU * ((n2 * k2) % 16) as f64 / 16.0;
+                *cell = (angle.cos() as f32, angle.sin() as f32);
+            }
+        }
+        let mut twiddle_400 = [[(0.0f32, 0.0f32); 25]; 16];
+        for (n2, row) in twiddle_400.iter_mut().enumerate() {
+            for (k1, cell) in row.iter_mut().enumerate() {
+                let angle = -std::f64::consts::TAU * (n2 * k1) as f64 / 400.0;
+                *cell = (angle.cos() as f32, angle.sin() as f32);
+            }
+        }
+        WhisperFftTable {
+            hann,
+            twiddle_25,
+            twiddle_16,
+            twiddle_400,
+        }
     })
+}
+
+/// Computes the first `N_FREQS` (201) power spectrum bins of a real `N_FFT` (400)-point
+/// windowed signal via mixed-radix `16 x 25` Cooley-Tukey decomposition (~15x fewer ops
+/// than naive DFT).
+pub(crate) fn whisper_rfft_power(frame: &[f32; N_FFT], power_out: &mut [f32; N_FREQS]) {
+    let tbl = fft_table();
+    // Step 1: 16 independent 25-point real-input DFTs:
+    // z[n2][k1] = sum_{n1=0}^{24} x[16*n1 + n2] * W_25^(n1*k1) * W_400^(n2*k1)
+    let mut inter_re = [[0.0f32; 16]; 25];
+    let mut inter_im = [[0.0f32; 16]; 25];
+    for n2 in 0..16 {
+        let mut col = [0.0f32; 25];
+        for (n1, slot) in col.iter_mut().enumerate() {
+            if let Some(&x) = frame.get(16 * n1 + n2) {
+                *slot = x;
+            }
+        }
+        let Some(tw_400_row) = tbl.twiddle_400.get(n2) else {
+            continue;
+        };
+        for k1 in 0..25 {
+            let Some(tw_25_row) = tbl.twiddle_25.get(k1) else {
+                continue;
+            };
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for n1 in 0..25 {
+                if let (Some(&x), Some(&(c, s))) = (col.get(n1), tw_25_row.get(n1)) {
+                    re += x * c;
+                    im += x * s;
+                }
+            }
+            if let (Some(&(tr, ti)), Some(dst_r), Some(dst_i)) = (
+                tw_400_row.get(k1),
+                inter_re.get_mut(k1).and_then(|r| r.get_mut(n2)),
+                inter_im.get_mut(k1).and_then(|r| r.get_mut(n2)),
+            ) {
+                *dst_r = re * tr - im * ti;
+                *dst_i = re * ti + im * tr;
+            }
+        }
+    }
+    // Step 2: 25 independent 16-point DFTs across n2, emitting only k = 25*k2 + k1 < 201.
+    for k1 in 0..25 {
+        let (Some(in_re), Some(in_im)) = (inter_re.get(k1), inter_im.get(k1)) else {
+            continue;
+        };
+        for k2 in 0..9 {
+            let k = 25 * k2 + k1;
+            if k >= N_FREQS {
+                break;
+            }
+            let Some(tw_16_row) = tbl.twiddle_16.get(k2) else {
+                continue;
+            };
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for n2 in 0..16 {
+                if let (Some(&xr), Some(&xi), Some(&(c, s))) =
+                    (in_re.get(n2), in_im.get(n2), tw_16_row.get(n2))
+                {
+                    re += xr * c - xi * s;
+                    im += xr * s + xi * c;
+                }
+            }
+            if let Some(slot) = power_out.get_mut(k) {
+                *slot = re * re + im * im;
+            }
+        }
+    }
 }
 
 /// Computes OpenAI Whisper's exact 30s `[n_mels, ENCODER_FRAMES]` log-mel spectrogram:
 /// reflect-padded `center=True` STFT (`N_FFT=400`, `HOP=160`, periodic Hann window, un-doubled
 /// `|X[k]|^2`), clamping to `max - 8.0` and scaling `(v + 4.0) / 4.0`.
-fn compute_whisper_log_mel(n_mels: usize, pcm_16k: &[f32], mel_filters: &[f32]) -> Vec<f32> {
+fn compute_whisper_log_mel_into(
+    n_mels: usize,
+    pcm_16k: &[f32],
+    mel_filters: &[f32],
+    log_spec: &mut Vec<f32>,
+) {
     const PAD: usize = N_FFT / 2;
     let copy_len = pcm_16k.len().min(MAX_AUDIO_SAMPLES);
     let active_frames = ((copy_len + PAD) / HOP_LENGTH + 2).min(ENCODER_FRAMES);
-    let tbl = dft_table();
+    let tbl = fft_table();
 
-    let mut log_spec = vec![-10.0f32; n_mels * ENCODER_FRAMES];
+    // Active entries hold linear mel power until the denoise pass; inactive frames stay at
+    // the -10 floor so padding never contributes to the noise estimate.
+    let total_len = n_mels * ENCODER_FRAMES;
+    log_spec.clear();
+    log_spec.resize(total_len, -10.0f32);
     let mut frame_buf = [0.0f32; N_FFT];
     let mut power = [0.0f32; N_FREQS];
-    let mut mmax = -10.0f32;
 
     for frame_idx in 0..active_frames {
         let base = frame_idx * HOP_LENGTH;
@@ -336,109 +457,464 @@ fn compute_whisper_log_mel(n_mels: usize, pcm_16k: &[f32], mel_filters: &[f32]) 
                 let over = padded_idx - (PAD + MAX_AUDIO_SAMPLES);
                 MAX_AUDIO_SAMPLES - 2 - over
             };
-            *dst = if src < copy_len { pcm_16k[src] } else { 0.0 };
+            let w = tbl.hann.get(n).copied().unwrap_or(0.0);
+            *dst = if src < copy_len {
+                pcm_16k.get(src).copied().unwrap_or(0.0) * w
+            } else {
+                0.0
+            };
         }
 
-        for (k, p_slot) in power.iter_mut().enumerate() {
-            let row = k * N_FFT;
-            let c_row = &tbl.cos[row..row + N_FFT];
-            let s_row = &tbl.sin[row..row + N_FFT];
-            let mut re = 0.0f32;
-            let mut im = 0.0f32;
-            for i in 0..N_FFT {
-                let x = frame_buf[i];
-                re += x * c_row[i];
-                im += x * s_row[i];
-            }
-            *p_slot = re * re + im * im;
-        }
+        whisper_rfft_power(&frame_buf, &mut power);
 
         for m in 0..n_mels {
-            let f_row = &mel_filters[m * N_FREQS..(m + 1) * N_FREQS];
+            let Some(f_row) = mel_filters.get(m * N_FREQS..(m + 1) * N_FREQS) else {
+                continue;
+            };
             let mut sum = 0.0f32;
-            for k in 0..N_FREQS {
-                sum += f_row[k] * power[k];
+            for (&fw, &p) in f_row.iter().zip(power.iter()) {
+                if fw != 0.0 {
+                    sum += fw * p;
+                }
             }
-            let val = sum.max(1e-10).log10();
-            log_spec[m * ENCODER_FRAMES + frame_idx] = val;
-            if val > mmax {
-                mmax = val;
+            if let Some(slot) = log_spec.get_mut(m * ENCODER_FRAMES + frame_idx) {
+                *slot = sum.max(1e-10);
+            }
+        }
+    }
+
+    // Stationary background-noise reduction: estimate the noise spectrum from the quietest
+    // ~2% of *non-digital-silence* frames so synthetic zero `lead_pad` frames never collapse
+    // the noise floor to 1e-10.
+    let silence_floor = n_mels as f32 * 1e-9;
+    let mut frame_energy = vec![0.0f32; active_frames];
+    let mut non_silent_energies = Vec::with_capacity(active_frames);
+    for (frame_idx, energy) in frame_energy.iter_mut().enumerate() {
+        let mut sum = 0.0f64;
+        for m in 0..n_mels {
+            sum += f64::from(
+                log_spec
+                    .get(m * ENCODER_FRAMES + frame_idx)
+                    .copied()
+                    .unwrap_or(1e-10),
+            );
+        }
+        let e = sum as f32;
+        *energy = e;
+        if e > silence_floor {
+            non_silent_energies.push(e);
+        }
+    }
+    let quiet_threshold = if !non_silent_energies.is_empty() {
+        let quiet_count = ((non_silent_energies.len() * 2).div_ceil(100))
+            .clamp(4, 64)
+            .min(non_silent_energies.len());
+        non_silent_energies.sort_unstable_by(f32::total_cmp);
+        non_silent_energies
+            .get(quiet_count.saturating_sub(1))
+            .copied()
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let mut noise_power = vec![0.0f64; n_mels];
+    let mut quiet_frames = 0usize;
+    for (frame_idx, &energy) in frame_energy.iter().enumerate() {
+        if energy > silence_floor && energy <= quiet_threshold {
+            quiet_frames += 1;
+            for (m, noise_slot) in noise_power.iter_mut().enumerate() {
+                *noise_slot += f64::from(
+                    log_spec
+                        .get(m * ENCODER_FRAMES + frame_idx)
+                        .copied()
+                        .unwrap_or(1e-10),
+                );
+            }
+        }
+    }
+    if quiet_frames > 0 {
+        for slot in &mut noise_power {
+            *slot /= quiet_frames as f64;
+        }
+    }
+
+    let mut mmax = -10.0f32;
+    for (m, &noise_avg) in noise_power.iter().enumerate() {
+        let noise = (noise_avg as f32).max(1e-10);
+        let floor = (noise * 0.1).max(1e-10);
+        for frame_idx in 0..active_frames {
+            let idx = m * ENCODER_FRAMES + frame_idx;
+            if let Some(slot) = log_spec.get_mut(idx) {
+                let raw = *slot;
+                let cleaned = (raw - noise).max(floor).max(1e-10);
+                let val = cleaned.log10();
+                *slot = val;
+                if val > mmax {
+                    mmax = val;
+                }
             }
         }
     }
 
     let floor = mmax - 8.0;
-    for v in &mut log_spec {
+    for v in log_spec.iter_mut() {
         *v = (v.max(floor) + 4.0) * 0.25;
     }
+}
+
+pub(crate) fn compute_whisper_log_mel(
+    n_mels: usize,
+    pcm_16k: &[f32],
+    mel_filters: &[f32],
+) -> Vec<f32> {
+    let mut log_spec = Vec::with_capacity(n_mels * ENCODER_FRAMES);
+    compute_whisper_log_mel_into(n_mels, pcm_16k, mel_filters, &mut log_spec);
     log_spec
 }
 
-fn has_short_ngram_repeat(generated: &[u32]) -> bool {
+fn has_short_ngram_repeat_period(generated: &[u32]) -> Option<usize> {
     let n = generated.len();
     for period in 2..=6 {
         if n >= period * 3
-            && generated[n - period..] == generated[n - 2 * period..n - period]
-            && generated[n - 2 * period..n - period] == generated[n - 3 * period..n - 2 * period]
+            && let (Some(a), Some(b), Some(c)) = (
+                generated.get(n - period..),
+                generated.get(n - 2 * period..n - period),
+                generated.get(n - 3 * period..n - 2 * period),
+            )
+            && a == b
+            && b == c
         {
-            return true;
+            return Some(period);
         }
     }
-    false
+    None
 }
 
+fn has_short_ngram_repeat(generated: &[u32]) -> bool {
+    has_short_ngram_repeat_period(generated).is_some()
+}
 
-/// Selects the next Whisper token from logits, respecting the suppression mask and
-/// the first-step leading-space suppression used by Whisper decoders.
-fn select_best_token(
+/// Drops repeated trailing n-gram copies so a failed decode can never emit
+/// "phrase phrase phrase" even when every temperature retry stays repetitive.
+pub(crate) fn trim_repeated_tail(generated: &mut Vec<u32>) {
+    if let Some(period) = has_short_ngram_repeat_period(generated) {
+        let n = generated.len();
+        let keep = n.saturating_sub(period * 2).max(period);
+        generated.truncate(keep);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenPick {
+    token: u32,
+    logprob: f32,
+}
+
+/// Small deterministic PRNG used only for temperature-fallback sampling so repeated
+/// transcriptions of the same clip behave predictably.
+struct DecodeRng {
+    state: u64,
+}
+
+impl DecodeRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+}
+
+fn decode_rng_from_prompt(prompt: &[i64]) -> DecodeRng {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &tok in prompt {
+        hash ^= tok as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    DecodeRng::new(hash)
+}
+
+fn token_probability(logits: &[f32], token: usize) -> f32 {
+    if token >= logits.len() {
+        return 0.0;
+    }
+    let max_logit = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return 0.0;
+    }
+    let sum: f64 = logits
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|&v| ((v - max_logit) as f64).exp())
+        .sum();
+    let Some(&tok_logit) = logits.get(token) else {
+        return 0.0;
+    };
+    if sum <= 0.0 || !tok_logit.is_finite() {
+        return 0.0;
+    }
+    (((tok_logit - max_logit) as f64).exp() / sum) as f32
+}
+
+fn is_suppressed(idx: usize, suppress_mask: &[bool], suppress_blank: bool, eot_token: u32) -> bool {
+    if suppress_mask.get(idx).copied().unwrap_or(false) {
+        return true;
+    }
+    suppress_blank && (idx as u32 == eot_token || idx as u32 == BEGIN_SUPPRESS_SPACE_TOKEN)
+}
+
+/// Selects the next Whisper token from logits, respecting the suppression mask and the
+/// first-step blank suppression used by Whisper decoders. Returns the token together with
+/// its log-probability so the caller can detect low-confidence decodes.
+fn choose_token(
     logits: &[f32],
     eot_token: u32,
     suppress_mask: &[bool],
-    skip_leading_space: bool,
-) -> u32 {
-    let mut best_token = eot_token;
-    let mut best_val = f32::NEG_INFINITY;
+    suppress_blank: bool,
+    temperature: f32,
+    rng: &mut DecodeRng,
+) -> TokenPick {
+    let mut max_logit = f32::NEG_INFINITY;
+    let mut argmax_token = eot_token;
+    let mut argmax_logit = f32::NEG_INFINITY;
     for (idx, &val) in logits.iter().enumerate() {
-        if suppress_mask.get(idx).copied().unwrap_or(false) {
+        if !val.is_finite() || is_suppressed(idx, suppress_mask, suppress_blank, eot_token) {
             continue;
         }
-        if skip_leading_space && idx as u32 == BEGIN_SUPPRESS_SPACE_TOKEN {
-            continue;
+        if val > max_logit {
+            max_logit = val;
         }
-        if val > best_val {
-            best_val = val;
-            best_token = idx as u32;
+        if val > argmax_logit {
+            argmax_logit = val;
+            argmax_token = idx as u32;
         }
     }
-    best_token
+    if !max_logit.is_finite() {
+        return TokenPick {
+            token: eot_token,
+            logprob: 0.0,
+        };
+    }
+    let use_sampling = temperature.is_finite() && temperature > 0.0;
+    let temp = temperature as f64;
+    let mut sum_exp_raw = 0.0f64;
+    let mut sum_exp_temp = 0.0f64;
+    for (idx, &val) in logits.iter().enumerate() {
+        if !val.is_finite() || is_suppressed(idx, suppress_mask, suppress_blank, eot_token) {
+            continue;
+        }
+        let shifted = (val - max_logit) as f64;
+        let weight = shifted.exp();
+        sum_exp_raw += weight;
+        if use_sampling {
+            sum_exp_temp += (shifted / temp).exp();
+        }
+    }
+    if sum_exp_raw <= 0.0 {
+        return TokenPick {
+            token: eot_token,
+            logprob: 0.0,
+        };
+    }
+    let log_norm_raw = sum_exp_raw.ln();
+    if !use_sampling || sum_exp_temp <= 0.0 {
+        let logprob = ((argmax_logit - max_logit) as f64 - log_norm_raw) as f32;
+        return TokenPick {
+            token: argmax_token,
+            logprob,
+        };
+    }
+    let target = rng.next_f32() as f64 * sum_exp_temp;
+    let mut acc = 0.0f64;
+    let mut chosen = argmax_token;
+    let mut chosen_logit = argmax_logit;
+    for (idx, &val) in logits.iter().enumerate() {
+        if !val.is_finite() || is_suppressed(idx, suppress_mask, suppress_blank, eot_token) {
+            continue;
+        }
+        acc += (((val - max_logit) as f64) / temp).exp();
+        if acc >= target {
+            chosen = idx as u32;
+            chosen_logit = val;
+            break;
+        }
+    }
+    // Use the unscaled log-softmax score so higher/lower sampling temperatures do not
+    // distort AVG_LOGPROB_THRESHOLD fallback decisions.
+    let chosen_logprob = ((chosen_logit - max_logit) as f64 - log_norm_raw) as f32;
+    TokenPick {
+        token: chosen,
+        logprob: chosen_logprob,
+    }
+}
+
+/// Gzip compression ratio of decoded text; Whisper uses this to catch repetition loops.
+pub(crate) fn compression_ratio(text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let bytes = text.as_bytes();
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(bytes.len() / 2 + 32),
+        flate2::Compression::default(),
+    );
+    if encoder.write_all(bytes).is_err() {
+        return 1.0;
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return 1.0;
+    };
+    bytes.len() as f32 / compressed.len().max(1) as f32
+}
+
+struct GenerationState {
+    tokens: Vec<u32>,
+    sum_logprob: f64,
+    logprob_count: usize,
+    repeat_count: usize,
+    last_tok: Option<u32>,
+    hit_repeat: bool,
+}
+
+impl GenerationState {
+    fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            sum_logprob: 0.0,
+            logprob_count: 0,
+            repeat_count: 0,
+            last_tok: None,
+            hit_repeat: false,
+        }
+    }
+
+    /// Records one selected token and returns `true` when decoding should stop.
+    fn record(&mut self, pick: TokenPick, eot_token: u32) -> bool {
+        self.sum_logprob += pick.logprob as f64;
+        self.logprob_count += 1;
+        if pick.token == eot_token {
+            return true;
+        }
+        if self.last_tok == Some(pick.token) {
+            self.repeat_count += 1;
+            if self.repeat_count >= MAX_CONSECUTIVE_REPEAT {
+                while self.tokens.last() == Some(&pick.token) {
+                    self.tokens.pop();
+                }
+                self.tokens.push(pick.token);
+                self.hit_repeat = true;
+                return true;
+            }
+        } else {
+            self.last_tok = Some(pick.token);
+            self.repeat_count = 0;
+        }
+        self.tokens.push(pick.token);
+        if has_short_ngram_repeat(&self.tokens) {
+            trim_repeated_tail(&mut self.tokens);
+            self.hit_repeat = true;
+            return true;
+        }
+        false
+    }
+
+    fn into_attempt(self, no_speech_prob: f32) -> DecodeAttempt {
+        let avg_logprob = if self.logprob_count > 0 {
+            (self.sum_logprob / self.logprob_count as f64) as f32
+        } else {
+            0.0
+        };
+        DecodeAttempt {
+            tokens: self.tokens,
+            avg_logprob,
+            no_speech_prob,
+            hit_repeat: self.hit_repeat,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DecodeAttempt {
+    tokens: Vec<u32>,
+    avg_logprob: f32,
+    no_speech_prob: f32,
+    hit_repeat: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DecodeOutcome {
+    tokens: Vec<u32>,
+    temperature: f32,
+    avg_logprob: f32,
+    compression_ratio: f32,
+    no_speech_prob: f32,
+}
+
+impl DecodeOutcome {
+    fn empty(temperature: f32) -> Self {
+        Self {
+            tokens: Vec::new(),
+            temperature,
+            avg_logprob: 0.0,
+            compression_ratio: 0.0,
+            no_speech_prob: 0.0,
+        }
+    }
 }
 
 /// Legacy full-sequence decoder loop: feeds all prompt + generated tokens each step.
-fn decode_full_onnx(
+/// Used when the KV-cache decoder model is unavailable; still tracks confidence so the
+/// temperature fallback ladder can retry poor decodes.
+#[allow(clippy::too_many_arguments)]
+fn decode_full_attempt(
     decoder: &mut Session,
-    enc_tensor: &ort::value::Tensor<f32>,
+    enc_tensor: &ort::value::DynValue,
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    temperature: f32,
+    rng: &mut DecodeRng,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<u32>> {
+) -> Result<Option<DecodeAttempt>> {
+    if prompt.is_empty() {
+        anyhow::bail!("Whisper ONNX decoder prompt cannot be empty");
+    }
     let mut tokens = prompt.to_vec();
-    let mut generated: Vec<u32> = Vec::new();
-    let mut repeat_count = 0usize;
-    let mut last_tok: Option<u32> = None;
     let pad_token = eot_token as i64;
     let mut fixed_len = ONNX_DECODER_FIXED_LEN.max(tokens.len() + 16).next_power_of_two();
     let mut padded_ids = vec![pad_token; fixed_len];
+    let mut state = GenerationState::new();
+    let mut no_speech_prob = 0.0f32;
     for step in 0..MAX_DECODE_TOKENS {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            break;
+            return Ok(None);
         }
         let real_len = tokens.len();
         if real_len > fixed_len {
             fixed_len = (real_len + 16).next_power_of_two();
             padded_ids.resize(fixed_len, pad_token);
         }
-        padded_ids[..real_len].copy_from_slice(&tokens);
+        if let Some(dst) = padded_ids.get_mut(..real_len) {
+            dst.copy_from_slice(&tokens);
+        }
         let ids_tensor = ort::value::TensorRef::from_array_view((
             [1usize, fixed_len],
             padded_ids.as_slice(),
@@ -450,46 +926,62 @@ fn decode_full_onnx(
                 "encoder_hidden_states" => enc_tensor
             ])
             .map_err(|e| anyhow::anyhow!("Whisper ONNX decoder inference failed: {e}"))?;
-        let (logits_shape, logits_data) = dec_outputs[0]
+        let dec_out0 = dec_outputs
+            .values()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Whisper ONNX decoder returned no logits"))?;
+        let (logits_shape, logits_data) = dec_out0
             .try_extract_tensor::<f32>()
             .map_err(|e| anyhow::anyhow!("failed to extract decoder logits: {e}"))?;
         let vocab_size = *logits_shape.last().unwrap_or(&0) as usize;
-        let position_offset = (real_len - 1).saturating_mul(vocab_size);
-        if vocab_size == 0 || logits_data.len() < position_offset + vocab_size {
+        let position_offset = real_len.saturating_sub(1).saturating_mul(vocab_size);
+        let Some(pos_slice) = logits_data.get(position_offset..position_offset + vocab_size) else {
+            break;
+        };
+        if vocab_size == 0 {
             break;
         }
-        let last_logits = &logits_data[position_offset..position_offset + vocab_size];
-        let best_token = select_best_token(last_logits, eot_token, suppress_mask, step == 0);
-        if best_token == eot_token {
-            break;
-        }
-        if last_tok == Some(best_token) {
-            repeat_count += 1;
-            if repeat_count >= MAX_CONSECUTIVE_REPEAT {
-                break;
+        if step == 0
+            && let Some(tok) = no_speech_token
+            && (tok as usize) < vocab_size
+            && sot_index < real_len
+        {
+            let sot_offset = sot_index * vocab_size;
+            if let Some(sot_slice) = logits_data.get(sot_offset..sot_offset + vocab_size) {
+                no_speech_prob = token_probability(sot_slice, tok as usize);
             }
-        } else {
-            last_tok = Some(best_token);
-            repeat_count = 0;
         }
-        tokens.push(best_token as i64);
-        generated.push(best_token);
-        if has_short_ngram_repeat(&generated) {
+        let pick = choose_token(
+            pos_slice,
+            eot_token,
+            suppress_mask,
+            step == 0,
+            temperature,
+            rng,
+        );
+        if state.record(pick, eot_token) {
             break;
         }
+        tokens.push(pick.token as i64);
     }
-    Ok(generated)
+    Ok(Some(state.into_attempt(no_speech_prob)))
 }
 
 /// Prefills the decoder once with the prompt, selects the first token directly from the
-/// borrowed logits slice (avoiding a 207 KB copy), and captures the present KV-cache tensors.
+/// borrowed logits slice (avoiding a 207 KB copy), captures the present KV-cache tensors,
+/// and measures no-speech probability at the SOT position.
+#[allow(clippy::too_many_arguments)]
 fn prefill_decoder_kv(
     decoder: &mut Session,
-    enc_tensor: &ort::value::Tensor<f32>,
+    enc_tensor: &ort::value::DynValue,
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
-) -> Result<(u32, HashMap<String, DynValue>)> {
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    temperature: f32,
+    rng: &mut DecodeRng,
+) -> Result<(TokenPick, f32, HashMap<String, DynValue>)> {
     if prompt.is_empty() {
         anyhow::bail!("Whisper ONNX prefill requires at least one token");
     }
@@ -506,7 +998,8 @@ fn prefill_decoder_kv(
         ])
         .map_err(|e| anyhow::anyhow!("Whisper ONNX prefill failed: {e}"))?;
     let mut kv: HashMap<String, DynValue> = HashMap::new();
-    let mut first_token: Option<u32> = None;
+    let mut first_pick: Option<TokenPick> = None;
+    let mut no_speech_prob = 0.0f32;
     for (name, value) in outputs {
         if name == "logits" {
             let (shape, data) = value
@@ -520,35 +1013,52 @@ fn prefill_decoder_kv(
             if vocab_size == 0 || data.len() < prompt_len.saturating_mul(vocab_size) {
                 anyhow::bail!("Whisper ONNX prefill returned truncated logits");
             }
-            let start = (prompt_len - 1) * vocab_size;
-            first_token = Some(select_best_token(
-                &data[start..start + vocab_size],
+            if let Some(tok) = no_speech_token
+                && (tok as usize) < vocab_size
+                && sot_index < prompt_len
+            {
+                let sot_offset = sot_index * vocab_size;
+                if let Some(sot_slice) = data.get(sot_offset..sot_offset + vocab_size) {
+                    no_speech_prob = token_probability(sot_slice, tok as usize);
+                }
+            }
+            let start = prompt_len.saturating_sub(1) * vocab_size;
+            let Some(start_slice) = data.get(start..start + vocab_size) else {
+                anyhow::bail!("Whisper ONNX prefill returned truncated logits");
+            };
+            first_pick = Some(choose_token(
+                start_slice,
                 eot_token,
                 suppress_mask,
                 true,
+                temperature,
+                rng,
             ));
         } else if let Some(rest) = name.strip_prefix("present.") {
             kv.insert(format!("past_key_values.{rest}"), value);
         }
     }
-    let Some(first_token) = first_token else {
+    let Some(first_pick) = first_pick else {
         anyhow::bail!("Whisper ONNX prefill returned no logits");
     };
     if kv.is_empty() {
         anyhow::bail!("Whisper ONNX prefill returned no KV cache");
     }
-    Ok((first_token, kv))
+    Ok((first_pick, no_speech_prob, kv))
 }
 
 /// Runs one token through the decoder-with-past model, updating the KV cache and
-/// returning the next argmax token directly without copying the logits tensor.
+/// returning the next token together with its log-probability without copying logits.
+#[allow(clippy::too_many_arguments)]
 fn decoder_step_with_past(
     past_session: &mut Session,
     kv: &mut HashMap<String, DynValue>,
     token: u32,
     eot_token: u32,
     suppress_mask: &[bool],
-) -> Result<u32> {
+    temperature: f32,
+    rng: &mut DecodeRng,
+) -> Result<TokenPick> {
     let only = [token as i64];
     let ids_tensor =
         ort::value::TensorRef::from_array_view(([1usize, 1], only.as_slice()))
@@ -564,85 +1074,234 @@ fn decoder_step_with_past(
     let outputs = past_session
         .run(inputs)
         .map_err(|e| anyhow::anyhow!("Whisper ONNX cached decoder run failed: {e}"))?;
-    let mut next_kv: HashMap<String, DynValue> = HashMap::with_capacity(kv.len());
-    for (name, value) in kv.drain() {
-        if name.contains(".encoder.") {
-            next_kv.insert(name, value);
-        }
-    }
-    let mut next_token: Option<u32> = None;
+    let mut next_pick: Option<TokenPick> = None;
+    let mut updates: Vec<(String, DynValue)> = Vec::with_capacity(outputs.len());
     for (name, value) in outputs {
         if name == "logits" {
             let (shape, data) = value
                 .try_extract_tensor::<f32>()
                 .map_err(|e| anyhow::anyhow!("failed to extract cached logits: {e}"))?;
             let vocab_size = shape.last().copied().unwrap_or(0).max(0) as usize;
-            if vocab_size == 0 || data.len() < vocab_size {
+            let Some(start_slice) = (vocab_size > 0 && data.len() >= vocab_size)
+                .then(|| data.get(data.len() - vocab_size..))
+                .flatten()
+            else {
                 anyhow::bail!("Whisper ONNX cached decoder returned truncated logits");
-            }
-            let start = data.len() - vocab_size;
-            next_token = Some(select_best_token(
-                &data[start..],
+            };
+            next_pick = Some(choose_token(
+                start_slice,
                 eot_token,
                 suppress_mask,
                 false,
+                temperature,
+                rng,
             ));
         } else if let Some(rest) = name.strip_prefix("present.") {
-            next_kv.insert(format!("past_key_values.{rest}"), value);
+            updates.push((format!("past_key_values.{rest}"), value));
         }
     }
-    let Some(next_token) = next_token else {
+    let Some(next_pick) = next_pick else {
         anyhow::bail!("Whisper ONNX cached decoder returned no logits");
     };
-    *kv = next_kv;
-    Ok(next_token)
+    for (k, v) in updates {
+        kv.insert(k, v);
+    }
+    Ok(next_pick)
 }
 
-/// KV-cached decoding: one full-prompt prefill, then one-token decoder runs.
-fn decode_cached_onnx(
+/// One KV-cached decode attempt at a fixed temperature.
+#[allow(clippy::too_many_arguments)]
+fn decode_cached_attempt(
     decoder: &mut Session,
     past_session: &mut Session,
-    enc_tensor: &ort::value::Tensor<f32>,
+    enc_tensor: &ort::value::DynValue,
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    temperature: f32,
+    rng: &mut DecodeRng,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<u32>> {
+) -> Result<Option<DecodeAttempt>> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let (mut best_token, mut kv) =
-        prefill_decoder_kv(decoder, enc_tensor, prompt, eot_token, suppress_mask)?;
-    let mut generated: Vec<u32> = Vec::new();
-    let mut repeat_count = 0usize;
-    let mut last_tok: Option<u32> = None;
+    let (mut pick, no_speech_prob, mut kv) = prefill_decoder_kv(
+        decoder,
+        enc_tensor,
+        prompt,
+        eot_token,
+        suppress_mask,
+        no_speech_token,
+        sot_index,
+        temperature,
+        rng,
+    )?;
+    let mut state = GenerationState::new();
     for step in 0..MAX_DECODE_TOKENS {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            break;
+            return Ok(None);
         }
-        if best_token == eot_token {
-            break;
-        }
-        if last_tok == Some(best_token) {
-            repeat_count += 1;
-            if repeat_count >= MAX_CONSECUTIVE_REPEAT {
-                break;
-            }
-        } else {
-            last_tok = Some(best_token);
-            repeat_count = 0;
-        }
-        generated.push(best_token);
-        if has_short_ngram_repeat(&generated) {
+        if state.record(pick, eot_token) {
             break;
         }
         if step + 1 >= MAX_DECODE_TOKENS {
             break;
         }
-        best_token =
-            decoder_step_with_past(past_session, &mut kv, best_token, eot_token, suppress_mask)?;
+        pick = decoder_step_with_past(
+            past_session,
+            &mut kv,
+            pick.token,
+            eot_token,
+            suppress_mask,
+            temperature,
+            rng,
+        )?;
     }
-    Ok(generated)
+    Ok(Some(state.into_attempt(no_speech_prob)))
+}
+
+/// Decodes greedily first, then retries at increasing temperatures when the result looks
+/// repetitive (compression ratio), low-confidence (average log-probability), or silent
+/// (no-speech probability). Reuses one session/KV cache at a time so peak RAM stays flat.
+#[allow(clippy::too_many_arguments)]
+fn decode_with_fallback(
+    decoder: &mut Session,
+    mut decoder_past: Option<&mut Session>,
+    enc_tensor: &ort::value::DynValue,
+    prompt: &[i64],
+    eot_token: u32,
+    suppress_mask: &[bool],
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    tokenizer: &Tokenizer,
+    cancel: Option<&AtomicBool>,
+) -> Result<DecodeOutcome> {
+    let mut use_cached = decoder_past.is_some();
+    let mut rng = decode_rng_from_prompt(prompt);
+    let mut best_outcome: Option<(u8, f32, DecodeOutcome)> = None;
+    for &temperature in &FALLBACK_TEMPERATURES {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(DecodeOutcome::empty(temperature));
+        }
+        let attempt = if use_cached {
+            if let Some(past) = decoder_past.as_deref_mut() {
+                match decode_cached_attempt(
+                    decoder,
+                    past,
+                    enc_tensor,
+                    prompt,
+                    eot_token,
+                    suppress_mask,
+                    no_speech_token,
+                    sot_index,
+                    temperature,
+                    &mut rng,
+                    cancel,
+                ) {
+                    Ok(attempt) => attempt,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Whisper KV-cache decode failed; falling back to full-sequence decode"
+                        );
+                        use_cached = false;
+                        decode_full_attempt(
+                            decoder,
+                            enc_tensor,
+                            prompt,
+                            eot_token,
+                            suppress_mask,
+                            no_speech_token,
+                            sot_index,
+                            temperature,
+                            &mut rng,
+                            cancel,
+                        )?
+                    }
+                }
+            } else {
+                decode_full_attempt(
+                    decoder,
+                    enc_tensor,
+                    prompt,
+                    eot_token,
+                    suppress_mask,
+                    no_speech_token,
+                    sot_index,
+                    temperature,
+                    &mut rng,
+                    cancel,
+                )?
+            }
+        } else {
+            decode_full_attempt(
+                decoder,
+                enc_tensor,
+                prompt,
+                eot_token,
+                suppress_mask,
+                no_speech_token,
+                sot_index,
+                temperature,
+                &mut rng,
+                cancel,
+            )?
+        };
+        let Some(attempt) = attempt else {
+            return Ok(DecodeOutcome::empty(temperature));
+        };
+        let decoded_text = tokenizer
+            .decode(&attempt.tokens, true)
+            .unwrap_or_default();
+        let ratio = compression_ratio(&decoded_text);
+        let hit_repeat = attempt.hit_repeat;
+        let outcome = DecodeOutcome {
+            tokens: attempt.tokens,
+            temperature,
+            avg_logprob: attempt.avg_logprob,
+            compression_ratio: ratio,
+            no_speech_prob: attempt.no_speech_prob,
+        };
+        let silent = outcome.no_speech_prob > NO_SPEECH_THRESHOLD
+            && outcome.avg_logprob < AVG_LOGPROB_THRESHOLD;
+        tracing::debug!(
+            temperature,
+            avg_logprob = outcome.avg_logprob,
+            compression_ratio = outcome.compression_ratio,
+            no_speech_prob = outcome.no_speech_prob,
+            tokens = outcome.tokens.len(),
+            hit_repeat,
+            "whisper decode attempt"
+        );
+        if silent {
+            return Ok(DecodeOutcome {
+                tokens: Vec::new(),
+                ..outcome
+            });
+        }
+        let clean_repetition =
+            !hit_repeat && outcome.compression_ratio <= COMPRESSION_RATIO_THRESHOLD;
+        let needs_fallback =
+            !clean_repetition || outcome.avg_logprob < AVG_LOGPROB_THRESHOLD;
+        if !needs_fallback {
+            return Ok(outcome);
+        }
+        let score = (u8::from(clean_repetition), outcome.avg_logprob);
+        let replace = match &best_outcome {
+            Some((best_clean, best_lp, _)) => {
+                score.0 > *best_clean || (score.0 == *best_clean && score.1 > *best_lp)
+            }
+            None => true,
+        };
+        if replace {
+            best_outcome = Some((score.0, score.1, outcome));
+        }
+    }
+    Ok(best_outcome
+        .map(|(_, _, outcome)| outcome)
+        .unwrap_or_else(|| DecodeOutcome::empty(1.0)))
 }
 
 enum WhisperBackend {
@@ -746,6 +1405,7 @@ pub struct WhisperStt {
     eot_token: u32,
     transcribe_token: u32,
     no_timestamps_token: u32,
+    no_speech_token: Option<u32>,
     language_token: Option<u32>,
     prompt_enabled: bool,
     prompt_tokens: Vec<u32>,
@@ -785,6 +1445,11 @@ impl WhisperStt {
         let eot_token = token_id(EOT_TOKEN)?;
         let transcribe_token = token_id(TRANSCRIBE_TOKEN)?;
         let no_timestamps_token = token_id(NO_TIMESTAMPS_TOKEN)?;
+        // Hugging Face's converted Whisper tokenizers label the no-speech token
+        // `<|nocaptions|>` for English-only models and `<|nospeech|>` for multilingual ones.
+        let no_speech_token = tokenizer
+            .token_to_id("<|nospeech|>")
+            .or_else(|| tokenizer.token_to_id("<|nocaptions|>"));
 
         let norm_lang = {
             let lowered = language.trim().to_ascii_lowercase();
@@ -848,6 +1513,7 @@ impl WhisperStt {
             eot_token,
             transcribe_token,
             no_timestamps_token,
+            no_speech_token,
             language_token,
             prompt_enabled,
             prompt_tokens,
@@ -892,8 +1558,9 @@ impl WhisperStt {
             ] {
                 if let Ok(enc) = tokenizer.encode(sym, false) {
                     let ids = enc.get_ids();
-                    if ids.len() == 1
-                        && let Some(slot) = lib_suppress_mask.get_mut(ids[0] as usize)
+                    if let Some(&id0) = ids.first()
+                        && ids.len() == 1
+                        && let Some(slot) = lib_suppress_mask.get_mut(id0 as usize)
                     {
                         *slot = true;
                     }
@@ -920,8 +1587,8 @@ impl WhisperStt {
         for device in select_compute_devices(compute_device, encoder_path) {
             let loaded: Result<(Session, ExecutionDevice, Session, ExecutionDevice)> = match device {
                 ExecutionDevice::DirectMlGpu => {
-                    match build_gpu_session(encoder_path, &[]) {
-                        Ok((encoder, encoder_device)) => match build_gpu_session(decoder_path, &[]) {
+                    match build_gpu_session(encoder_path) {
+                        Ok((encoder, encoder_device)) => match build_gpu_session(decoder_path) {
                             Ok((decoder, decoder_device)) => {
                                 Ok((encoder, encoder_device, decoder, decoder_device))
                             }
@@ -956,7 +1623,7 @@ impl WhisperStt {
                 Ok((encoder, encoder_device, decoder, decoder_device)) => {
                     let decoder_past = decoder_past_path.and_then(|path| {
                         let loaded = match decoder_device {
-                            ExecutionDevice::DirectMlGpu => build_gpu_session(path, &[]),
+                            ExecutionDevice::DirectMlGpu => build_gpu_session(path),
                             ExecutionDevice::Cpu => {
                                 build_cpu_session(path, Some(cpu_threads))
                                     .map(|s| (s, ExecutionDevice::Cpu))
@@ -1082,24 +1749,31 @@ impl WhisperStt {
         let Ok(enc_outputs) = encoder.run(ort::inputs!["input_features" => mel_tensor]) else {
             return;
         };
-        let Ok((enc_shape, enc_data)) = enc_outputs[0].try_extract_tensor::<f32>() else {
-            return;
-        };
-        let enc_dims: Vec<usize> = enc_shape.iter().map(|&d| d as usize).collect();
-        let enc_vec: Vec<f32> = enc_data.to_vec();
-        drop(enc_outputs);
-        let Ok(enc_tensor) = ort::value::Tensor::from_array((enc_dims.as_slice(), enc_vec)) else {
+        let Some(enc_tensor) = enc_outputs.into_iter().next().map(|(_, v)| v) else {
             return;
         };
         if let Some(past_session) = decoder_past.as_mut() {
             let ids = vec![eot as i64; prefill_len.max(1)];
-            match prefill_decoder_kv(decoder, &enc_tensor, &ids, eot, suppress_mask) {
-                Ok((_tok, mut kv)) => match decoder_step_with_past(
+            let mut rng = DecodeRng::new(1);
+            match prefill_decoder_kv(
+                decoder,
+                &enc_tensor,
+                &ids,
+                eot,
+                suppress_mask,
+                None,
+                0,
+                0.0,
+                &mut rng,
+            ) {
+                Ok((_pick, _no_speech, mut kv)) => match decoder_step_with_past(
                     past_session,
                     &mut kv,
                     eot,
                     eot,
                     suppress_mask,
+                    0.0,
+                    &mut rng,
                 ) {
                     Ok(_) => tracing::info!(
                         warm_up_ms = started.elapsed().as_millis(),
@@ -1152,8 +1826,9 @@ impl WhisperStt {
         };
         let pcm_16k = conditioned.as_slice();
 
-        let mut prompt_tokens =
-            Vec::with_capacity(self.prompt_tokens.len() + self.language_token.is_some() as usize + 2);
+        let mut prompt_tokens = Vec::with_capacity(
+            self.prompt_tokens.len() + if self.language_token.is_some() { 4 } else { 2 },
+        );
         prompt_tokens.extend_from_slice(&self.prompt_tokens);
         prompt_tokens.push(self.sot_token);
         if let Some(lang_tok) = self.language_token {
@@ -1161,6 +1836,12 @@ impl WhisperStt {
             prompt_tokens.push(self.transcribe_token);
         }
         prompt_tokens.push(self.no_timestamps_token);
+        let sot_index = prompt_tokens
+            .iter()
+            .position(|&tok| tok == self.sot_token)
+            .unwrap_or(prompt_tokens.len().saturating_sub(1));
+        let eot_token = self.eot_token;
+        let no_speech_token = self.no_speech_token;
 
         let generated = match &mut self.backend {
             WhisperBackend::Onnx {
@@ -1189,69 +1870,45 @@ impl WhisperStt {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Ok(String::new());
                 }
-                let (enc_shape, enc_data) = enc_outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .map_err(|e| anyhow::anyhow!("failed to extract encoder hidden states: {e}"))?;
-                let enc_dims: Vec<usize> = enc_shape.iter().map(|&d| d as usize).collect();
-                let enc_vec: Vec<f32> = enc_data.to_vec();
-                drop(enc_outputs);
+                let enc_tensor = enc_outputs
+                    .into_iter()
+                    .next()
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| anyhow::anyhow!("Whisper ONNX encoder returned no hidden states"))?;
 
                 let encoder_ms = enc_started.elapsed().as_millis();
                 let dec_started = std::time::Instant::now();
-                let enc_tensor = ort::value::Tensor::from_array((enc_dims.as_slice(), enc_vec))
-                    .map_err(|e| {
-                        anyhow::anyhow!("failed to build encoder_hidden_states tensor: {e}")
-                    })?;
 
                 let prompt_tokens_len = prompt_tokens.len();
                 let prompt_i64: Vec<i64> = prompt_tokens.iter().map(|&t| t as i64).collect();
-                let generated = if let Some(past_session) = decoder_past.as_mut() {
-                    match decode_cached_onnx(
-                        decoder,
-                        past_session,
-                        &enc_tensor,
-                        &prompt_i64,
-                        self.eot_token,
-                        suppress_mask,
-                        cancel,
-                    ) {
-                        Ok(generated) => generated,
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Whisper KV-cache decode failed; falling back to full-sequence decode"
-                            );
-                            decode_full_onnx(
-                                decoder,
-                                &enc_tensor,
-                                &prompt_i64,
-                                self.eot_token,
-                                suppress_mask,
-                                cancel,
-                            )?
-                        }
-                    }
-                } else {
-                    decode_full_onnx(
-                        decoder,
-                        &enc_tensor,
-                        &prompt_i64,
-                        self.eot_token,
-                        suppress_mask,
-                        cancel,
-                    )?
-                };
+                let kv_cache = decoder_past.is_some();
+                let outcome = decode_with_fallback(
+                    decoder,
+                    decoder_past.as_mut(),
+                    &enc_tensor,
+                    &prompt_i64,
+                    eot_token,
+                    suppress_mask,
+                    no_speech_token,
+                    sot_index,
+                    &self.tokenizer,
+                    cancel,
+                )?;
 
                 tracing::debug!(
                     prompt_tokens = self.prompt_tokens.len(),
                     prompt_len = prompt_tokens_len,
-                    generated = generated.len(),
-                    kv_cache = decoder_past.is_some(),
+                    generated = outcome.tokens.len(),
+                    kv_cache,
+                    temperature = outcome.temperature,
+                    avg_logprob = outcome.avg_logprob,
+                    compression_ratio = outcome.compression_ratio,
+                    no_speech_prob = outcome.no_speech_prob,
                     encoder_ms,
                     decoder_ms = dec_started.elapsed().as_millis(),
                     "whisper ONNX transcription complete"
                 );
-                generated
+                outcome.tokens
             }
         };
 

@@ -35,7 +35,7 @@ pub use settings_io::{
     load_gui_config, load_skills_prompt, provider_preset, save_gui_config,
 };
 pub use tray::{TrayEvent, TrayHandle};
-pub use wake_reply::{WAKE_ACKNOWLEDGEMENTS, WakeGreeter, is_sleep_phrase};
+pub use wake_reply::{WAKE_ACKNOWLEDGEMENTS, WakeGreeter};
 pub use wizard::WizardStep;
 
 #[cfg(test)]
@@ -65,9 +65,4 @@ pub fn run_tray_app(home: PortableHome, mode: LaunchMode) -> iced::Result {
         text_color: theme::TEXT_PRIMARY,
     })
     .run()
-}
-
-/// Launches the unified tray app opening directly to the Control Center / Setup Wizard.
-pub fn run_gui(home: PortableHome) -> iced::Result {
-    run_tray_app(home, LaunchMode::ControlCenter)
 }

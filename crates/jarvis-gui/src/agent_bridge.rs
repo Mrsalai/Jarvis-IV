@@ -5,6 +5,7 @@
 //! and tiered safety policy gate. Zero coding-harness, TUI, or syntax
 //! highlighting crates are pulled in.
 
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use bevy_app::{App, TaskPoolPlugin, Update};
 use bevy_ecs::message::MessageReader;
 use bevy_ecs::prelude::*;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use jarvis_desktop::config::DesktopControlConfig;
 use jarvis_desktop::desktop_control;
 use jarvis_persona::{JarvisPersonaSettings, VoiceMode, select_prompt};
 use jarvis_policy::{ActionTier, EmergencyStop, JarvisPolicySettings, app_list_refusal, classify_tool_call};
@@ -25,15 +27,23 @@ use rig_memory::MemoryStore;
 use crate::agy_backend::{AgyBackend, resolve_agy_executable};
 use crate::memory::SharedMemory;
 use crate::settings_io::{
-    LlmProviderConfig, MemoryConfig, PortableHome, auto_detect_model, load_gui_config,
-    load_skills_prompt, provider_preset,
+    JarvisGuiConfig, LlmProviderConfig, MemoryConfig, PortableHome, auto_detect_model,
+    load_gui_config, load_skills_prompt, provider_preset,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveBackend {
+    #[default]
+    Disconnected,
+    Rig,
+    Agy,
+}
 
 /// Commands sent from the Iced UI thread to the embedded Rig agent thread.
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
     /// Send a user prompt (typed or spoken) to the main JARVIS agent.
-    SendMessage(String),
+    SendMessage { text: String, turn_id: u64 },
     /// Cancel the active agent turn (for barge-in or emergency stop).
     StopTurn,
     /// Reset conversation history on both embedded `rig-ecs` and `agy` backends.
@@ -48,6 +58,8 @@ pub enum AgentCommand {
     UpdatePolicy(JarvisPolicySettings),
     /// Update cloud-upload confirmation flag live without restarting `AgyBackend`.
     UpdateCloudConfirm(bool),
+    /// Update desktop-control policy/config live without restarting the agent.
+    UpdateDesktop(DesktopControlConfig),
     /// Update persona settings live without restarting.
     UpdatePersona(JarvisPersonaSettings),
     /// Reload custom skills Markdown prompt live without restarting.
@@ -66,17 +78,22 @@ pub enum AgentEvent {
     /// Informational status update.
     Status(String),
     /// Streaming text fragment from the assistant turn.
-    TextDelta(String),
+    TextDelta { text: String, turn_id: u64 },
     /// A tool call began executing.
-    ToolStarted { name: String, args: String },
+    ToolStarted {
+        name: String,
+        args: String,
+        turn_id: u64,
+    },
     /// A tool call finished, failed, or was refused.
     ToolFinished {
         name: String,
         ok: bool,
         summary: String,
+        turn_id: u64,
     },
     /// The active assistant turn finished.
-    TurnFinished,
+    TurnFinished { turn_id: u64 },
     /// A Tier-2 action requires user confirmation.
     AskPrompt { title: String, body: String },
     /// An open approval prompt was resolved/dismissed.
@@ -148,7 +165,16 @@ struct BridgeChannels {
 struct BridgeState {
     last_model: Option<String>,
     was_active: bool,
+    current_turn_id: u64,
+    active_backend: ActiveBackend,
     pending_approvals: std::collections::VecDeque<(Entity, Entity, String, String)>,
+}
+
+#[derive(Resource, Default)]
+struct CachedMemoryContext {
+    query: String,
+    generation: u64,
+    prompt_block: String,
 }
 
 #[derive(Resource, Default)]
@@ -182,6 +208,14 @@ struct LatestUserQuery(String);
 #[derive(Resource, Clone)]
 struct SharedEmergencyStop(EmergencyStop);
 
+#[derive(Resource, Clone)]
+struct DesktopConfigResource(Arc<RwLock<DesktopControlConfig>>);
+
+#[derive(Resource, Default)]
+struct DesktopToolsState {
+    registered: bool,
+}
+
 #[derive(Component)]
 struct ApprovedByUser;
 
@@ -203,7 +237,7 @@ pub fn spawn_agent_bridge(home: PortableHome) -> Result<AgentHandle, String> {
 
     let thread = thread::Builder::new()
         .name("jarvis-agent-bridge".to_owned())
-        .spawn(move || run_agent_loop(home, cmd_rx, evt_tx, thread_memory))
+        .spawn(move || run_agent_loop(home, initial_cfg, cmd_rx, evt_tx, thread_memory))
         .map_err(|err| format!("failed to spawn agent thread: {err}"))?;
 
     Ok(AgentHandle {
@@ -242,6 +276,7 @@ fn compose_full_prompt(
 
 fn run_agent_loop(
     home: PortableHome,
+    cfg: JarvisGuiConfig,
     cmd_rx: Receiver<AgentCommand>,
     evt_tx: Sender<AgentEvent>,
     shared_memory: SharedMemory,
@@ -251,8 +286,8 @@ fn run_agent_loop(
     jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
     jarvis_desktop::config::set_pictures_dir(pictures_dir.clone());
 
-    let cfg = load_gui_config(&home);
     let provider_snapshot = crate::multitask::ProviderSnapshot::new(cfg.llm.clone());
+    let desktop_cfg = Arc::new(RwLock::new(cfg.desktop.clone()));
     let skills_prompt = load_skills_prompt(&home.skills_dir());
     let mut persona_prompt = compose_full_prompt(
         select_prompt(&cfg.persona, VoiceMode(true)),
@@ -270,6 +305,7 @@ fn run_agent_loop(
             evt_tx: evt_tx.clone(),
         })
         .init_resource::<BridgeState>()
+        .init_resource::<CachedMemoryContext>()
         .init_resource::<CloudBoundaryState>()
         .insert_resource(PersonaPromptConfig {
             settings: cfg.persona.clone(),
@@ -280,7 +316,9 @@ fn run_agent_loop(
         .insert_resource(SharedMemoryResource(shared_memory.clone()))
         .insert_resource(MemoryConfigResource(cfg.memory.clone()))
         .init_resource::<LatestUserQuery>()
+        .init_resource::<DesktopToolsState>()
         .insert_resource(SharedEmergencyStop(emergency_stop.clone()))
+        .insert_resource(DesktopConfigResource(Arc::clone(&desktop_cfg)))
         .add_plugins((TaskPoolPlugin::default(), AgentPlugin))
         .add_systems(
             AgentPass,
@@ -306,14 +344,19 @@ fn run_agent_loop(
 
     let tool_count = if cfg.desktop.enabled {
         desktop_control::ensure_dpi_aware();
-        jarvis_desktop::register_desktop_tools(
+        jarvis_desktop::register_desktop_tools_shared(
             app.world_mut(),
-            cfg.desktop.clone(),
+            Arc::clone(&desktop_cfg),
             emergency_stop.clone(),
         )
     } else {
         0
     };
+    if tool_count > 0
+        && let Some(mut state) = app.world_mut().get_resource_mut::<DesktopToolsState>()
+    {
+        state.registered = true;
+    }
     let _memory_tool_count =
         crate::memory::register_memory_tools(app.world_mut(), shared_memory, evt_tx.clone());
     let bg_manager = crate::multitask::BackgroundTaskManager::new(
@@ -368,21 +411,26 @@ fn run_agent_loop(
         }
 
         if emergency_stop.is_active() {
-            desktop_control::request_emergency_stop();
+            if !desktop_control::emergency_stop_requested() {
+                desktop_control::request_emergency_stop();
+            }
         } else if desktop_control::emergency_stop_requested() {
             desktop_control::clear_emergency_stop();
         }
 
         app.update();
 
-        let idle_timeout = app
+        let turn_active = app
             .world()
             .get_resource::<BridgeState>()
-            .is_some_and(|s| !s.was_active && s.pending_approvals.is_empty());
-        let wait = if idle_timeout {
-            Duration::from_millis(250)
+            .is_some_and(|s| s.was_active);
+        // Poll active turns/tool futures at ~100 Hz so finished desktop tool work wakes
+        // the next model/tool step promptly without burning CPU at 250 Hz. Pending
+        // approvals wake immediately via `cmd_rx` when the user answers.
+        let wait = if turn_active {
+            Duration::from_millis(10)
         } else {
-            Duration::from_millis(25)
+            Duration::from_millis(250)
         };
         match cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
@@ -447,6 +495,7 @@ fn apply_llm_config(
                 let reference = format!("agy/{raw_model}");
                 if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
                     state.last_model = Some(reference.clone());
+                    state.active_backend = ActiveBackend::Agy;
                 }
                 if let Some(mut boundary) = world.get_resource_mut::<CloudBoundaryState>() {
                     boundary.is_cloud = true;
@@ -459,6 +508,9 @@ fn apply_llm_config(
                 ));
             }
             None => {
+                if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                    state.active_backend = ActiveBackend::Disconnected;
+                }
                 let _ = evt_tx.send(AgentEvent::Error(
                     "Antigravity CLI (`agy`) not found. Install it or set the path to agy.exe in Base URL, then run `agy login`.".to_owned(),
                 ));
@@ -481,9 +533,7 @@ fn apply_llm_config(
 
     let api_key = llm.api_key.trim();
     let base_url = llm.base_url.trim();
-    if let Some(vendor_name) = vendor.as_deref()
-        && (!api_key.is_empty() || !base_url.is_empty())
-    {
+    if let Some(vendor_name) = vendor.as_deref() {
         let mut opts = ConnectOptions::new();
         if !api_key.is_empty() {
             opts = opts.api_key(api_key.to_owned());
@@ -504,6 +554,9 @@ fn apply_llm_config(
     }
 
     let Some(model_id) = target_model else {
+        if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+            state.active_backend = ActiveBackend::Disconnected;
+        }
         let _ = evt_tx.send(AgentEvent::Status(
             "No LLM provider configured. Open Settings -> LLM Provider to connect.".to_owned(),
         ));
@@ -530,6 +583,7 @@ fn apply_llm_config(
             }
             if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
                 state.last_model = Some(reference.clone());
+                state.active_backend = ActiveBackend::Rig;
             }
             if let Some(mut boundary) = world.get_resource_mut::<CloudBoundaryState>() {
                 boundary.is_cloud = llm.boundary(Some(&reference))
@@ -540,11 +594,17 @@ fn apply_llm_config(
             let _ = evt_tx.send(AgentEvent::Connected(reference));
         }
         Some(Err(err)) => {
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.active_backend = ActiveBackend::Disconnected;
+            }
             let _ = evt_tx.send(AgentEvent::Error(format!(
                 "Cannot connect to {model_id}: {err}"
             )));
         }
         None => {
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.active_backend = ActiveBackend::Disconnected;
+            }
             let _ = evt_tx.send(AgentEvent::Error(
                 "Models registry unavailable in embedded agent.".to_owned(),
             ));
@@ -565,13 +625,18 @@ fn handle_command(
 ) -> bool {
     match cmd {
         AgentCommand::Shutdown => {
+            desktop_control::cancel_paused_actions();
+            desktop_control::end_action_watch_session();
             bg_manager.cancel_all();
             if let Some(backend) = agy_backend.take() {
                 backend.cancel();
             }
             false
         }
-        AgentCommand::SendMessage(text) => {
+        AgentCommand::SendMessage { text, turn_id } => {
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.current_turn_id = turn_id;
+            }
             if let Some(mut q) = world.get_resource_mut::<LatestUserQuery>() {
                 q.0 = text.clone();
             }
@@ -588,31 +653,61 @@ fn handle_command(
                     let _ = evt_tx.send(AgentEvent::MemoryLearned(entry.content));
                 }
                 if outcome.forgotten > 0 {
+                    let _ = evt_tx.send(AgentEvent::MemoryChanged);
                     let _ = evt_tx.send(AgentEvent::Status(format!(
                         "Forgot {} memory item(s).",
                         outcome.forgotten
                     )));
                 }
             }
-            if let Some(backend) = agy_backend.as_mut() {
-                if let (Some(persona), Some(skills), Some(mem_res)) = (
-                    world.get_resource::<PersonaPromptConfig>(),
-                    world.get_resource::<SkillsPrompt>(),
-                    world.get_resource::<SharedMemoryResource>(),
-                ) {
-                    let base = select_prompt(&persona.settings, persona.voice_mode);
-                    let updated =
-                        compose_full_prompt(base, &skills.0, &mem_res.0, &mem_cfg, &text);
-                    *persona_prompt = updated.clone();
-                    backend.set_persona_prompt(updated);
+            let active_backend = world
+                .get_resource::<BridgeState>()
+                .map_or(ActiveBackend::Disconnected, |s| s.active_backend);
+            match active_backend {
+                ActiveBackend::Agy => {
+                    if let Some(backend) = agy_backend.as_mut() {
+                        if !backend.has_conversation()
+                            && let (Some(persona), Some(skills), Some(mem_res)) = (
+                                world.get_resource::<PersonaPromptConfig>(),
+                                world.get_resource::<SkillsPrompt>(),
+                                world.get_resource::<SharedMemoryResource>(),
+                            )
+                        {
+                            let base = select_prompt(&persona.settings, persona.voice_mode);
+                            let updated = compose_full_prompt(
+                                base,
+                                &skills.0,
+                                &mem_res.0,
+                                &mem_cfg,
+                                &text,
+                            );
+                            *persona_prompt = updated.clone();
+                            backend.set_persona_prompt(updated);
+                        }
+                        backend.send_message(text, turn_id, evt_tx.clone());
+                    } else {
+                        let _ = evt_tx.send(AgentEvent::Error(
+                            "Antigravity CLI backend is not connected.".to_owned(),
+                        ));
+                        let _ = evt_tx.send(AgentEvent::TurnFinished { turn_id });
+                    }
                 }
-                backend.send_message(text, evt_tx.clone());
-            } else {
-                world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+                ActiveBackend::Rig => {
+                    world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+                }
+                ActiveBackend::Disconnected => {
+                    let _ = evt_tx.send(AgentEvent::Error(
+                        "No LLM provider connected. Open Settings -> LLM Provider to connect."
+                            .to_owned(),
+                    ));
+                    let _ = evt_tx.send(AgentEvent::TurnFinished { turn_id });
+                }
             }
             true
         }
         AgentCommand::StopTurn => {
+            desktop_control::cancel_paused_actions();
+            desktop_control::end_action_watch_session();
             if let Some(backend) = agy_backend.as_ref() {
                 backend.cancel();
             }
@@ -621,6 +716,8 @@ fn handle_command(
             true
         }
         AgentCommand::ResetConversation => {
+            desktop_control::cancel_paused_actions();
+            desktop_control::end_action_watch_session();
             if let Some(backend) = agy_backend.as_ref() {
                 backend.reset_conversation();
             }
@@ -641,12 +738,14 @@ fn handle_command(
         }
         AgentCommand::SetEmergencyStop(active) => {
             if active {
+                desktop_control::request_emergency_stop();
+                desktop_control::cancel_paused_actions();
+                desktop_control::end_action_watch_session();
                 bg_manager.cancel_all();
                 if let Some(backend) = agy_backend.as_ref() {
                     backend.cancel();
                 }
                 emergency_stop.trigger();
-                desktop_control::request_emergency_stop();
                 clear_pending_approvals(world, evt_tx);
                 world.trigger(StopTurn::new(agent));
             } else {
@@ -678,6 +777,38 @@ fn handle_command(
         AgentCommand::UpdateCloudConfirm(confirm) => {
             if let Some(mut res) = world.get_resource_mut::<CloudBoundaryState>() {
                 res.confirm_cloud_uploads = confirm;
+            }
+            true
+        }
+        AgentCommand::UpdateDesktop(desktop) => {
+            if let Some(res) = world.get_resource::<DesktopConfigResource>()
+                && let Ok(mut guard) = res.0.write()
+            {
+                *guard = desktop.clone();
+            }
+            jarvis_desktop::config::set_cursor_mode(desktop.cursor_mode);
+            bg_manager.update_desktop_cfg(desktop.clone());
+            let already_registered = world
+                .get_resource::<DesktopToolsState>()
+                .is_some_and(|s| s.registered);
+            if desktop.enabled && !already_registered {
+                desktop_control::ensure_dpi_aware();
+                let desktop_arc = world
+                    .get_resource::<DesktopConfigResource>()
+                    .map(|r| Arc::clone(&r.0));
+                if let Some(arc) = desktop_arc {
+                    let count = jarvis_desktop::register_desktop_tools_shared(
+                        world,
+                        arc,
+                        emergency_stop.clone(),
+                    );
+                    if let Some(mut state) = world.get_resource_mut::<DesktopToolsState>() {
+                        state.registered = count > 0;
+                    }
+                    let _ = evt_tx.send(AgentEvent::Status(format!(
+                        "Desktop control enabled live ({count} tools)."
+                    )));
+                }
             }
             true
         }
@@ -795,12 +926,34 @@ fn apply_jarvis_persona(
     memory: Res<SharedMemoryResource>,
     mem_cfg: Res<MemoryConfigResource>,
     latest_query: Res<LatestUserQuery>,
+    mut cached_mem: ResMut<CachedMemoryContext>,
 ) {
     if calls.is_empty() {
         return;
     }
     let base = select_prompt(&persona.settings, persona.voice_mode);
-    let combined = compose_full_prompt(base, &skills.0, &memory.0, &mem_cfg.0, &latest_query.0);
+    let mut parts = vec![base.to_owned()];
+    if mem_cfg.0.enabled && mem_cfg.0.auto_learn {
+        parts.push(
+            "You have cross-session memory tools (remember_fact, recall_memories, forget_memory). Proactively call remember_fact when the user shares a lasting personal fact, preference, workflow, or correction, and forget_memory if they ask you to forget something."
+                .to_owned(),
+        );
+    }
+    if !skills.0.is_empty() {
+        parts.push(skills.0.clone());
+    }
+    if mem_cfg.0.enabled {
+        let generation = memory.0.generation();
+        if cached_mem.generation != generation || cached_mem.query != latest_query.0 {
+            cached_mem.prompt_block = memory.0.format_prompt_context(&latest_query.0, 1600);
+            cached_mem.query = latest_query.0.clone();
+            cached_mem.generation = generation;
+        }
+        if !cached_mem.prompt_block.is_empty() {
+            parts.push(cached_mem.prompt_block.clone());
+        }
+    }
+    let combined = parts.join("\n\n");
     for mut call in &mut calls {
         if let Some(prompt) = &mut call.prompt
             && prompt.role.is_empty()
@@ -817,6 +970,7 @@ fn gate_tool_calls(
     >,
     policy: Res<PolicyConfig>,
     cloud_boundary: Res<CloudBoundaryState>,
+    mem_cfg: Res<MemoryConfigResource>,
     emergency_stop: Res<SharedEmergencyStop>,
     mut state: ResMut<BridgeState>,
     channels: Res<BridgeChannels>,
@@ -829,6 +983,18 @@ fn gate_tool_calls(
         let name = request.call.function.name.as_str();
         let args = &request.call.function.arguments;
         let (tier, reason) = classify_tool_call(name, args, &policy.0);
+
+        if !mem_cfg.0.enabled
+            && matches!(name, "remember_fact" | "recall_memories" | "forget_memory")
+        {
+            decision.decide(
+                Decider::plugin(jarvis_policy::ORIGIN),
+                Outcome::refused(
+                    "Cross-session memory is disabled in Settings -> Memory.".to_owned(),
+                ),
+            );
+            continue;
+        }
 
         if emergency_stop.0.is_active() && tier != ActionTier::Safe {
             let reason =
@@ -848,33 +1014,14 @@ fn gate_tool_calls(
             continue;
         }
 
-        if cloud_boundary.is_cloud
-            && cloud_boundary.confirm_cloud_uploads
-            && let Some((label, desc)) = crate::settings_io::describe_cloud_tool_context(name)
-        {
-            if state
-                .pending_approvals
-                .iter()
-                .any(|(held, ..)| *held == call)
-            {
-                continue;
-            }
-            let title = format!("Cloud Upload: {label}");
-            let body = format!(
-                "Destination: {} (Cloud)\nLeaving this PC: {desc}",
-                cloud_boundary.destination
-            );
-            let hold = commands.spawn((HoldOf(call), ApprovalHold)).id();
-            state
-                .pending_approvals
-                .push_back((call, hold, title.clone(), body.clone()));
-            if state.pending_approvals.len() == 1 {
-                let _ = channels.evt_tx.send(AgentEvent::AskPrompt { title, body });
-            }
-            continue;
-        }
+        let cloud_prompt = if cloud_boundary.is_cloud && cloud_boundary.confirm_cloud_uploads {
+            crate::settings_io::describe_cloud_tool_call(name, args)
+        } else {
+            None
+        };
+        let needs_risky_confirm = tier == ActionTier::Risky && !policy.0.allow_risky_actions;
 
-        if tier == ActionTier::Risky && !policy.0.allow_risky_actions {
+        if cloud_prompt.is_some() || needs_risky_confirm {
             if state
                 .pending_approvals
                 .iter()
@@ -882,8 +1029,28 @@ fn gate_tool_calls(
             {
                 continue;
             }
-            let title = format!("Confirm {name}");
-            let body = reason.unwrap_or_else(|| format!("Approve `{name}`?"));
+            let (title, body) = match (cloud_prompt, needs_risky_confirm) {
+                (Some((label, desc)), true) => (
+                    format!("Confirm {name} + Cloud Upload: {label}"),
+                    format!(
+                        "{}\n\nDestination: {} (Cloud)\nLeaving this PC: {desc}",
+                        reason.unwrap_or_else(|| format!("Approve `{name}`?")),
+                        cloud_boundary.destination
+                    ),
+                ),
+                (Some((label, desc)), false) => (
+                    format!("Cloud Upload: {label}"),
+                    format!(
+                        "Destination: {} (Cloud)\nLeaving this PC: {desc}",
+                        cloud_boundary.destination
+                    ),
+                ),
+                (None, true) => (
+                    format!("Confirm {name}"),
+                    reason.unwrap_or_else(|| format!("Approve `{name}`?")),
+                ),
+                (None, false) => continue,
+            };
             let hold = commands.spawn((HoldOf(call), ApprovalHold)).id();
             state
                 .pending_approvals
@@ -895,10 +1062,18 @@ fn gate_tool_calls(
     }
 }
 
-fn forward_stream_deltas(mut deltas: MessageReader<StreamDelta>, channels: Res<BridgeChannels>) {
+fn forward_stream_deltas(
+    mut deltas: MessageReader<StreamDelta>,
+    state: Res<BridgeState>,
+    channels: Res<BridgeChannels>,
+) {
+    let turn_id = state.current_turn_id;
     for delta in deltas.read() {
         if let StreamEvent::Text { text, .. } = &delta.event {
-            let _ = channels.evt_tx.send(AgentEvent::TextDelta(text.clone()));
+            let _ = channels.evt_tx.send(AgentEvent::TextDelta {
+                text: text.clone(),
+                turn_id,
+            });
         }
     }
 }
@@ -934,14 +1109,16 @@ fn observe_tool_activity(
     settled: Query<(&ToolRequest, Option<&Outcome>), (Added<Settled>, ToolCalls)>,
     memory: Res<SharedMemoryResource>,
     mem_cfg: Res<MemoryConfigResource>,
+    state: Res<BridgeState>,
     channels: Res<BridgeChannels>,
 ) {
+    let turn_id = state.current_turn_id;
     for req in &started {
         let name = req.call.function.name.as_str().to_owned();
         let args = format_tool_args_compact(&req.call.function.arguments);
         let _ = channels
             .evt_tx
-            .send(AgentEvent::ToolStarted { name, args });
+            .send(AgentEvent::ToolStarted { name, args, turn_id });
     }
     for (req, outcome) in &settled {
         let name = req.call.function.name.as_str().to_owned();
@@ -964,6 +1141,7 @@ fn observe_tool_activity(
             name,
             ok,
             summary,
+            turn_id,
         });
     }
 }
@@ -972,9 +1150,34 @@ fn observe_agent_state(
     roots: Query<Entity, (With<Agent>, Without<SpawnedBy>)>,
     models: Query<&Connection>,
     turns: Query<Entity, With<ActiveTurn>>,
+    approval_holds: Query<(), With<ApprovalHold>>,
     mut state: ResMut<BridgeState>,
     channels: Res<BridgeChannels>,
 ) {
+    let before_front = state
+        .pending_approvals
+        .front()
+        .map(|(_, _, title, body)| (title.clone(), body.clone()));
+    let pending_before = state.pending_approvals.len();
+    state
+        .pending_approvals
+        .retain(|(_, hold, _, _)| approval_holds.get(*hold).is_ok());
+    if state.pending_approvals.len() != pending_before {
+        let pending_after = state.pending_approvals.len();
+        let after_front = state
+            .pending_approvals
+            .front()
+            .map(|(_, _, title, body)| (title.clone(), body.clone()));
+        if pending_after == 0 || after_front != before_front {
+            if let Some((title, body)) = after_front {
+                let _ = channels
+                    .evt_tx
+                    .send(AgentEvent::AskPrompt { title, body });
+            } else {
+                let _ = channels.evt_tx.send(AgentEvent::AskCleared);
+            }
+        }
+    }
     if let Some(agent_entity) = roots.iter().next() {
         if let Ok(conn) = models.get(agent_entity) {
             let label = conn.spec.reference();
@@ -985,7 +1188,9 @@ fn observe_agent_state(
         }
         let is_active = turns.contains(agent_entity);
         if state.was_active && !is_active {
-            let _ = channels.evt_tx.send(AgentEvent::TurnFinished);
+            desktop_control::end_action_watch_session();
+            let turn_id = state.current_turn_id;
+            let _ = channels.evt_tx.send(AgentEvent::TurnFinished { turn_id });
         }
         state.was_active = is_active;
     }
@@ -1026,7 +1231,11 @@ pub async fn fetch_provider_models(
     };
 
     if normalized == "agy" {
-        return crate::agy_backend::fetch_agy_models(&trimmed_base);
+        return tokio::task::spawn_blocking(move || {
+            crate::agy_backend::fetch_agy_models(&trimmed_base)
+        })
+        .await
+        .map_err(|err| format!("Failed joining `agy models` task: {err}"))?;
     }
 
     let mut ids: Vec<String> = match normalized.as_str() {

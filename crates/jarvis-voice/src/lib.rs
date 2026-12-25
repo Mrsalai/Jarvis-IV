@@ -27,18 +27,16 @@ pub use models::{
     whisper_slug,
 };
 pub use tts::SentenceChunker;
-pub use wakeword::{is_interrupt_sleep_phrase, is_sleep_phrase, is_standby_sleep_phrase};
+pub use wakeword::{
+    DEFAULT_GOODBYE_THRESHOLD, is_interrupt_sleep_phrase,
+    is_interrupt_sleep_phrase_with_threshold, is_resume_phrase, is_sleep_phrase,
+    is_sleep_phrase_with_threshold, is_standby_sleep_phrase,
+    is_standby_sleep_phrase_with_threshold,
+};
 pub use worker::{VoiceCommand, VoiceEvent, VoiceHandle, WakeCallback};
 
 #[cfg(test)]
 mod tests;
-
-/// Front flag name for headless local voice mode.
-pub const FRONT: &str = "voice";
-/// Flag enabling local voice alongside another front.
-pub const WITH_VOICE_FLAG: &str = "with-voice";
-/// Origin identifier for decisions and logs.
-pub const ORIGIN: &str = "jarvis-voice";
 
 /// Parses a spoken reply to an approval prompt into `Some(true)` (allow),
 /// `Some(false)` (deny), or `None` (ambiguous).
@@ -46,7 +44,13 @@ pub fn parse_voice_approval(text: &str) -> Option<bool> {
     let normalized: String = text
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' || c == '\u{2019}' {
+                if c == '\u{2019}' { '\'' } else { c }
+            } else {
+                ' '
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -85,16 +89,15 @@ pub fn parse_voice_approval(text: &str) -> Option<bool> {
         "affirmative",
     ];
 
-    if DENY_PHRASES
-        .iter()
-        .any(|phrase| cleaned == *phrase || cleaned.starts_with(&format!("{phrase} ")))
-    {
+    let matches_prefix = |phrase: &str| {
+        cleaned
+            .strip_prefix(phrase)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    if DENY_PHRASES.iter().copied().any(matches_prefix) {
         return Some(false);
     }
-    if ALLOW_PHRASES
-        .iter()
-        .any(|phrase| cleaned == *phrase || cleaned.starts_with(&format!("{phrase} ")))
-    {
+    if ALLOW_PHRASES.iter().copied().any(matches_prefix) {
         return Some(true);
     }
     None

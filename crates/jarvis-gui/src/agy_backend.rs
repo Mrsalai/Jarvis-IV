@@ -183,18 +183,64 @@ pub fn fetch_agy_models(custom_path: &str) -> Result<Vec<String>, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|err| format!("Failed to run `agy models`: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    let waiter_stdout = child.stdout.take();
+    let waiter_stderr = child.stderr.take();
+    let wait_res = thread::Builder::new()
+        .name("jarvis-agy-models".to_owned())
+        .spawn(move || {
+            let stdout_thread = waiter_stdout.map(|mut stream| {
+                thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stream.read_to_string(&mut buf);
+                    buf
+                })
+            });
+            let stderr_thread = waiter_stderr.map(|mut stream| {
+                thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stream.read_to_string(&mut buf);
+                    buf
+                })
+            });
+            let status = child.wait();
+            let stdout = stdout_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let _ = done_tx.send(());
+            (status, stdout, stderr)
+        })
+        .map_err(|err| format!("Failed to spawn `agy models` waiter: {err}"))?;
+    if done_rx
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .is_err()
+    {
+        // Best-effort kill isn't possible after moving `child` into the waiter thread,
+        // so detach and return a clear timeout error without polling sleep.
+        drop(wait_res);
+        return Err("`agy models` timed out. Run `agy login` if needed.".to_owned());
+    }
+    let (status_res, stdout, stderr) = wait_res
+        .join()
+        .map_err(|_| "`agy models` waiter thread panicked.".to_owned())?;
+    let status = status_res.map_err(|err| format!("Failed waiting for `agy models`: {err}"))?;
     let models = parse_agy_models_output(&stdout);
     if !models.is_empty() {
         return Ok(models);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let msg = stderr.trim();
     if msg.is_empty() {
-        Err("`agy models` returned no models. Run `agy login` if needed.".to_owned())
+        Err(if !status.success() {
+            format!("`agy models` exited with status {status}. Run `agy login` if needed.")
+        } else {
+            "`agy models` returned no models. Run `agy login` if needed.".to_owned()
+        })
     } else {
         Err(format!("`agy models` failed: {msg}"))
     }
@@ -224,6 +270,11 @@ impl AgyBackend {
         }
     }
 
+    /// Returns true if this backend already holds an active `agy` conversation ID.
+    pub fn has_conversation(&self) -> bool {
+        self.conversation_id.lock().is_ok_and(|g| g.is_some())
+    }
+
     /// Updates the system prompt sent on subsequent `agy` turns.
     pub fn set_persona_prompt(&mut self, prompt: String) {
         self.persona_prompt = prompt;
@@ -238,22 +289,29 @@ impl AgyBackend {
         }
     }
 
-    /// Terminates any in-flight `agy` turn.
+    /// Terminates any in-flight `agy` turn without blocking the caller on process exit.
     pub fn cancel(&self) {
         if let Ok(guard) = self.cancelled.lock() {
             guard.store(true, Ordering::Release);
         }
-        if let Ok(mut guard) = self.active_child.lock()
-            && let Some((_, mut child)) = guard.take()
-        {
+        let child = self
+            .active_child
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((_, mut child)) = child {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = thread::Builder::new()
+                .name("jarvis-agy-reaper".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
         }
     }
 
     /// Sends a user prompt to `agy` on a background thread and streams
     /// [`AgentEvent`] updates back over `evt_tx`.
-    pub fn send_message(&self, text: String, evt_tx: Sender<AgentEvent>) {
+    pub fn send_message(&self, text: String, ui_turn_id: u64, evt_tx: Sender<AgentEvent>) {
         self.cancel();
         let turn_id = self.turn_seq.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -268,9 +326,15 @@ impl AgyBackend {
         let active_child = Arc::clone(&self.active_child);
         let turn_seq = Arc::clone(&self.turn_seq);
 
-        let _ = thread::Builder::new()
+        let evt_tx_thread = evt_tx.clone();
+        let spawn_res = thread::Builder::new()
             .name("jarvis-agy-turn".to_owned())
             .spawn(move || {
+                let evt_tx = evt_tx_thread;
+                let is_current = || {
+                    !cancelled.load(Ordering::Acquire)
+                        && turn_seq.load(Ordering::Acquire) == turn_id
+                };
                 let existing_conv = conversation_id.lock().ok().and_then(|g| g.clone());
                 let prompt = if existing_conv.is_none() && !persona_prompt.is_empty() {
                     format!("{persona_prompt}\n\nUser: {text}")
@@ -304,11 +368,15 @@ impl AgyBackend {
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(err) => {
-                        let _ = evt_tx.send(AgentEvent::Error(format!(
-                            "Failed to launch Antigravity CLI ({}): {err}",
-                            exe.display()
-                        )));
-                        let _ = evt_tx.send(AgentEvent::TurnFinished);
+                        if is_current() {
+                            let _ = evt_tx.send(AgentEvent::Error(format!(
+                                "Failed to launch Antigravity CLI ({}): {err}",
+                                exe.display()
+                            )));
+                            let _ = evt_tx.send(AgentEvent::TurnFinished {
+                                turn_id: ui_turn_id,
+                            });
+                        }
                         return;
                     }
                 };
@@ -325,21 +393,39 @@ impl AgyBackend {
                         })
                         .ok()
                 });
-                if let Ok(mut guard) = active_child.lock() {
-                    if cancelled.load(Ordering::Acquire)
-                        || turn_seq.load(Ordering::Acquire) != turn_id
-                    {
-                        drop(guard);
+                match active_child.lock() {
+                    Ok(mut guard) => {
+                        if cancelled.load(Ordering::Acquire)
+                            || turn_seq.load(Ordering::Acquire) != turn_id
+                        {
+                            drop(guard);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if let Some(Some(handle)) = stderr_handle {
+                                let _ = handle.join();
+                            }
+                            return;
+                        }
+                        if let Some((_, mut prev)) = guard.replace((turn_id, child)) {
+                            let _ = prev.kill();
+                            let _ = prev.wait();
+                        }
+                    }
+                    Err(_) => {
                         let _ = child.kill();
                         let _ = child.wait();
                         if let Some(Some(handle)) = stderr_handle {
                             let _ = handle.join();
                         }
+                        if is_current() {
+                            let _ = evt_tx.send(AgentEvent::Error(
+                                "Internal lock error running Antigravity CLI.".to_owned(),
+                            ));
+                            let _ = evt_tx.send(AgentEvent::TurnFinished {
+                                turn_id: ui_turn_id,
+                            });
+                        }
                         return;
-                    }
-                    if let Some((_, mut prev)) = guard.replace((turn_id, child)) {
-                        let _ = prev.kill();
-                        let _ = prev.wait();
                     }
                 }
 
@@ -347,35 +433,54 @@ impl AgyBackend {
                 let mut emitted_error = false;
                 if let Some(out) = stdout {
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        if cancelled.load(Ordering::Acquire) {
+                        if !is_current() {
                             break;
                         }
                         match parse_agy_stream_line(&line) {
                             Some(AgyStreamEvent::Init {
                                 conversation_id: cid,
                             }) => {
-                                if !cancelled.load(Ordering::Acquire)
-                                    && turn_seq.load(Ordering::Acquire) == turn_id
+                                if is_current()
                                     && let Ok(mut guard) = conversation_id.lock()
                                 {
                                     *guard = Some(cid);
                                 }
                             }
                             Some(AgyStreamEvent::TextDelta(delta)) => {
-                                emitted_any_delta = true;
-                                let _ = evt_tx.send(AgentEvent::TextDelta(delta));
+                                if is_current() {
+                                    emitted_any_delta = true;
+                                    let _ = evt_tx.send(AgentEvent::TextDelta {
+                                        text: delta,
+                                        turn_id: ui_turn_id,
+                                    });
+                                }
                             }
                             Some(AgyStreamEvent::ToolActivity { name, state }) => {
+                                if !is_current() {
+                                    continue;
+                                }
                                 if state.eq_ignore_ascii_case("ACTIVE") {
                                     let _ = evt_tx.send(AgentEvent::ToolStarted {
                                         name,
                                         args: String::new(),
+                                        turn_id: ui_turn_id,
                                     });
                                 } else if state.eq_ignore_ascii_case("DONE") {
                                     let _ = evt_tx.send(AgentEvent::ToolFinished {
                                         name,
                                         ok: true,
                                         summary: "completed".to_owned(),
+                                        turn_id: ui_turn_id,
+                                    });
+                                } else if state.eq_ignore_ascii_case("ERROR")
+                                    || state.eq_ignore_ascii_case("FAILED")
+                                    || state.eq_ignore_ascii_case("CANCELLED")
+                                {
+                                    let _ = evt_tx.send(AgentEvent::ToolFinished {
+                                        name,
+                                        ok: false,
+                                        summary: state.to_ascii_lowercase(),
+                                        turn_id: ui_turn_id,
                                     });
                                 }
                             }
@@ -385,9 +490,10 @@ impl AgyBackend {
                                 response,
                                 error,
                             }) => {
-                                if !cancelled.load(Ordering::Acquire)
-                                    && turn_seq.load(Ordering::Acquire) == turn_id
-                                    && let Some(c) = cid
+                                if !is_current() {
+                                    continue;
+                                }
+                                if let Some(c) = cid
                                     && let Ok(mut guard) = conversation_id.lock()
                                 {
                                     *guard = Some(c);
@@ -397,7 +503,10 @@ impl AgyBackend {
                                         && let Some(resp) =
                                             response.filter(|s| !s.trim().is_empty())
                                     {
-                                        let _ = evt_tx.send(AgentEvent::TextDelta(resp));
+                                        let _ = evt_tx.send(AgentEvent::TextDelta {
+                                            text: resp,
+                                            turn_id: ui_turn_id,
+                                        });
                                     }
                                 } else {
                                     emitted_error = true;
@@ -424,11 +533,11 @@ impl AgyBackend {
                     .and_then(|mut c| c.wait().ok())
                     .is_some_and(|s| s.success());
 
-                if !cancelled.load(Ordering::Acquire) {
-                    let err_buf = stderr_handle
-                        .flatten()
-                        .and_then(|h| h.join().ok())
-                        .unwrap_or_default();
+                let err_buf = stderr_handle
+                    .flatten()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if is_current() {
                     if !exit_ok && !emitted_error {
                         let msg = err_buf.trim();
                         if msg.is_empty() {
@@ -442,8 +551,24 @@ impl AgyBackend {
                             )));
                         }
                     }
-                    let _ = evt_tx.send(AgentEvent::TurnFinished);
+                    let _ = evt_tx.send(AgentEvent::TurnFinished {
+                        turn_id: ui_turn_id,
+                    });
                 }
             });
+        if let Err(err) = spawn_res {
+            let _ = evt_tx.send(AgentEvent::Error(format!(
+                "Failed to spawn Antigravity CLI worker thread: {err}"
+            )));
+            let _ = evt_tx.send(AgentEvent::TurnFinished {
+                turn_id: ui_turn_id,
+            });
+        }
+    }
+}
+
+impl Drop for AgyBackend {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }

@@ -298,7 +298,7 @@ pub fn shape_to_strokes(shape: &Value, map: Option<&CanvasMapping>) -> Result<Ve
             let p2 = map_pt((req_f64(shape, "x2")?, req_f64(shape, "y2")?), map);
             Ok(vec![vec![p1, p2]])
         }
-        "rect" | "rectangle" | "rounded_rect" => {
+        "rect" | "rectangle" => {
             let x = req_f64(shape, "x")?;
             let y = req_f64(shape, "y")?;
             let w = req_f64(shape, "width")?;
@@ -308,6 +308,45 @@ pub fn shape_to_strokes(shape: &Value, map: Option<&CanvasMapping>) -> Result<Ve
             let p2 = map_pt((x + w, y + h), map);
             let p3 = map_pt((x, y + h), map);
             Ok(vec![vec![p0, p1, p2, p3, p0]])
+        }
+        "rounded_rect" => {
+            let x = req_f64(shape, "x")?;
+            let y = req_f64(shape, "y")?;
+            let w = req_f64(shape, "width")?;
+            let h = req_f64(shape, "height")?;
+            let max_r = (w.abs().min(h.abs()) * 0.5).max(0.0);
+            let default_r = max_r * 0.3;
+            let raw_r = f64_field(shape, "radius", default_r).clamp(0.0, max_r);
+            if raw_r <= 1e-6 {
+                let p0 = map_pt((x, y), map);
+                let p1 = map_pt((x + w, y), map);
+                let p2 = map_pt((x + w, y + h), map);
+                let p3 = map_pt((x, y + h), map);
+                return Ok(vec![vec![p0, p1, p2, p3, p0]]);
+            }
+            let x0 = x.min(x + w);
+            let y0 = y.min(y + h);
+            let x1 = x.max(x + w);
+            let y1 = y.max(y + h);
+            let segs = 6usize;
+            let mut pts = Vec::with_capacity((segs + 1) * 4 + 1);
+            let corners = [
+                (x1 - raw_r, y0 + raw_r, -std::f64::consts::FRAC_PI_2, 0.0),
+                (x1 - raw_r, y1 - raw_r, 0.0, std::f64::consts::FRAC_PI_2),
+                (x0 + raw_r, y1 - raw_r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+                (x0 + raw_r, y0 + raw_r, std::f64::consts::PI, 1.5 * std::f64::consts::PI),
+            ];
+            for (cx, cy, a0, a1) in corners {
+                for i in 0..=segs {
+                    let t = i as f64 / segs as f64;
+                    let a = a0 + (a1 - a0) * t;
+                    pts.push(map_pt((cx + raw_r * a.cos(), cy + raw_r * a.sin()), map));
+                }
+            }
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            Ok(vec![pts])
         }
         "circle" => {
             let (cx, cy) = map_pt((req_f64(shape, "cx")?, req_f64(shape, "cy")?), map);
@@ -511,7 +550,20 @@ pub fn execute_draw_shapes(args: &Value) -> Result<String> {
 
 fn parse_hex_color(raw: &str, opacity: f32) -> Option<Rgba<u8>> {
     let hex = raw.trim().trim_start_matches('#');
+    let nibble = |s: &str| u8::from_str_radix(s, 16).ok().map(|v| v * 17);
     let (r, g, b, a) = match hex.len() {
+        3 => (
+            nibble(hex.get(0..1)?)?,
+            nibble(hex.get(1..2)?)?,
+            nibble(hex.get(2..3)?)?,
+            255u8,
+        ),
+        4 => (
+            nibble(hex.get(0..1)?)?,
+            nibble(hex.get(1..2)?)?,
+            nibble(hex.get(2..3)?)?,
+            nibble(hex.get(3..4)?)?,
+        ),
         6 => (
             u8::from_str_radix(hex.get(0..2)?, 16).ok()?,
             u8::from_str_radix(hex.get(2..4)?, 16).ok()?,
@@ -631,29 +683,48 @@ fn draw_thick_segment(
     let r_outer = r + 0.5;
     let r_outer_sq = r_outer * r_outer;
     let pad = r.ceil() as i32 + 2;
+    let w_max = img.width() as i32 - 1;
+    let h_max = img.height() as i32 - 1;
     let x_min = (p0.0.min(p1.0).floor() as i32)
         .saturating_sub(pad)
         .max(0);
     let x_max = (p0.0.max(p1.0).ceil() as i32)
         .saturating_add(pad)
-        .min(img.width() as i32 - 1);
+        .min(w_max);
     let y_min = (p0.1.min(p1.1).floor() as i32)
         .saturating_sub(pad)
         .max(0);
     let y_max = (p0.1.max(p1.1).ceil() as i32)
         .saturating_add(pad)
-        .min(img.height() as i32 - 1);
+        .min(h_max);
     if x_min > x_max || y_min > y_max {
         return;
     }
     let vx = p1.0 - p0.0;
     let vy = p1.1 - p0.1;
     let len_sq = vx * vx + vy * vy;
+    let seg_len = len_sq.sqrt();
+    let is_steep = vy.abs() > 1e-4;
+    let x_half_span = if is_steep && seg_len > 1e-9 {
+        r_outer * seg_len / vy.abs() + 1.5
+    } else {
+        (x_max - x_min) as f64 + 1.5
+    };
+    let (seg_y_lo, seg_y_hi) = if p0.1 <= p1.1 { (p0, p1) } else { (p1, p0) };
 
     for y in y_min..=y_max {
         let fy = y as f64 + 0.5;
+        let (row_x_min, row_x_max) = if is_steep {
+            let t_y = ((fy - seg_y_lo.1) / (seg_y_hi.1 - seg_y_lo.1)).clamp(0.0, 1.0);
+            let x_center = seg_y_lo.0 + (seg_y_hi.0 - seg_y_lo.0) * t_y;
+            let lo = ((x_center - x_half_span).floor() as i32).max(x_min);
+            let hi = ((x_center + x_half_span).ceil() as i32).min(x_max);
+            (lo, hi)
+        } else {
+            (x_min, x_max)
+        };
         let dy0 = fy - p0.1;
-        for x in x_min..=x_max {
+        for x in row_x_min..=row_x_max {
             let fx = x as f64 + 0.5;
             let dx0 = fx - p0.0;
             let t = if len_sq > 1e-9 {
@@ -757,6 +828,35 @@ fn fill_ellipse_aa(img: &mut RgbaImage, cx: f64, cy: f64, rx: f64, ry: f64, colo
     }
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename(raw: Option<&str>, default_prefix: &str, ext: &str) -> String {
     if let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         let base = Path::new(name)
@@ -765,10 +865,14 @@ fn sanitize_filename(raw: Option<&str>, default_prefix: &str, ext: &str) -> Stri
             .unwrap_or(default_prefix);
         let cleaned: String = base
             .chars()
+            .take(80)
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
         let trimmed = cleaned.trim_matches('_');
         if !trimmed.is_empty() {
+            if is_windows_reserved_stem(trimmed) {
+                return format!("_{trimmed}.{ext}");
+            }
             return format!("{trimmed}.{ext}");
         }
     }
@@ -798,7 +902,9 @@ pub fn execute_render_picture(args: &Value) -> Result<String> {
         bail!("too many layers ({}); max is {MAX_RENDER_LAYERS}", layers.len());
     }
 
-    for layer in layers {
+    let mut rendered_layers = 0usize;
+    let mut skipped_errors: Vec<String> = Vec::new();
+    for (idx, layer) in layers.iter().enumerate() {
         if desktop_control::emergency_stop_requested() {
             bail!("Emergency stop triggered during picture rendering.");
         }
@@ -827,41 +933,75 @@ pub fn execute_render_picture(args: &Value) -> Result<String> {
             .trim()
             .to_ascii_lowercase();
 
+        let needs_strokes = stroke_col.is_some()
+            || (fill_col.is_some()
+                && matches!(
+                    kind.as_str(),
+                    "rect" | "rectangle" | "rounded_rect" | "polygon" | "star"
+                ));
+        let cached_strokes = if needs_strokes {
+            match shape_to_strokes(layer, layer_map.as_ref()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    skipped_errors.push(format!("layer {idx}: {err:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut drew_layer = false;
         if let Some(fc) = fill_col {
             match kind.as_str() {
                 "circle" => {
-                    if let (Ok(cx), Ok(cy), Ok(r)) = (req_f64(layer, "cx"), req_f64(layer, "cy"), req_f64(layer, "r")) {
-                        let (mcx, mcy) = map_pt((cx, cy), layer_map.as_ref());
-                        let mr = layer_map.as_ref().map_or(r, |m| m.map_scalar(r));
-                        fill_circle_aa(&mut img, mcx, mcy, mr, fc);
+                    match (req_f64(layer, "cx"), req_f64(layer, "cy"), req_f64(layer, "r")) {
+                        (Ok(cx), Ok(cy), Ok(r)) => {
+                            let (mcx, mcy) = map_pt((cx, cy), layer_map.as_ref());
+                            let mr = layer_map.as_ref().map_or(r, |m| m.map_scalar(r));
+                            fill_circle_aa(&mut img, mcx, mcy, mr, fc);
+                            drew_layer = true;
+                        }
+                        _ => skipped_errors.push(format!("layer {idx}: circle requires cx, cy, r")),
                     }
                 }
                 "ellipse" => {
-                    if let (Ok(cx), Ok(cy), Ok(rx), Ok(ry)) = (
+                    match (
                         req_f64(layer, "cx"),
                         req_f64(layer, "cy"),
                         req_f64(layer, "rx"),
                         req_f64(layer, "ry"),
                     ) {
-                        let (mcx, mcy) = map_pt((cx, cy), layer_map.as_ref());
-                        let mrx = layer_map.as_ref().map_or(rx, |m| m.map_rx(rx));
-                        let mry = layer_map.as_ref().map_or(ry, |m| m.map_ry(ry));
-                        fill_ellipse_aa(&mut img, mcx, mcy, mrx, mry, fc);
+                        (Ok(cx), Ok(cy), Ok(rx), Ok(ry)) => {
+                            let (mcx, mcy) = map_pt((cx, cy), layer_map.as_ref());
+                            let mrx = layer_map.as_ref().map_or(rx, |m| m.map_rx(rx));
+                            let mry = layer_map.as_ref().map_or(ry, |m| m.map_ry(ry));
+                            fill_ellipse_aa(&mut img, mcx, mcy, mrx, mry, fc);
+                            drew_layer = true;
+                        }
+                        _ => skipped_errors
+                            .push(format!("layer {idx}: ellipse requires cx, cy, rx, ry")),
                     }
                 }
                 "rect" | "rectangle" | "rounded_rect" | "polygon" | "star" => {
-                    if let Ok(strokes) = shape_to_strokes(layer, layer_map.as_ref())
+                    if let Some(strokes) = cached_strokes.as_ref()
                         && let Some(pts) = strokes.first()
                     {
                         fill_polygon(&mut img, pts, fc);
+                        drew_layer = true;
                     }
                 }
-                _ => {}
+                other if !other.is_empty() => {
+                    skipped_errors.push(format!("layer {idx}: unsupported fill shape '{other}'"));
+                }
+                _ => {
+                    skipped_errors.push(format!("layer {idx}: missing 'type' field"));
+                }
             }
         }
 
         if let Some(sc) = stroke_col
-            && let Ok(strokes) = shape_to_strokes(layer, layer_map.as_ref())
+            && let Some(strokes) = cached_strokes
         {
             for pts in strokes {
                 for w in pts.windows(2) {
@@ -870,7 +1010,18 @@ pub fn execute_render_picture(args: &Value) -> Result<String> {
                     }
                 }
             }
+            drew_layer = true;
         }
+        if drew_layer {
+            rendered_layers = rendered_layers.saturating_add(1);
+        }
+    }
+
+    if !layers.is_empty() && rendered_layers == 0 && !skipped_errors.is_empty() {
+        bail!(
+            "No valid layers rendered ({}).",
+            skipped_errors.join("; ")
+        );
     }
 
     let dir: PathBuf = pictures_dir();
@@ -886,11 +1037,19 @@ pub fn execute_render_picture(args: &Value) -> Result<String> {
         let _ = open::that_detached(&out_path);
     }
 
-    Ok(format!(
-        "Rendered {width}x{height} picture with {} layer(s) to {}.",
-        layers.len(),
-        out_path.display()
-    ))
+    if skipped_errors.is_empty() {
+        Ok(format!(
+            "Rendered {width}x{height} picture with {rendered_layers} layer(s) to {}.",
+            out_path.display()
+        ))
+    } else {
+        Ok(format!(
+            "Rendered {width}x{height} picture with {rendered_layers}/{} layer(s) to {} (skipped: {}).",
+            layers.len(),
+            out_path.display(),
+            skipped_errors.join("; ")
+        ))
+    }
 }
 
 /// Arranges multiple desktop windows into a coordinated workspace layout in one call.
@@ -899,12 +1058,17 @@ pub fn execute_arrange_workspace(args: &Value, cfg: &DesktopControlConfig) -> Re
         .get("slots")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("missing 'slots' array"))?;
+    const MAX_SLOTS: usize = 16;
     if slots.is_empty() {
         bail!("'slots' array cannot be empty");
+    }
+    if slots.len() > MAX_SLOTS {
+        bail!("too many workspace slots ({}); max is {MAX_SLOTS}", slots.len());
     }
 
     let mut summary = Vec::with_capacity(slots.len());
     for slot in slots {
+        desktop_control::wait_if_paused()?;
         if desktop_control::emergency_stop_requested() {
             bail!("Emergency stop triggered during workspace arrangement.");
         }
@@ -930,18 +1094,25 @@ pub fn execute_arrange_workspace(args: &Value, cfg: &DesktopControlConfig) -> Re
             desktop_control::check_url_policy(app, cfg)?;
         } else {
             desktop_control::check_app_policy(app, cfg)?;
+            desktop_control::check_window_policy(app, cfg)?;
         }
-        desktop_control::check_window_policy(app, cfg)?;
 
-        let mut found = desktop_control::find_window_matching(app).is_some();
+        let mut matched_window = desktop_control::find_window_matching(app);
+        if let Some(window) = &matched_window {
+            desktop_control::check_window_policy(&window.title, cfg)?;
+        }
+        let mut found = matched_window.is_some();
         if !found && launch_if_missing {
             desktop_control::launch_app(app)?;
             for _ in 0..10 {
+                desktop_control::wait_if_paused()?;
                 if desktop_control::emergency_stop_requested() {
                     bail!("Emergency stop triggered while waiting for '{app}'.");
                 }
                 std::thread::sleep(Duration::from_millis(250));
-                if desktop_control::find_window_matching(app).is_some() {
+                matched_window = desktop_control::find_window_matching(app);
+                if let Some(window) = &matched_window {
+                    desktop_control::check_window_policy(&window.title, cfg)?;
                     found = true;
                     break;
                 }
@@ -951,8 +1122,11 @@ pub fn execute_arrange_workspace(args: &Value, cfg: &DesktopControlConfig) -> Re
             summary.push(format!("{app}: not open"));
             continue;
         }
-        if let Some(mon_idx) = monitor {
-            let _ = desktop_control::move_window_to_monitor_index(app, mon_idx);
+        if let Some(mon_idx) = monitor
+            && let Err(err) = desktop_control::move_window_to_monitor_index(app, mon_idx)
+        {
+            summary.push(format!("{app}: {err:#}"));
+            continue;
         }
         let res = match layout.as_str() {
             "maximize" | "max" => desktop_control::maximize_window(app),

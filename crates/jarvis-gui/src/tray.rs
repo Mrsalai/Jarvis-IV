@@ -21,6 +21,7 @@ pub enum TrayEvent {
     ToggleLaunchOnStartup,
     ToggleEmergencyStop,
     HotkeySummon,
+    HotkeyInterrupt,
     Quit,
 }
 
@@ -68,12 +69,12 @@ impl TrayHandle {
         #[cfg(target_os = "windows")]
         {
             let raw = self.hwnd.swap(-1, Ordering::SeqCst);
-            if raw > 0 {
+            if raw != 0 && raw != -1 {
                 // SAFETY: `raw` is a valid HWND created by this handle's tray thread until destroyed.
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                         raw as _,
-                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        win32_tray::WM_TRAY_SHUTDOWN,
                         0,
                         0,
                     );
@@ -104,27 +105,29 @@ mod win32_tray {
     use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
-        IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-        PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetSystemMetrics, HICON, ICONINFO, IDI_APPLICATION, IsWindow, LoadIconW, MF_CHECKED,
+        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     use super::TrayEvent;
 
     const WM_TRAYICON: u32 = WM_APP + 42;
+    pub(super) const WM_TRAY_SHUTDOWN: u32 = WM_APP + 43;
     const TRAY_ICON_ID: u32 = 1;
     const HOTKEY_SUMMON_ID: i32 = 1;
+    const HOTKEY_INTERRUPT_ID: i32 = 2;
 
     const CMD_OPEN_GUI: usize = 1001;
     const CMD_OPEN_SETTINGS: usize = 1002;
@@ -135,6 +138,7 @@ mod win32_tray {
     const CMD_EMERGENCY_STOP: usize = 1007;
     const CMD_QUIT: usize = 1008;
     const CMD_TOGGLE_STARTUP: usize = 1009;
+    const CMD_INTERRUPT: usize = 1011;
 
     struct TrayContext {
         tx: Sender<TrayEvent>,
@@ -152,34 +156,45 @@ mod win32_tray {
     }
 
     fn create_reactor_icon() -> HICON {
-        // 16x16 BGRA cyan glowing Arc Reactor dot.
-        const SIZE: i32 = 16;
-        let mut color_pixels = vec![0u32; (SIZE * SIZE) as usize];
-        let mut mask_bytes = vec![0xFFu8; ((SIZE * SIZE) / 8) as usize];
-        let center = 7.5f32;
-        for y in 0..SIZE {
-            for x in 0..SIZE {
+        // Premultiplied BGRA cyan glowing Arc Reactor dot sized for the current DPI.
+        let size = unsafe {
+            let cx = GetSystemMetrics(SM_CXSMICON);
+            let cy = GetSystemMetrics(SM_CYSMICON);
+            cx.max(cy).clamp(16, 64)
+        };
+        let mut color_pixels = vec![0u32; (size * size) as usize];
+        let mask_stride = ((size as usize).div_ceil(16)) * 2;
+        let mut mask_bytes = vec![0xFFu8; mask_stride * size as usize];
+        let center = (size as f32 - 1.0) * 0.5;
+        let inv_r = 1.0 / center.max(1.0);
+        for y in 0..size {
+            for x in 0..size {
                 let dx = x as f32 - center;
                 let dy = y as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let idx = (y * SIZE + x) as usize;
-                let (a, r, g, b) = if dist <= 2.4 {
+                let dist = (dx * dx + dy * dy).sqrt() * inv_r;
+                let idx = (y * size + x) as usize;
+                let (a, r, g, b) = if dist <= 0.32 {
                     (255u32, 235u32, 252u32, 255u32)
-                } else if dist <= 4.3 {
+                } else if dist <= 0.57 {
                     (255u32, 34u32, 211u32, 238u32)
-                } else if (5.3..=7.2).contains(&dist) {
+                } else if (0.71..=0.95).contains(&dist) {
                     (230u32, 22u32, 175u32, 220u32)
-                } else if dist <= 7.6 {
+                } else if dist <= 1.01 {
                     (110u32, 10u32, 95u32, 140u32)
                 } else {
                     (0u32, 0u32, 0u32, 0u32)
                 };
+                // Premultiply RGB by alpha so Explorer alpha blending never overflows (b > a).
+                let pr = (r * a + 127) / 255;
+                let pg = (g * a + 127) / 255;
+                let pb = (b * a + 127) / 255;
                 if let Some(slot) = color_pixels.get_mut(idx) {
-                    *slot = (a << 24) | (r << 16) | (g << 8) | b;
+                    *slot = (a << 24) | (pr << 16) | (pg << 8) | pb;
                 }
                 if a > 0 {
-                    let byte_idx = idx / 8;
-                    let bit = 7 - (idx % 8);
+                    let row_off = y as usize * mask_stride;
+                    let byte_idx = row_off + (x as usize / 8);
+                    let bit = 7 - (x as usize % 8);
                     if let Some(byte) = mask_bytes.get_mut(byte_idx) {
                         *byte &= !(1u8 << bit);
                     }
@@ -190,8 +205,8 @@ mod win32_tray {
         // SAFETY: Creating standard GDI bitmaps and an icon from initialized buffers, then freeing the bitmaps.
         unsafe {
             let hbm_color = CreateBitmap(
-                SIZE,
-                SIZE,
+                size,
+                size,
                 1,
                 32,
                 color_pixels.as_ptr().cast(),
@@ -200,8 +215,8 @@ mod win32_tray {
                 return 0;
             }
             let hbm_mask = CreateBitmap(
-                SIZE,
-                SIZE,
+                size,
+                size,
                 1,
                 1,
                 mask_bytes.as_ptr().cast(),
@@ -244,6 +259,7 @@ mod win32_tray {
                 (CMD_TOGGLE_HUD, "Show / Hide Floating HUD", MF_STRING),
                 (0, "", MF_SEPARATOR),
                 (CMD_LISTEN_NOW, "Listen Now", MF_STRING),
+                (CMD_INTERRUPT, "Pause / Resume Actions (Alt+Shift+J)", MF_STRING),
                 (CMD_TOGGLE_MUTE, "Mute / Unmute Mic", MF_STRING),
                 (CMD_EMERGENCY_STOP, "Emergency Stop", MF_STRING),
                 (0, "", MF_SEPARATOR),
@@ -273,7 +289,9 @@ mod win32_tray {
                 hwnd,
                 ptr::null(),
             );
-            let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+            if IsWindow(hwnd) != 0 {
+                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
             let _ = DestroyMenu(menu);
 
             let event = match cmd as usize {
@@ -282,6 +300,7 @@ mod win32_tray {
                 CMD_SETUP_WIZARD => Some(TrayEvent::OpenSetupWizard),
                 CMD_TOGGLE_HUD => Some(TrayEvent::ToggleHud),
                 CMD_LISTEN_NOW => Some(TrayEvent::ListenNow),
+                CMD_INTERRUPT => Some(TrayEvent::HotkeyInterrupt),
                 CMD_TOGGLE_MUTE => Some(TrayEvent::ToggleMute),
                 CMD_TOGGLE_STARTUP => Some(TrayEvent::ToggleLaunchOnStartup),
                 CMD_EMERGENCY_STOP => Some(TrayEvent::ToggleEmergencyStop),
@@ -322,24 +341,43 @@ mod win32_tray {
                 0
             }
             WM_HOTKEY => {
-                if wparam as i32 == HOTKEY_SUMMON_ID {
+                let id = wparam as i32;
+                if id == HOTKEY_SUMMON_ID {
                     TRAY_CTX.with(|cell| {
                         if let Some(ctx) = cell.borrow().as_ref() {
                             let _ = ctx.tx.send(TrayEvent::HotkeySummon);
                         }
                     });
+                } else if id == HOTKEY_INTERRUPT_ID {
+                    TRAY_CTX.with(|cell| {
+                        if let Some(ctx) = cell.borrow().as_ref() {
+                            let _ = ctx.tx.send(TrayEvent::HotkeyInterrupt);
+                        }
+                    });
                 }
                 0
             }
+            WM_TRAY_SHUTDOWN => {
+                // SAFETY: Requested internally by TrayHandle::shutdown().
+                unsafe { let _ = DestroyWindow(hwnd); };
+                0
+            }
             WM_CLOSE => {
+                // External close request: notify the app to quit cleanly before destroying.
+                TRAY_CTX.with(|cell| {
+                    if let Some(ctx) = cell.borrow().as_ref() {
+                        let _ = ctx.tx.send(TrayEvent::Quit);
+                    }
+                });
                 // SAFETY: Triggers WM_DESTROY to clean up the tray icon and exit the loop.
                 unsafe { let _ = DestroyWindow(hwnd); };
                 0
             }
             WM_DESTROY => {
-                // SAFETY: Unregisters our global summon hotkey before destroying the window.
+                // SAFETY: Unregisters our global hotkeys before destroying the window.
                 unsafe {
                     let _ = UnregisterHotKey(hwnd, HOTKEY_SUMMON_ID);
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_INTERRUPT_ID);
                 }
                 TRAY_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().take() {
@@ -412,8 +450,14 @@ mod win32_tray {
             if hwnd == 0 {
                 return;
             }
-            // Register global Alt+J summon hotkey (best effort; ignore if already bound).
+            // Register global Alt+J summon and Alt+Shift+J interrupt hotkeys (best effort).
             let _ = RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, b'J' as u32);
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_INTERRUPT_ID,
+                MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                b'J' as u32,
+            );
 
             let custom_icon = create_reactor_icon();
             let hicon = if custom_icon != 0 {
@@ -424,7 +468,7 @@ mod win32_tray {
 
             let mut tip_buf = [0u16; 128];
             let tip = "J.A.R.V.I.S. — Portable Assistant";
-            for (dst, src) in tip_buf.iter_mut().zip(tip.encode_utf16()) {
+            for (dst, src) in tip_buf.iter_mut().take(127).zip(tip.encode_utf16()) {
                 *dst = src;
             }
 

@@ -1,12 +1,3 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use anyhow::{Context, Result};
 use ort::environment::Environment;
 use ort::session::Session;
@@ -31,6 +22,35 @@ impl ExecutionDevice {
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
+fn parse_appx_version(package_name: &str) -> Vec<u32> {
+    package_name
+        .split('_')
+        .nth(1)
+        .map(|ver| ver.split('.').filter_map(|p| p.parse::<u32>().ok()).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn appx_matches_target_arch(package_name: &str) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        package_name.contains("_x64_")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        package_name.contains("_arm64_")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        package_name.contains("_x86_")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86")))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn find_appx_package_root(prefix: &str) -> Option<PathBuf> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
@@ -43,9 +63,9 @@ fn find_appx_package_root(prefix: &str) -> Option<PathBuf> {
         )
         .ok()?;
 
-    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+    let mut matches: Vec<(Vec<u32>, PathBuf)> = Vec::new();
     for name in repo.enum_keys().flatten() {
-        if !name.starts_with(prefix) {
+        if !name.starts_with(prefix) || !appx_matches_target_arch(&name) {
             continue;
         }
         if let Ok(sub) = repo.open_subkey_with_flags(&name, KEY_READ)
@@ -53,7 +73,7 @@ fn find_appx_package_root(prefix: &str) -> Option<PathBuf> {
         {
             let path = PathBuf::from(root);
             if path.is_dir() {
-                matches.push((name, path));
+                matches.push((parse_appx_version(&name), path));
             }
         }
     }
@@ -128,7 +148,7 @@ pub fn get_ort_env() -> Result<&'static Environment> {
         let builder = ort::init();
 
         builder
-            .with_name("jarvis-antigravity")
+            .with_name("jarvis")
             .build()
             .map_err(|e| e.to_string())
     });
@@ -178,11 +198,7 @@ pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Res
 
 /// Creates an ONNX Runtime session preferring DirectML GPU with `MinimumPower`
 /// preference (FP32-accurate), falling back to CPU if DirectML is unavailable.
-/// Used when GPU is selected or when NPU is unavailable in Auto mode.
-pub fn build_gpu_session(
-    model_path: &Path,
-    dim_overrides: &[(&str, i64)],
-) -> Result<(Session, ExecutionDevice)> {
+pub fn build_gpu_session(model_path: &Path) -> Result<(Session, ExecutionDevice)> {
     let env = get_ort_env()?;
 
     #[cfg(target_os = "windows")]
@@ -194,20 +210,14 @@ pub fn build_gpu_session(
             .error_on_failure();
 
         let dml_res: Result<Session> = (|| {
-            let mut builder = Session::builder(env)
+            let sess = Session::builder(env)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .with_inter_threads(1)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .with_parallel_execution(false)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .with_execution_providers([dml_ep])
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            for &(name, val) in dim_overrides {
-                builder = builder
-                    .with_dimension_override(name, val)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            let sess = builder
+                .map_err(|e| anyhow::anyhow!("{e}"))?
                 .commit_from_file(model_path)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(sess)

@@ -1,8 +1,8 @@
 //! Frameless, transparent, always-on-top floating holographic orb HUD.
 //!
-//! Mirrors the previous project's `mini_hud.rs` orb feel (bloom-in ease curve,
+//! Mirrors the previous project's `mini_hud.rs` orb feel (ease-out reveal curve,
 //! breathing speaking scale, draggable frameless viewport, persisted
-//! `hud_state.toml` placement, hover quick-actions) on Iced 0.14.
+//! `hud_state.toml` placement, live caption & inline approvals) on Iced 0.14.
 
 use std::path::PathBuf;
 
@@ -47,10 +47,22 @@ pub fn hud_caption_alpha(elapsed_secs: f32) -> f32 {
 /// Collapses whitespace/newlines and keeps the trailing `max_chars` so streaming
 /// replies stay readable inside the compact floating caption below the orb.
 pub fn format_hud_caption_tail(input: &str, max_chars: usize) -> String {
-    let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut collapsed = String::with_capacity(input.len());
+    for (i, word) in input.split_whitespace().enumerate() {
+        if i > 0 {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
     let count = collapsed.chars().count();
-    if count <= max_chars || max_chars <= 1 {
+    if count <= max_chars {
         return collapsed;
+    }
+    if max_chars == 1 {
+        return "\u{2026}".to_owned();
     }
     let skip = count - (max_chars - 1);
     let mut out = String::with_capacity(max_chars + 3);
@@ -70,7 +82,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     ai_text: &'a str,
     caption_alpha: f32,
     active_tool: Option<&'a str>,
-    approval_label: Option<&'a str>,
+    approval_label: Option<&str>,
     on_allow: Option<M>,
     on_deny: Option<M>,
     on_drag: M,
@@ -131,18 +143,26 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         )
         .on_press(allow_msg)
         .padding([4, 12])
-        .style(move |_theme: &Theme, _status| button::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                0.22,
-                0.86,
-                1.0,
-                0.92 * alpha,
-            ))),
-            border: Border {
-                radius: 6.0.into(),
-                ..Border::default()
-            },
-            ..button::Style::default()
+        .style(move |_theme: &Theme, status: button::Status| {
+            let mult = match status {
+                button::Status::Hovered => 1.0,
+                button::Status::Pressed => 0.72,
+                button::Status::Disabled => 0.4,
+                button::Status::Active => 0.90,
+            };
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.22,
+                    0.86,
+                    1.0,
+                    mult * alpha,
+                ))),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
         });
         let deny_btn = button(
             text("Deny")
@@ -151,18 +171,26 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         )
         .on_press(deny_msg)
         .padding([4, 12])
-        .style(move |_theme: &Theme, _status| button::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                0.75,
-                0.18,
-                0.22,
-                0.88 * alpha,
-            ))),
-            border: Border {
-                radius: 6.0.into(),
-                ..Border::default()
-            },
-            ..button::Style::default()
+        .style(move |_theme: &Theme, status: button::Status| {
+            let mult = match status {
+                button::Status::Hovered => 1.0,
+                button::Status::Pressed => 0.68,
+                button::Status::Disabled => 0.4,
+                button::Status::Active => 0.85,
+            };
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.75,
+                    0.18,
+                    0.22,
+                    mult * alpha,
+                ))),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
         });
         let approval_bar = container(
             column![
@@ -354,32 +382,45 @@ pub fn hud_placement_path(home: &PortableHome) -> PathBuf {
     home.hud_state()
 }
 
-/// Loads persisted floating HUD position, returning `Default` if missing or invalid.
+/// Loads persisted floating HUD position, returning `Default` if missing, invalid, or off-screen.
 pub fn load_hud_placement(home: &PortableHome) -> HudPlacement {
     let Ok(raw) = std::fs::read_to_string(hud_placement_path(home)) else {
         return HudPlacement::default();
     };
-    toml::from_str(&raw).unwrap_or_default()
+    let placement: HudPlacement = toml::from_str(&raw).unwrap_or_default();
+    if let Some(pt) = placement.point()
+        && !is_point_on_any_monitor(pt.x, pt.y)
+    {
+        return HudPlacement::default();
+    }
+    placement
+}
+
+#[cfg(target_os = "windows")]
+fn is_point_on_any_monitor(x: f32, y: f32) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let pt = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    // SAFETY: `MonitorFromPoint` is a read-only Win32 query accepting any `POINT`.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) };
+    hmon != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_point_on_any_monitor(_x: f32, _y: f32) -> bool {
+    true
 }
 
 /// Persists floating HUD position to `hud_state.toml` beside `jarvis.exe`.
 pub fn save_hud_placement(home: &PortableHome, placement: HudPlacement) -> Result<(), String> {
     let path = hud_placement_path(home);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    }
     let body = toml::to_string(&placement)
         .map_err(|err| format!("failed to serialize hud_state.toml: {err}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, body)
-        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&path);
-        std::fs::rename(&tmp, &path)
-            .map_err(|err| format!("failed to commit {}: {err}", path.display()))?;
-    }
-    Ok(())
+    crate::settings_io::atomic_write_file(&path, body.as_bytes())
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 /// Builds the frameless, transparent, taskbar-free floating HUD window settings.

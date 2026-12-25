@@ -316,11 +316,23 @@ pub fn ensure_portable_onnxruntime(home_root: &Path) -> Option<String> {
         }
         let _ = std::fs::create_dir_all(home_root);
         match std::fs::copy(&src, &dest) {
-            Ok(_) => Some(format!(
-                "Bundled onnxruntime.dll from {} into {}",
-                src.display(),
-                dest.display()
-            )),
+            Ok(_) => {
+                // Copy sibling runtime DLLs (e.g. DirectML / providers shared) when present.
+                if let Some(src_dir) = src.parent() {
+                    for sibling in ["onnxruntime_providers_shared.dll", "DirectML.dll"] {
+                        let sib_src = src_dir.join(sibling);
+                        let sib_dst = home_root.join(sibling);
+                        if sib_src.is_file() && !file_present(&sib_dst) {
+                            let _ = std::fs::copy(&sib_src, &sib_dst);
+                        }
+                    }
+                }
+                Some(format!(
+                    "Bundled onnxruntime.dll from {} into {}",
+                    src.display(),
+                    dest.display()
+                ))
+            }
             Err(err) => Some(format!(
                 "Could not bundle onnxruntime.dll from {}: {err}",
                 src.display()
@@ -552,50 +564,8 @@ fn run_download_worker(
     cancel: &AtomicBool,
     tx: &Sender<DownloadEvent>,
 ) -> Result<()> {
-    let missing = missing_download_specs(models_dir, settings, include_kokoro);
-    if missing.is_empty() {
-        let _ = tx.send(DownloadEvent::Finished {
-            transferred_files: 0,
-            target_dir: models_dir.to_path_buf(),
-        });
-        return Ok(());
-    }
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to create download runtime")?;
-
-    rt.block_on(async move {
-        let client = reqwest::Client::builder()
-            .user_agent("jarvis-standalone/0.1")
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(90))
-            .build()
-            .context("failed to build HTTP client for model downloads")?;
-
-        let total_files = missing.len();
-        let _ = tx.send(DownloadEvent::Started { total_files });
-
-        for (idx, spec) in missing.iter().enumerate() {
-            if cancel.load(Ordering::SeqCst) {
-                let _ = tx.send(DownloadEvent::Cancelled);
-                return Ok(());
-            }
-            download_one_file(&client, spec, idx, total_files, cancel, tx).await?;
-            let _ = tx.send(DownloadEvent::FileCompleted {
-                label: spec.label.clone(),
-                completed_files: idx + 1,
-                total_files,
-            });
-        }
-
-        let _ = tx.send(DownloadEvent::Finished {
-            transferred_files: total_files,
-            target_dir: models_dir.to_path_buf(),
-        });
-        Ok(())
-    })
+    let specs = build_download_specs(models_dir, settings, include_kokoro);
+    run_specs_download_worker(models_dir, specs, cancel, tx)
 }
 
 async fn download_one_file(
@@ -638,7 +608,7 @@ async fn download_one_file(
         let status_code = status.as_u16();
         let (start_offset, append) = if status_code == 206 && existing > 0 && attempt == 0 {
             (existing, true)
-        } else if (200..300).contains(&status_code) {
+        } else if status_code == 200 {
             (0u64, false)
         } else if status_code == 416 && existing > 0 && attempt == 0 {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -679,6 +649,7 @@ async fn download_one_file(
             file_total: total,
         }));
 
+        let mut hasher = if !append { Some(Sha256::new()) } else { None };
         let mut body = response.bytes_stream();
         while let Some(chunk_res) = body.next().await {
             if cancel.load(Ordering::SeqCst) {
@@ -687,6 +658,9 @@ async fn download_one_file(
             }
             let chunk = chunk_res
                 .with_context(|| format!("stream error while downloading {}", spec.label))?;
+            if let Some(h) = hasher.as_mut() {
+                h.update(&chunk);
+            }
             file.write_all(&chunk)
                 .await
                 .with_context(|| format!("failed writing {}", part_path.display()))?;
@@ -706,6 +680,11 @@ async fn download_one_file(
         file.flush().await?;
         drop(file);
 
+        if downloaded == 0 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            bail!("download returned 0 bytes for {}", spec.label);
+        }
+
         if let Some(expected_len) = total
             && downloaded != expected_len
         {
@@ -718,10 +697,20 @@ async fn download_one_file(
             );
         }
 
-        let part_for_hash = part_path.clone();
-        let hash = tokio::task::spawn_blocking(move || hash_file_sha256(&part_for_hash))
-            .await
-            .map_err(|err| anyhow::anyhow!("checksum task failed: {err}"))??;
+        let hash = if let Some(h) = hasher {
+            let digest = h.finalize();
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        } else {
+            let part_for_hash = part_path.clone();
+            tokio::task::spawn_blocking(move || hash_file_sha256(&part_for_hash))
+                .await
+                .map_err(|err| anyhow::anyhow!("checksum task failed: {err}"))??
+        };
 
         if let Some(expected) = expected_sha256.as_deref()
             && hash != expected
@@ -742,7 +731,9 @@ async fn download_one_file(
         tokio::fs::rename(&part_path, &spec.dest)
             .await
             .with_context(|| format!("failed moving {} into place", spec.dest.display()))?;
-        write_recorded_sha256(&spec.dest, &hash)?;
+        if let Err(err) = write_recorded_sha256(&spec.dest, &hash) {
+            tracing::warn!(error = %err, dest = %spec.dest.display(), "failed writing sha256 sidecar");
+        }
 
         let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
             completed_files,
@@ -785,7 +776,7 @@ fn run_bundle_worker(
     }
 
     // Also include extra local model files under known subdirectories (excluding cache/part).
-    for subdir in ["openwakeword", "vad", "whisper", "piper", "kokoro"] {
+    for subdir in ["openwakeword", "vad", "whisper", "piper", "kokoro", "embeddings"] {
         let sub_path = source_dir.join(subdir);
         if sub_path.is_dir() {
             collect_extra_model_files(&sub_path, source_dir, target_dir, &mut seen_rel, &mut pairs);
@@ -801,6 +792,7 @@ fn run_bundle_worker(
 
     let total_files = pairs.len();
     let _ = tx.send(DownloadEvent::Started { total_files });
+    let mut copy_buf = vec![0u8; 512 * 1024];
 
     for (idx, (label, src, dest)) in pairs.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
@@ -815,7 +807,7 @@ fn run_bundle_worker(
             });
             continue;
         }
-        copy_one_file(label, src, dest, idx, total_files, cancel, tx)?;
+        copy_one_file(label, src, dest, idx, total_files, cancel, tx, &mut copy_buf)?;
         let _ = tx.send(DownloadEvent::FileCompleted {
             label: label.clone(),
             completed_files: idx + 1,
@@ -878,6 +870,7 @@ fn copy_one_file(
     total_files: usize,
     cancel: &AtomicBool,
     tx: &Sender<DownloadEvent>,
+    buf: &mut [u8],
 ) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
@@ -890,7 +883,6 @@ fn copy_one_file(
     let mut output = std::fs::File::create(&part_path)
         .with_context(|| format!("failed to create temp file {}", part_path.display()))?;
 
-    let mut buf = vec![0u8; 512 * 1024];
     let mut copied = 0u64;
     let mut last_reported = 0u64;
     loop {
@@ -900,7 +892,7 @@ fn copy_one_file(
             bail!("bundle cancelled");
         }
         let read = input
-            .read(&mut buf)
+            .read(buf)
             .with_context(|| format!("failed reading {}", src.display()))?;
         if read == 0 {
             break;

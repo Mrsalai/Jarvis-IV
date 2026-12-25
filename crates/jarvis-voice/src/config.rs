@@ -99,6 +99,9 @@ pub struct WakeWordConfig {
     pub threshold: f32,
     /// Bare "Jarvis" alias classifier threshold.
     pub jarvis_alias_threshold: f32,
+    /// Sensitivity threshold for goodbye / sleep phrase fuzzy matching.
+    /// Lower = accepts more ASR mishearings, higher = stricter exact wording.
+    pub goodbye_threshold: f32,
     /// Minimum milliseconds between wake triggers.
     pub cooldown_ms: u64,
     /// Consecutive 80 ms frames required above threshold.
@@ -114,6 +117,7 @@ impl Default for WakeWordConfig {
             enabled: true,
             threshold: 0.5,
             jarvis_alias_threshold: 0.25,
+            goodbye_threshold: crate::wakeword::DEFAULT_GOODBYE_THRESHOLD,
             cooldown_ms: 2000,
             consecutive_frames: 1,
             prompt_delay_ms: 550,
@@ -258,16 +262,19 @@ impl ModelPaths {
         let whisper_dir = {
             let slug = crate::models::whisper_slug(&settings.stt.repo_id);
             let preferred = (!slug.is_empty()).then(|| root.join("whisper").join(&slug));
-            if let Some(dir) = preferred
+            if let Some(dir) = preferred.as_ref()
                 && dir.is_dir()
             {
-                dir
+                dir.clone()
             } else {
                 let small = root.join("whisper").join("openai__whisper-small.en");
+                let base = root.join("whisper").join("openai__whisper-base.en");
                 if small.is_dir() {
                     small
+                } else if base.is_dir() {
+                    base
                 } else {
-                    root.join("whisper").join("openai__whisper-base.en")
+                    preferred.unwrap_or(small)
                 }
             }
         };

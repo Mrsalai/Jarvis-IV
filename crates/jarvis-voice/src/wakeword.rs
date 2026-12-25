@@ -1,12 +1,3 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use anyhow::{Context, Result};
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -88,13 +79,6 @@ fn tokenize_with_spans(text: &str) -> Vec<TranscriptWord> {
     words
 }
 
-fn normalize_words(text: &str) -> Vec<String> {
-    tokenize_with_spans(text)
-        .into_iter()
-        .map(|w| w.norm)
-        .collect()
-}
-
 fn levenshtein_distance(a: &str, b: &str) -> usize {
     let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
@@ -103,23 +87,24 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
     let mut curr = vec![0usize; n + 1];
 
     for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
+        if let Some(slot) = curr.get_mut(0) {
+            *slot = i + 1;
+        }
         for (j, &bc) in b_chars.iter().enumerate() {
             let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            let del = prev.get(j + 1).copied().unwrap_or(0) + 1;
+            let ins = curr.get(j).copied().unwrap_or(0) + 1;
+            let sub = prev.get(j).copied().unwrap_or(0) + cost;
+            if let Some(slot) = curr.get_mut(j + 1) {
+                *slot = del.min(ins).min(sub);
+            }
         }
         std::mem::swap(&mut prev, &mut curr);
     }
-    prev[n]
+    prev.get(n).copied().unwrap_or(a_chars.len().max(n))
 }
 
 fn wake_word_matches(heard: &str, target: &str) -> bool {
-    let heard = heard
-        .strip_suffix("'s")
-        .or_else(|| heard.strip_suffix("\u{2019}s"))
-        .unwrap_or(heard);
     // Apostrophes are stripped during normalization, so "Jarvis's" -> "jarviss".
     let heard = if heard.ends_with("ss") && target.ends_with('s') {
         heard.strip_suffix('s').unwrap_or(heard)
@@ -158,29 +143,40 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
     }
 
     // Check longer phrases first so multi-word wakes like "Hey Jarvis" take precedence over "Jarvis".
-    let mut normalized_phrases: Vec<Vec<String>> = BUILTIN_WAKE_PHRASES
-        .iter()
-        .map(|p| normalize_words(p))
-        .filter(|w| !w.is_empty())
-        .collect();
-    normalized_phrases.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    const TARGET_PHRASES: &[&[&str]] = &[&["hey", "jarvis"], &["jarvis"]];
 
-    for target_words in normalized_phrases {
+    for target_words in TARGET_PHRASES {
         let m = target_words.len();
         if heard.len() < m {
             continue;
         }
         for start in 0..=(heard.len() - m) {
-            let matched = (0..m).all(|k| wake_word_matches(&heard[start + k].norm, &target_words[k]));
+            let matched = (0..m).all(|k| {
+                match (heard.get(start + k), target_words.get(k)) {
+                    (Some(h), Some(t)) => wake_word_matches(&h.norm, t),
+                    _ => false,
+                }
+            });
             if matched {
-                let start_byte = heard[start].byte_start;
-                let end_byte = heard[start + m - 1].byte_end;
+                let (Some(first_tok), Some(last_tok)) =
+                    (heard.get(start), heard.get(start + m - 1))
+                else {
+                    continue;
+                };
+                let start_byte = first_tok.byte_start;
+                let end_byte = last_tok.byte_end;
                 let trim_punct = |c: char| {
                     c.is_whitespace()
                         || matches!(c, ',' | '.' | '!' | '?' | ':' | ';' | '-' | '\u{2014}' | '\u{2013}')
                 };
-                let leading_raw = transcript[..start_byte].trim_matches(trim_punct);
-                let trailing = transcript[end_byte..].trim_matches(trim_punct);
+                let leading_raw = transcript
+                    .get(..start_byte)
+                    .unwrap_or("")
+                    .trim_matches(trim_punct);
+                let trailing = transcript
+                    .get(end_byte..)
+                    .unwrap_or("")
+                    .trim_matches(trim_punct);
 
                 let is_filler_word = |w: &str| {
                     matches!(
@@ -212,19 +208,376 @@ pub fn match_wake_phrase(transcript: &str) -> Option<WakePhraseMatch> {
     None
 }
 
-/// Strips a trailing `"now"` filler word when it is not part of `"for now"`.
-fn strip_trailing_now(words: &mut Vec<&str>) {
-    while words.len() > 1
-        && words.last() == Some(&"now")
-        && words.get(words.len() - 2) != Some(&"for")
-    {
-        words.pop();
+/// Default sensitivity for goodbye / sleep phrase matching.
+/// Lower values accept more Whisper mishearings; higher values require near-exact speech.
+pub const DEFAULT_GOODBYE_THRESHOLD: f32 = 0.85;
+
+/// Canonical closing phrases accepted in normal/follow-up conversation.
+const SLEEP_PHRASES_GENERAL: &[&str] = &[
+    "goodbye",
+    "good bye",
+    "goodby",
+    "good by",
+    "goodbuy",
+    "goodbi",
+    "goodbyes",
+    "good byes",
+    "goodbye for now",
+    "good bye for now",
+    "goodbye now",
+    "bye",
+    "bye bye",
+    "byebye",
+    "buh bye",
+    "buhbye",
+    "bye for now",
+    "bye now",
+    "see you",
+    "see ya",
+    "see you later",
+    "see ya later",
+    "see you soon",
+    "see you tomorrow",
+    "catch you later",
+    "talk later",
+    "goodnight",
+    "good night",
+    "night night",
+    "have a good night",
+    "have a good one",
+    "thank you",
+    "thankyou",
+    "thank you so much",
+    "thank you very much",
+    "thank you for everything",
+    "thank you for your help",
+    "thankyou very much",
+    "thanks",
+    "thanks a lot",
+    "thanks alot",
+    "thanks so much",
+    "thanks somuch",
+    "thanks for everything",
+    "thanks for your help",
+    "many thanks",
+    "thats all",
+    "that is all",
+    "thats all for now",
+    "that is all for now",
+    "that will be all",
+    "thatll be all",
+    "thats it",
+    "that is it",
+    "all done",
+    "all done now",
+    "im done",
+    "i am done",
+    "were done",
+    "we are done",
+    "nothing else",
+    "nothing more",
+    "nothing else for now",
+    "go to sleep",
+    "stop talking",
+    "stop listening",
+    "be quiet",
+    "shut up",
+    "cancel that",
+    "thats enough",
+    "that is enough",
+    "dismiss",
+    "dismissed",
+    "never mind",
+    "nevermind",
+    "stand down",
+    "thank you goodbye",
+    "thank you bye",
+    "thankyou goodbye",
+    "thanks goodbye",
+    "thanks bye",
+    "thank you thats all",
+    "thank you thats it",
+    "thanks thats all",
+    "thanks thats it",
+    "thats all thank you",
+    "thats all thanks",
+    "all done thanks",
+    "all done thank you",
+];
+
+/// Strict phrases safe to accept while J.A.R.V.I.S. is speaking (barge-in).
+/// Deliberately excludes bare "thanks"/"thank you" to avoid cutting speech on echo.
+const SLEEP_PHRASES_INTERRUPT: &[&str] = &[
+    "goodbye",
+    "good bye",
+    "goodby",
+    "good by",
+    "goodbuy",
+    "goodbi",
+    "goodbyes",
+    "good byes",
+    "bye bye",
+    "byebye",
+    "buh bye",
+    "buhbye",
+    "goodbye for now",
+    "good bye for now",
+    "goodbye now",
+    "bye for now",
+    "see you",
+    "see ya",
+    "goodnight",
+    "good night",
+    "night night",
+    "stop talking",
+    "stop listening",
+    "be quiet",
+    "shut up",
+    "go to sleep",
+    "stand down",
+    "cancel that",
+    "dismiss",
+    "dismissed",
+    "never mind",
+    "nevermind",
+    "thats all",
+    "that is all",
+    "all done",
+    "thats enough",
+    "that is enough",
+];
+
+/// Unambiguous standby phrases accepted without saying "Jarvis".
+const SLEEP_PHRASES_STANDBY: &[&str] = &[
+    "goodbye",
+    "good bye",
+    "goodby",
+    "good by",
+    "goodbuy",
+    "goodbi",
+    "goodbyes",
+    "good byes",
+    "bye bye",
+    "byebye",
+    "buh bye",
+    "buhbye",
+    "goodbye for now",
+    "good bye for now",
+    "goodbye now",
+    "bye for now",
+    "bye now",
+    "see you",
+    "see ya",
+    "see you later",
+    "see ya later",
+    "goodnight",
+    "good night",
+    "night night",
+    "have a good night",
+    "stop talking",
+    "stop listening",
+    "go to sleep",
+    "stand down",
+];
+
+/// Ambiguous standby phrases that are only treated as sleep when "Jarvis" was also spoken.
+const SLEEP_PHRASES_STANDBY_ADDRESSED: &[&str] = &[
+    "bye",
+    "dismiss",
+    "dismissed",
+    "never mind",
+    "nevermind",
+    "thats all",
+    "that is all",
+    "thats it",
+    "that is it",
+    "all done",
+    "be quiet",
+    "shut up",
+    "cancel that",
+    "thats enough",
+    "that is enough",
+];
+
+/// Barge-in phrases accepted only when the user explicitly addressed "Jarvis".
+const SLEEP_PHRASES_INTERRUPT_ADDRESSED: &[&str] = &["bye", "thanks", "thank you"];
+
+#[derive(Clone, Copy)]
+enum SleepPhraseMode {
+    General,
+    Interrupt,
+    Standby,
+}
+
+fn strip_trailing_softeners(words: &mut Vec<&str>) {
+    while words.len() > 1 {
+        let last = words.last().copied().unwrap_or("");
+        let prev = words.get(words.len().saturating_sub(2)).copied().unwrap_or("");
+        if last == "now" && prev == "for" {
+            break;
+        }
+        if matches!(last, "now" | "then") {
+            words.pop();
+        } else {
+            break;
+        }
     }
+}
+
+fn token_similarity(a: &str, b: &str) -> f32 {
+    if a == b {
+        return 1.0;
+    }
+    let max_len = a.chars().count().max(b.chars().count());
+    if max_len == 0 {
+        return 1.0;
+    }
+    let dist = levenshtein_distance(a, b);
+    1.0 - (dist as f32 / max_len as f32)
+}
+
+fn phrase_similarity(words: &[&str], candidate: &str) -> f32 {
+    let mut cand_iter = candidate.split_whitespace();
+    let mut min_sim = 1.0_f32;
+    for &heard in words {
+        let Some(expected) = cand_iter.next() else {
+            return 0.0;
+        };
+        let sim = token_similarity(heard, expected);
+        if sim < min_sim {
+            min_sim = sim;
+        }
+    }
+    if cand_iter.next().is_some() {
+        return 0.0;
+    }
+    // Minimum per-token similarity prevents one matching word from carrying a
+    // completely different phrase (e.g. "say goodbye" vs "good bye").
+    min_sim
+}
+
+fn sleep_phrase_matches(input: &str, mode: SleepPhraseMode, threshold: f32) -> bool {
+    let raw_words: Vec<String> = tokenize_with_spans(input)
+        .into_iter()
+        .map(|w| w.norm)
+        .collect();
+    if raw_words.is_empty() || raw_words.len() > 9 {
+        return false;
+    }
+    let has_jarvis = raw_words
+        .iter()
+        .any(|w| matches!(w.as_str(), "jarvis" | "jarvus" | "javis" | "jarvas"));
+    let is_addressee = |w: &str| {
+        matches!(
+            w,
+            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
+        )
+    };
+    let mut words: Vec<&str> = raw_words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_addressee(w))
+        .collect();
+
+    loop {
+        if words.len() >= 2 && words.first() == Some(&"all") && words.get(1) == Some(&"right") {
+            words.drain(..2);
+            continue;
+        }
+        if let Some(&first) = words.first()
+            && matches!(
+                first,
+                "ok" | "okay"
+                    | "alright"
+                    | "hey"
+                    | "um"
+                    | "uh"
+                    | "well"
+                    | "so"
+                    | "no"
+            )
+        {
+            words.remove(0);
+            continue;
+        }
+        break;
+    }
+    strip_trailing_softeners(&mut words);
+    if words.is_empty() {
+        return false;
+    }
+
+    let phrase = words.join(" ");
+    let mut candidates: Vec<&'static str> = Vec::new();
+    match mode {
+        SleepPhraseMode::General => candidates.extend_from_slice(SLEEP_PHRASES_GENERAL),
+        SleepPhraseMode::Interrupt => {
+            candidates.extend_from_slice(SLEEP_PHRASES_INTERRUPT);
+            if has_jarvis {
+                candidates.extend_from_slice(SLEEP_PHRASES_INTERRUPT_ADDRESSED);
+            }
+        }
+        SleepPhraseMode::Standby => {
+            candidates.extend_from_slice(SLEEP_PHRASES_STANDBY);
+            if has_jarvis {
+                candidates.extend_from_slice(SLEEP_PHRASES_STANDBY_ADDRESSED);
+            }
+        }
+    }
+    if candidates.iter().any(|c| *c == phrase) {
+        return true;
+    }
+    let threshold = if threshold.is_finite() {
+        threshold.clamp(0.35, 1.0)
+    } else {
+        DEFAULT_GOODBYE_THRESHOLD
+    };
+    if threshold >= 0.999 {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|c| phrase_similarity(&words, c) >= threshold)
 }
 
 /// Returns true when a transcript is a closing/sleep phrase that should stop listening
 /// and dismiss the floating HUD (e.g. "goodbye", "thank you", "okay thanks a lot, Jarvis").
 pub fn is_sleep_phrase(input: &str) -> bool {
+    is_sleep_phrase_with_threshold(input, DEFAULT_GOODBYE_THRESHOLD)
+}
+
+/// Configurable-sensitivity variant of [`is_sleep_phrase`].
+pub fn is_sleep_phrase_with_threshold(input: &str, threshold: f32) -> bool {
+    sleep_phrase_matches(input, SleepPhraseMode::General, threshold)
+}
+
+/// Strict sleep/interrupt check used while J.A.R.V.I.S. is speaking (barge-in).
+/// Rejects casual phrases like "thank you" or "thanks" so Whisper echo hallucinations
+/// never cut off speech mid-sentence.
+pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
+    is_interrupt_sleep_phrase_with_threshold(input, DEFAULT_GOODBYE_THRESHOLD)
+}
+
+/// Configurable-sensitivity variant of [`is_interrupt_sleep_phrase`].
+pub fn is_interrupt_sleep_phrase_with_threshold(input: &str, threshold: f32) -> bool {
+    sleep_phrase_matches(input, SleepPhraseMode::Interrupt, threshold)
+}
+
+/// Strict sleep check used in standby (background room audio, Thinking, or open HUD after follow-up).
+/// Accepts unambiguous farewell/sleep commands without requiring "jarvis", while still rejecting
+/// bare "thank you", "thanks", "bye", and "stop".
+pub fn is_standby_sleep_phrase(input: &str) -> bool {
+    is_standby_sleep_phrase_with_threshold(input, DEFAULT_GOODBYE_THRESHOLD)
+}
+
+/// Configurable-sensitivity variant of [`is_standby_sleep_phrase`].
+pub fn is_standby_sleep_phrase_with_threshold(input: &str, threshold: f32) -> bool {
+    sleep_phrase_matches(input, SleepPhraseMode::Standby, threshold)
+}
+
+/// Returns true when a transcript asks J.A.R.V.I.S. to resume paused desktop actions
+/// (e.g. "resume", "continue", "carry on", "okay Jarvis, keep going").
+pub fn is_resume_phrase(input: &str) -> bool {
     let raw_words: Vec<String> = tokenize_with_spans(input)
         .into_iter()
         .map(|w| w.norm)
@@ -233,115 +586,6 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         return false;
     }
 
-    let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey" | "no");
-    let is_addressee = |w: &str| {
-        matches!(
-            w,
-            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
-        )
-    };
-
-    let mut words: Vec<&str> = raw_words
-        .iter()
-        .map(String::as_str)
-        .filter(|w| !is_addressee(w))
-        .collect();
-    loop {
-        if words.len() >= 2 && words.first() == Some(&"all") && words.get(1) == Some(&"right") {
-            words.drain(..2);
-            continue;
-        }
-        if let Some(&first) = words.first()
-            && is_leading_filler(first)
-        {
-            words.remove(0);
-            continue;
-        }
-        break;
-    }
-    strip_trailing_now(&mut words);
-    if words.is_empty() {
-        return false;
-    }
-
-    let phrase = words.join(" ");
-    matches!(
-        phrase.as_str(),
-        "goodbye"
-            | "good bye"
-            | "goodby"
-            | "good by"
-            | "goodbyes"
-            | "good byes"
-            | "goodbye for now"
-            | "good bye for now"
-            | "bye"
-            | "bye bye"
-            | "byebye"
-            | "buh bye"
-            | "buhbye"
-            | "bye for now"
-            | "see you"
-            | "see ya"
-            | "see you later"
-            | "goodnight"
-            | "good night"
-            | "thank you"
-            | "thankyou"
-            | "thank you so much"
-            | "thank you very much"
-            | "thank you for everything"
-            | "thanks"
-            | "thanks a lot"
-            | "thanks so much"
-            | "thanks for everything"
-            | "many thanks"
-            | "thats all"
-            | "that is all"
-            | "that will be all"
-            | "thatll be all"
-            | "thats it"
-            | "that is it"
-            | "all done"
-            | "nothing else"
-            | "go to sleep"
-            | "stop talking"
-            | "stop listening"
-            | "be quiet"
-            | "shut up"
-            | "cancel that"
-            | "thats enough"
-            | "that is enough"
-            | "dismiss"
-            | "dismissed"
-            | "never mind"
-            | "nevermind"
-            | "stand down"
-            | "thank you goodbye"
-            | "thank you bye"
-            | "thanks goodbye"
-            | "thanks bye"
-            | "thank you thats all"
-            | "thanks thats all"
-            | "thats all thank you"
-            | "thats all thanks"
-            | "all done thanks"
-            | "all done thank you"
-    )
-}
-
-/// Strict sleep/interrupt check used while J.A.R.V.I.S. is speaking (barge-in).
-/// Rejects casual phrases like "thank you" or "thanks" so Whisper echo hallucinations
-/// never cut off speech mid-sentence.
-pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
-    let raw_words: Vec<String> = tokenize_with_spans(input)
-        .into_iter()
-        .map(|w| w.norm)
-        .collect();
-    if raw_words.is_empty() || raw_words.len() > 4 {
-        return false;
-    }
-
     let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey");
     let is_addressee = |w: &str| {
         matches!(
@@ -360,7 +604,7 @@ pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
     {
         words.remove(0);
     }
-    strip_trailing_now(&mut words);
+    strip_trailing_softeners(&mut words);
     if words.is_empty() {
         return false;
     }
@@ -368,109 +612,18 @@ pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
     let phrase = words.join(" ");
     matches!(
         phrase.as_str(),
-        "goodbye"
-            | "good bye"
-            | "goodby"
-            | "good by"
-            | "goodbyes"
-            | "good byes"
-            | "bye bye"
-            | "byebye"
-            | "buh bye"
-            | "buhbye"
-            | "goodbye for now"
-            | "good bye for now"
-            | "goodnight"
-            | "good night"
-            | "stop talking"
-            | "stop listening"
-            | "be quiet"
-            | "shut up"
-            | "go to sleep"
-            | "stand down"
-            | "cancel that"
-            | "dismiss"
-            | "dismissed"
-            | "never mind"
-            | "nevermind"
-            | "thats enough"
-            | "that is enough"
+        "resume"
+            | "continue"
+            | "unpause"
+            | "carry on"
+            | "keep going"
+            | "go ahead"
+            | "proceed"
+            | "resume actions"
+            | "continue actions"
+            | "you can continue"
+            | "you can resume"
     )
-}
-
-/// Strict sleep check used in standby (background room audio, Thinking, or open HUD after follow-up).
-/// Accepts unambiguous farewell/sleep commands without requiring "jarvis", while still rejecting
-/// bare "thank you", "thanks", "bye", and "stop".
-pub fn is_standby_sleep_phrase(input: &str) -> bool {
-    let raw_words: Vec<String> = tokenize_with_spans(input)
-        .into_iter()
-        .map(|w| w.norm)
-        .collect();
-    if raw_words.is_empty() || raw_words.len() > 4 {
-        return false;
-    }
-    let has_jarvis = raw_words
-        .iter()
-        .any(|w| matches!(w.as_str(), "jarvis" | "jarvus" | "javis" | "jarvas"));
-    let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey");
-    let is_addressee = |w: &str| {
-        matches!(
-            w,
-            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
-        )
-    };
-
-    let mut words: Vec<&str> = raw_words
-        .iter()
-        .map(String::as_str)
-        .filter(|w| !is_addressee(w))
-        .collect();
-    while let Some(&first) = words.first()
-        && is_leading_filler(first)
-    {
-        words.remove(0);
-    }
-    strip_trailing_now(&mut words);
-    if words.is_empty() {
-        return false;
-    }
-
-    let phrase = words.join(" ");
-    matches!(
-        phrase.as_str(),
-        "goodbye"
-            | "good bye"
-            | "goodby"
-            | "good by"
-            | "goodbyes"
-            | "good byes"
-            | "bye bye"
-            | "byebye"
-            | "buh bye"
-            | "buhbye"
-            | "goodbye for now"
-            | "good bye for now"
-            | "goodnight"
-            | "good night"
-            | "stop talking"
-            | "stop listening"
-            | "go to sleep"
-            | "stand down"
-    ) || (has_jarvis
-        && matches!(
-            phrase.as_str(),
-            "bye"
-                | "dismiss"
-                | "dismissed"
-                | "never mind"
-                | "nevermind"
-                | "thats all"
-                | "that is all"
-                | "all done"
-                | "be quiet"
-                | "shut up"
-                | "cancel that"
-        ))
 }
 
 /// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.
@@ -502,12 +655,9 @@ pub struct WakeWordDetector {
     /// Reusable inference scratch buffers to keep the 80 ms wake-word step allocation-free.
     raw_window: Vec<f32>,
     mel_output_buf: Vec<f32>,
-    mel_window: Vec<[f32; MEL_BINS]>,
     embedding_window: Vec<f32>,
     classifier_window: Vec<f32>,
     last_scores: Vec<(String, f32)>,
-    #[cfg(test)]
-    last_score: Option<f32>,
 
     cooldown: Duration,
     consecutive_required: usize,
@@ -515,30 +665,8 @@ pub struct WakeWordDetector {
 }
 
 impl WakeWordDetector {
-    #[cfg(test)]
-    pub fn load(
-        mel_path: &Path,
-        emb_path: &Path,
-        cls_path: &Path,
-        threshold: f32,
-        cooldown_ms: u64,
-        consecutive_required: usize,
-    ) -> Result<Self> {
-        Self::load_with_alias(
-            mel_path,
-            emb_path,
-            cls_path,
-            "Hey Jarvis",
-            threshold,
-            None,
-            cooldown_ms,
-            consecutive_required,
-        )
-    }
-
     /// Loads the shared openWakeWord feature front-end (mel + speech embedding) once and one
     /// or more wake-word classifiers (e.g. "Hey Jarvis" plus a dedicated bare-"Jarvis" model).
-    #[allow(clippy::too_many_arguments)]
     pub fn load_with_alias(
         mel_path: &Path,
         emb_path: &Path,
@@ -629,46 +757,13 @@ impl WakeWordDetector {
             feature_buffer: VecDeque::with_capacity(MAX_FEATURE_FRAMES),
             raw_window: vec![0.0; MEL_INPUT_LEN],
             mel_output_buf: Vec::new(),
-            mel_window: Vec::new(),
             embedding_window: vec![0.0; EMBED_WINDOW_FRAMES * MEL_BINS],
             classifier_window: vec![0.0; CLASSIFIER_WINDOW * EMBED_DIM],
             last_scores,
-            #[cfg(test)]
-            last_score: None,
             cooldown: Duration::from_millis(cooldown_ms),
             consecutive_required: consecutive_required.max(1),
             last_trigger: None,
         })
-    }
-
-    pub fn update_params(
-        &mut self,
-        primary_threshold: f32,
-        alias_threshold: Option<f32>,
-        cooldown_ms: u64,
-        consecutive_required: usize,
-    ) {
-        if let Some(classifier) = self.classifiers.first_mut() {
-            classifier.threshold = primary_threshold;
-        }
-        if let Some(threshold) = alias_threshold
-            && let Some(classifier) = self.classifiers.get_mut(1)
-        {
-            classifier.threshold = threshold;
-        }
-        self.cooldown = Duration::from_millis(cooldown_ms);
-        self.consecutive_required = consecutive_required.max(1);
-    }
-
-    /// True when a dedicated bare-word alias classifier is loaded alongside the primary model.
-    #[allow(dead_code)]
-    pub fn has_alias(&self) -> bool {
-        self.classifiers.len() > 1
-    }
-
-    /// Latest raw classifier scores in the same order as the loaded classifiers.
-    pub fn last_scores(&self) -> &[(String, f32)] {
-        &self.last_scores
     }
 
     /// Marks the detector as triggered (after an external Whisper verification)
@@ -714,7 +809,6 @@ impl WakeWordDetector {
         self.feature_buffer.clear();
         self.raw_window.fill(0.0);
         self.mel_output_buf.clear();
-        self.mel_window.clear();
         self.embedding_window.fill(0.0);
         self.classifier_window.fill(0.0);
         for classifier in &mut self.classifiers {
@@ -722,10 +816,6 @@ impl WakeWordDetector {
         }
         for slot in &mut self.last_scores {
             slot.1 = 0.0;
-        }
-        #[cfg(test)]
-        {
-            self.last_score = None;
         }
     }
 
@@ -800,7 +890,11 @@ impl WakeWordDetector {
                 .mel_session
                 .run(ort::inputs![self.mel_input_name.as_str() => mel_tensor])
                 .context("melspectrogram inference failed")?;
-            let (_shape, mel_data) = mel_outputs[0]
+            let mel_out0 = mel_outputs
+                .values()
+                .next()
+                .context("melspectrogram output[0] missing")?;
+            let (_shape, mel_data) = mel_out0
                 .try_extract_tensor::<f32>()
                 .context("failed to extract melspectrogram output")?;
             self.mel_output_buf.clear();
@@ -845,12 +939,16 @@ impl WakeWordDetector {
                 .emb_session
                 .run(ort::inputs![self.emb_input_name.as_str() => emb_tensor])
                 .context("embedding inference failed")?;
-            let (_shape, emb_data) = emb_outputs[0]
+            let emb_out0 = emb_outputs
+                .values()
+                .next()
+                .context("embedding output[0] missing")?;
+            let (_shape, emb_data) = emb_out0
                 .try_extract_tensor::<f32>()
                 .context("failed to extract embedding output")?;
-            if emb_data.len() >= EMBED_DIM {
+            if let Some(src) = emb_data.get(..EMBED_DIM) {
                 let mut feat = [0.0f32; EMBED_DIM];
-                feat.copy_from_slice(&emb_data[..EMBED_DIM]);
+                feat.copy_from_slice(src);
                 Some(feat)
             } else {
                 None
@@ -898,7 +996,11 @@ impl WakeWordDetector {
                         .session
                         .run(ort::inputs![classifier.input_name.as_str() => cls_tensor])
                         .context("wake-word classifier inference failed")?;
-                    let (_shape, score_data) = cls_outputs[0]
+                    let cls_out0 = cls_outputs
+                        .values()
+                        .next()
+                        .context("wake-word classifier output[0] missing")?;
+                    let (_shape, score_data) = cls_out0
                         .try_extract_tensor::<f32>()
                         .context("failed to extract wake-word score")?;
                     score_data.first().copied().unwrap_or(0.0)
@@ -932,11 +1034,6 @@ impl WakeWordDetector {
                 }
             }
         }
-        #[cfg(test)]
-        {
-            self.last_score = self.last_scores.first().map(|(_, score)| *score);
-        }
-
         let cooldown_ok = self
             .last_trigger
             .map(|t| t.elapsed() >= self.cooldown)
@@ -958,10 +1055,4 @@ impl WakeWordDetector {
 
         Ok(None)
     }
-}
-
-#[cfg(test)]
-pub fn last_slice_vec(buf: &VecDeque<f32>, count: usize) -> Vec<f32> {
-    let skip = buf.len().saturating_sub(count);
-    buf.iter().skip(skip).copied().collect()
 }

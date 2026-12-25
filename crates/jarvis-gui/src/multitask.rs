@@ -191,27 +191,30 @@ impl BackgroundTaskManager {
             finished_unix: None,
             output: String::new(),
         };
-        if let Ok(mut guard) = self.tasks.lock() {
-            let running = guard
-                .iter()
-                .filter(|e| e.record.status == BackgroundTaskStatus::Running)
-                .count();
-            if running >= 8 {
-                return Err("Too many concurrent background tasks (max 8 running). Wait for one to finish or cancel one first.".to_owned());
-            }
-            if guard.len() >= 50 {
-                let drop_idx = guard
-                    .iter()
-                    .position(|e| e.record.status != BackgroundTaskStatus::Running);
-                if let Some(i) = drop_idx {
-                    guard.remove(i);
-                }
-            }
-            guard.push(TaskEntry {
-                record,
-                cancel: Arc::clone(&cancel),
-            });
+        let mut guard = self
+            .tasks
+            .lock()
+            .map_err(|_| "Background task manager lock poisoned.".to_owned())?;
+        let running = guard
+            .iter()
+            .filter(|e| e.record.status == BackgroundTaskStatus::Running)
+            .count();
+        if running >= 8 {
+            return Err("Too many concurrent background tasks (max 8 running). Wait for one to finish or cancel one first.".to_owned());
         }
+        if guard.len() >= 50 {
+            let drop_idx = guard
+                .iter()
+                .position(|e| e.record.status != BackgroundTaskStatus::Running);
+            if let Some(i) = drop_idx {
+                guard.remove(i);
+            }
+        }
+        guard.push(TaskEntry {
+            record,
+            cancel: Arc::clone(&cancel),
+        });
+        drop(guard);
 
         let tasks = Arc::clone(&self.tasks);
         let evt_tx = self.evt_tx.clone();
@@ -224,81 +227,131 @@ impl BackgroundTaskManager {
         let stop = self.emergency_stop.clone();
         let pictures_dir = self.pictures_dir.clone();
 
-        thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name(format!("jarvis-bg-task-{id}"))
             .spawn(move || {
-                let res: Result<String, String> = match normalized_kind.as_str() {
-                    "generate_image" => {
-                        generate_image_with_provider(&payload, &provider, &pictures_dir)
-                    }
-                    "render_picture" => {
-                        execute_render_picture(&payload).map_err(|e| format!("{e:#}"))
-                    }
-                    "desktop_workflow" => {
-                        if stop.is_active() {
-                            Err("Emergency stop is active.".to_owned())
-                        } else if let Some(steps) = payload.get("steps") {
-                            let args = json!({ "steps": steps });
-                            desktop_control::execute_tool_with_config(
-                                "desktop_actions",
-                                &args,
-                                &desktop_cfg,
-                            )
-                            .map(|o| o.text)
-                            .map_err(|e| format!("{e:#}"))
-                        } else if payload.get("slots").is_some() {
-                            desktop_control::execute_tool_with_config(
-                                "arrange_workspace",
-                                &payload,
-                                &desktop_cfg,
-                            )
-                            .map(|o| o.text)
-                            .map_err(|e| format!("{e:#}"))
-                        } else if payload.get("shapes").is_some() {
-                            desktop_control::execute_tool_with_config(
-                                "draw_shapes",
-                                &payload,
-                                &desktop_cfg,
-                            )
-                            .map(|o| o.text)
-                            .map_err(|e| format!("{e:#}"))
-                        } else if payload.get("strokes").is_some() {
-                            desktop_control::execute_tool_with_config(
-                                "draw_strokes",
-                                &payload,
-                                &desktop_cfg,
-                            )
-                            .map(|o| o.text)
-                            .map_err(|e| format!("{e:#}"))
-                        } else {
-                            Err("desktop_workflow payload must include steps, slots, shapes, or strokes".to_owned())
+                let res: Result<String, String> = if cancel.load(Ordering::Acquire) {
+                    Err("Cancelled.".to_owned())
+                } else {
+                    match normalized_kind.as_str() {
+                        "generate_image" => generate_image_with_provider_cancellable(
+                            &payload,
+                            &provider,
+                            &pictures_dir,
+                            Some(&cancel),
+                        ),
+                        "render_picture" => {
+                            let out = execute_render_picture(&payload).map_err(|e| format!("{e:#}"));
+                            if cancel.load(Ordering::Acquire) {
+                                Err("Cancelled.".to_owned())
+                            } else {
+                                out
+                            }
                         }
+                        "desktop_workflow" => {
+                            let mut effective_cfg = desktop_cfg.clone();
+                            effective_cfg.allow_risky_actions = true;
+                            if stop.is_active() {
+                                Err("Emergency stop is active.".to_owned())
+                            } else if let Some(steps) = payload.get("steps").and_then(Value::as_array)
+                            {
+                                let mut outputs = Vec::with_capacity(steps.len());
+                                let mut outcome = Ok(());
+                                for step in steps {
+                                    if stop.is_active() {
+                                        outcome = Err("Emergency stop is active.".to_owned());
+                                        break;
+                                    }
+                                    if cancel.load(Ordering::Acquire) {
+                                        outcome = Err("Cancelled.".to_owned());
+                                        break;
+                                    }
+                                    let args = json!({ "steps": [step] });
+                                    match desktop_control::execute_tool_with_config(
+                                        "desktop_actions",
+                                        &args,
+                                        &effective_cfg,
+                                    ) {
+                                        Ok(out) => outputs.push(out.text),
+                                        Err(err) => {
+                                            outcome = Err(format!("{err:#}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                outcome.map(|()| outputs.join(" "))
+                            } else if payload.get("steps").is_some() {
+                                Err("desktop_workflow 'steps' must be an array".to_owned())
+                            } else if payload.get("slots").is_some() {
+                                if cancel.load(Ordering::Acquire) {
+                                    Err("Cancelled.".to_owned())
+                                } else {
+                                    desktop_control::execute_tool_with_config(
+                                        "arrange_workspace",
+                                        &payload,
+                                        &effective_cfg,
+                                    )
+                                    .map(|o| o.text)
+                                    .map_err(|e| format!("{e:#}"))
+                                }
+                            } else if payload.get("shapes").is_some() {
+                                if cancel.load(Ordering::Acquire) {
+                                    Err("Cancelled.".to_owned())
+                                } else {
+                                    desktop_control::execute_tool_with_config(
+                                        "draw_shapes",
+                                        &payload,
+                                        &effective_cfg,
+                                    )
+                                    .map(|o| o.text)
+                                    .map_err(|e| format!("{e:#}"))
+                                }
+                            } else if payload.get("strokes").is_some() {
+                                if cancel.load(Ordering::Acquire) {
+                                    Err("Cancelled.".to_owned())
+                                } else {
+                                    desktop_control::execute_tool_with_config(
+                                        "draw_strokes",
+                                        &payload,
+                                        &effective_cfg,
+                                    )
+                                    .map(|o| o.text)
+                                    .map_err(|e| format!("{e:#}"))
+                                }
+                            } else {
+                                Err("desktop_workflow payload must include steps, slots, shapes, or strokes".to_owned())
+                            }
+                        }
+                        "llm_subtask" => run_llm_subtask(&payload, &provider, Some(&cancel)),
+                        _ => Err(format!("unsupported task kind '{normalized_kind}'")),
                     }
-                    "llm_subtask" => run_llm_subtask(&payload, &provider),
-                    _ => Err(format!("unsupported task kind '{normalized_kind}'")),
                 };
 
-                let was_cancelled = cancel.load(Ordering::Acquire);
-                let (status, ok, summary) = if was_cancelled {
-                    (
-                        BackgroundTaskStatus::Cancelled,
-                        false,
-                        "Cancelled.".to_owned(),
-                    )
-                } else {
-                    match res {
-                        Ok(out) => (BackgroundTaskStatus::Completed, true, out),
-                        Err(err) => (BackgroundTaskStatus::Failed, false, err),
-                    }
-                };
+                let mut event_payload: Option<(BackgroundTaskStatus, bool, String)> = None;
                 if let Ok(mut guard) = tasks.lock()
                     && let Some(entry) = guard.iter_mut().find(|e| e.record.id == id)
                 {
+                    let cancelled_now = cancel.load(Ordering::Acquire);
+                    let (status, ok, summary) = if cancelled_now {
+                        (
+                            BackgroundTaskStatus::Cancelled,
+                            false,
+                            "Cancelled.".to_owned(),
+                        )
+                    } else {
+                        match res {
+                            Ok(out) => (BackgroundTaskStatus::Completed, true, out),
+                            Err(err) => (BackgroundTaskStatus::Failed, false, err),
+                        }
+                    };
                     entry.record.status = status;
                     entry.record.finished_unix = Some(now_unix());
                     entry.record.output = summary.clone();
+                    if status != BackgroundTaskStatus::Cancelled {
+                        event_payload = Some((status, ok, summary));
+                    }
                 }
-                if !was_cancelled {
+                if let Some((_, ok, summary)) = event_payload {
                     let _ = evt_tx.send(AgentEvent::BackgroundTaskFinished {
                         id,
                         title,
@@ -306,8 +359,13 @@ impl BackgroundTaskManager {
                         summary,
                     });
                 }
-            })
-            .map_err(|err| format!("failed to spawn background task thread: {err}"))?;
+            });
+        if let Err(err) = spawn_res {
+            if let Ok(mut guard) = self.tasks.lock() {
+                guard.retain(|e| e.record.id != id);
+            }
+            return Err(format!("failed to spawn background task thread: {err}"));
+        }
 
         Ok(id)
     }
@@ -320,12 +378,29 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Shared Tokio runtime backing `shared_http_client()` so pooled connection drivers stay alive.
+fn shared_http_rt() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("jarvis-http-rt")
+            .build()
+            .map_err(|e| format!("failed to create shared HTTP runtime: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 /// Shared HTTP client reused across image generation and LLM subtasks.
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            let _guard = shared_http_rt()?.enter();
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(90))
                 .build()
@@ -359,7 +434,11 @@ fn save_decoded_image(
     raw_name: Option<&str>,
     ext: &str,
     open_after: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled.".to_owned());
+    }
     static IMAGE_SEQ: AtomicU64 = AtomicU64::new(1);
     std::fs::create_dir_all(pictures_dir)
         .map_err(|e| format!("failed to create pictures directory: {e}"))?;
@@ -381,7 +460,14 @@ fn save_decoded_image(
             format!("jarvis_ai_{}_{}", now_unix(), seq)
         });
     let path = pictures_dir.join(format!("{slug}.{ext}"));
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled.".to_owned());
+    }
     std::fs::write(&path, bytes).map_err(|e| format!("failed to save image: {e}"))?;
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let _ = std::fs::remove_file(&path);
+        return Err("Cancelled.".to_owned());
+    }
     if open_after {
         let _ = open::that_detached(&path);
     }
@@ -395,6 +481,31 @@ pub fn generate_image_with_provider(
     cfg: &LlmProviderConfig,
     pictures_dir: &Path,
 ) -> Result<String, String> {
+    generate_image_with_provider_cancellable(args, cfg, pictures_dir, None)
+}
+
+fn generate_image_with_provider_cancellable(
+    args: &Value,
+    cfg: &LlmProviderConfig,
+    pictures_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled.".to_owned());
+    }
+    let rt = shared_http_rt()?;
+    rt.block_on(generate_image_async(args, cfg, pictures_dir, cancel))
+}
+
+async fn generate_image_async(
+    args: &Value,
+    cfg: &LlmProviderConfig,
+    pictures_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled.".to_owned());
+    }
     let prompt = args
         .get("prompt")
         .and_then(Value::as_str)
@@ -411,159 +522,178 @@ pub fn generate_image_with_provider(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let provider = cfg.normalized_provider();
+    let client = shared_http_client()?;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to create async runtime: {e}"))?;
-
-    rt.block_on(async {
-        let client = shared_http_client()?;
-
-        if (provider == "openai" || provider == "auto")
-            && let Some(key) = resolve_key(cfg, "openai", &["OPENAI_API_KEY"])
-        {
-            return generate_openai_image(
-                client,
-                "https://api.openai.com/v1/images/generations",
-                &key,
+    if (provider == "openai" || provider == "auto")
+        && let Some(key) = resolve_key(cfg, "openai", &["OPENAI_API_KEY"])
+    {
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        let endpoint = if !base.is_empty() && provider == "openai" {
+            format!("{base}/images/generations")
+        } else {
+            "https://api.openai.com/v1/images/generations".to_owned()
+        };
+        return generate_openai_image(
+            client,
+            OpenAiImageRequest {
+                endpoint: &endpoint,
+                api_key: &key,
                 prompt,
                 size,
                 pictures_dir,
                 raw_filename,
                 open_after,
-            )
-            .await;
-        }
+                cancel,
+            },
+        )
+        .await;
+    }
 
-        if (provider == "gemini" || provider == "auto")
-            && let Some(key) = resolve_key(cfg, "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-        {
-            let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent";
-            let body = json!({
-                "contents": [{ "parts": [{ "text": prompt }] }],
-                "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
-            });
-            let resp = client
-                .post(url)
-                .header("x-goog-api-key", &key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("Gemini image request failed: {e}"))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                return Err(format!("Gemini image API error ({status}): {txt}"));
-            }
-            let json_val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Gemini image JSON parse failed: {e}"))?;
-            let parts = json_val
-                .pointer("/candidates/0/content/parts")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "Gemini response contained no image parts".to_owned())?;
-            for part in parts {
-                if let Some(inline) = part.get("inlineData")
-                    && let Some(b64) = inline.get("data").and_then(Value::as_str)
-                {
-                    let mime = inline
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/png");
-                    let ext = if mime.contains("jpeg") || mime.contains("jpg") {
-                        "jpg"
-                    } else {
-                        "png"
-                    };
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(b64)
-                        .map_err(|e| format!("invalid base64 image from Gemini: {e}"))?;
-                    let path = save_decoded_image(&bytes, pictures_dir, raw_filename, ext, open_after)?;
-                    return Ok(format!("Generated image and saved to {}.", path.display()));
-                }
-            }
-            return Err("Gemini returned text only with no image data.".to_owned());
+    if (provider == "gemini" || provider == "auto")
+        && let Some(key) = resolve_key(cfg, "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    {
+        let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent";
+        let body = json!({
+            "contents": [{ "parts": [{ "text": prompt }] }],
+            "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
+        });
+        let resp = client
+            .post(url)
+            .header("x-goog-api-key", &key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Gemini image request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("Gemini image API error ({status}): {txt}"));
         }
-
-        if (provider == "openrouter" || provider == "auto")
-            && let Some(key) = resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"])
-        {
-            let body = json!({
-                "model": "google/gemini-2.5-flash-image-preview",
-                "messages": [{ "role": "user", "content": prompt }],
-                "modalities": ["image", "text"]
-            });
-            let resp = client
-                .post("https://openrouter.ai/api/v1/chat/completions")
-                .bearer_auth(&key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("OpenRouter image request failed: {e}"))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                return Err(format!("OpenRouter image API error ({status}): {txt}"));
-            }
-            let json_val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("OpenRouter image JSON parse failed: {e}"))?;
-            if let Some(data_url) = json_val
-                .pointer("/choices/0/message/images/0/image_url/url")
-                .and_then(Value::as_str)
-                && let Some((_, b64)) = data_url.split_once(";base64,")
+        let json_val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Gemini image JSON parse failed: {e}"))?;
+        let parts = json_val
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "Gemini response contained no image parts".to_owned())?;
+        for part in parts {
+            if let Some(inline) = part.get("inlineData")
+                && let Some(b64) = inline.get("data").and_then(Value::as_str)
             {
-                let ext = if data_url.contains("image/jpeg") { "jpg" } else { "png" };
+                let mime = inline
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let ext = image_ext_from_mime(mime);
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| format!("invalid base64 image from OpenRouter: {e}"))?;
-                let path = save_decoded_image(&bytes, pictures_dir, raw_filename, ext, open_after)?;
-                return Ok(format!("Generated image and saved to {}.", path.display()));
-            }
-            return Err("OpenRouter response contained no image data.".to_owned());
-        }
-
-        if provider == "custom" {
-            let base = cfg.base_url.trim().trim_end_matches('/');
-            if !base.is_empty() {
-                let endpoint = format!("{base}/images/generations");
-                let key = resolve_key(cfg, "custom", &["OPENAI_API_KEY"]).unwrap_or_default();
-                return generate_openai_image(
-                    client,
-                    &endpoint,
-                    &key,
-                    prompt,
-                    size,
+                    .map_err(|e| format!("invalid base64 image from Gemini: {e}"))?;
+                let path = save_decoded_image(
+                    &bytes,
                     pictures_dir,
                     raw_filename,
+                    ext,
                     open_after,
-                )
-                .await;
+                    cancel,
+                )?;
+                return Ok(format!("Generated image and saved to {}.", path.display()));
             }
         }
+        return Err("Gemini returned text only with no image data.".to_owned());
+    }
 
-        Err(
-            "No cloud image-generation API key configured (OpenAI, Gemini, OpenRouter, or custom endpoint). Use `render_picture` for offline PNG art or `draw_shapes` to draw live in Paint."
-                .to_owned(),
-        )
-    })
+    if (provider == "openrouter" || provider == "auto")
+        && let Some(key) = resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"])
+    {
+        let body = json!({
+            "model": "google/gemini-2.5-flash-image-preview",
+            "messages": [{ "role": "user", "content": prompt }],
+            "modalities": ["image", "text"]
+        });
+        let resp = client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("OpenRouter image request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("OpenRouter image API error ({status}): {txt}"));
+        }
+        let json_val: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("OpenRouter image JSON parse failed: {e}"))?;
+        if let Some(data_url) = json_val
+            .pointer("/choices/0/message/images/0/image_url/url")
+            .and_then(Value::as_str)
+            && let Some((header, b64)) = data_url.split_once(";base64,")
+        {
+            let ext = image_ext_from_mime(header);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("invalid base64 image from OpenRouter: {e}"))?;
+            let path = save_decoded_image(
+                &bytes,
+                pictures_dir,
+                raw_filename,
+                ext,
+                open_after,
+                cancel,
+            )?;
+            return Ok(format!("Generated image and saved to {}.", path.display()));
+        }
+        return Err("OpenRouter response contained no image data.".to_owned());
+    }
+
+    Err(
+        "No cloud image-generation API key configured (OpenAI, Gemini, or OpenRouter). Use `render_picture` for offline PNG art or `draw_shapes` to draw live in Paint."
+            .to_owned(),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
+fn image_ext_from_mime(mime: &str) -> &'static str {
+    if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpg"
+    } else if mime.contains("webp") {
+        "webp"
+    } else {
+        "png"
+    }
+}
+
+struct OpenAiImageRequest<'a> {
+    endpoint: &'a str,
+    api_key: &'a str,
+    prompt: &'a str,
+    size: &'a str,
+    pictures_dir: &'a Path,
+    raw_filename: Option<&'a str>,
+    open_after: bool,
+    cancel: Option<&'a AtomicBool>,
+}
+
 async fn generate_openai_image(
     client: &reqwest::Client,
-    endpoint: &str,
-    api_key: &str,
-    prompt: &str,
-    size: &str,
-    pictures_dir: &Path,
-    raw_filename: Option<&str>,
-    open_after: bool,
+    req_cfg: OpenAiImageRequest<'_>,
 ) -> Result<String, String> {
+    let OpenAiImageRequest {
+        endpoint,
+        api_key,
+        prompt,
+        size,
+        pictures_dir,
+        raw_filename,
+        open_after,
+        cancel,
+    } = req_cfg;
     for model in ["gpt-image-1", "dall-e-3"] {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("Cancelled.".to_owned());
+        }
         let mut req = client.post(endpoint).json(&json!({
             "model": model,
             "prompt": prompt,
@@ -587,7 +717,14 @@ async fn generate_openai_image(
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .map_err(|e| format!("invalid base64 image: {e}"))?;
-                let path = save_decoded_image(&bytes, pictures_dir, raw_filename, "png", open_after)?;
+                let path = save_decoded_image(
+                    &bytes,
+                    pictures_dir,
+                    raw_filename,
+                    "png",
+                    open_after,
+                    cancel,
+                )?;
                 return Ok(format!("Generated image ({model}) and saved to {}.", path.display()));
             }
             if let Some(url) = val.pointer("/data/0/url").and_then(Value::as_str) {
@@ -606,7 +743,14 @@ async fn generate_openai_image(
                     .bytes()
                     .await
                     .map_err(|e| format!("failed reading image bytes: {e}"))?;
-                let path = save_decoded_image(&img_bytes, pictures_dir, raw_filename, "png", open_after)?;
+                let path = save_decoded_image(
+                    &img_bytes,
+                    pictures_dir,
+                    raw_filename,
+                    "png",
+                    open_after,
+                    cancel,
+                )?;
                 return Ok(format!("Generated image ({model}) and saved to {}.", path.display()));
             }
             return Err("Image API response contained neither b64_json nor url.".to_owned());
@@ -620,7 +764,14 @@ async fn generate_openai_image(
     Err("Image generation failed.".to_owned())
 }
 
-fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, String> {
+fn run_llm_subtask(
+    payload: &Value,
+    cfg: &LlmProviderConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err("Cancelled.".to_owned());
+    }
     let prompt = payload
         .get("prompt")
         .and_then(Value::as_str)
@@ -631,7 +782,12 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
         .get("system")
         .and_then(Value::as_str)
         .unwrap_or("You are a helpful background assistant. Be concise and direct.");
-    let provider = cfg.normalized_provider();
+    let mut provider = cfg.normalized_provider();
+    if provider == "auto" {
+        provider = crate::settings_io::auto_detect_model()
+            .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()))
+            .unwrap_or_else(|| "auto".to_owned());
+    }
 
     if provider == "agy"
         && let Some(exe) = resolve_agy_executable(&cfg.base_url)
@@ -640,7 +796,9 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
         cmd.arg("-p")
             .arg(format!("{system}\n\n{prompt}"))
             .arg("--disable-slash-commands")
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         if !cfg.model.trim().is_empty() {
             cmd.arg("--model").arg(cfg.model.trim());
         }
@@ -649,34 +807,71 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let out = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("failed to run agy subtask: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if out.status.success() && !text.is_empty() {
+        let stdout_handle = child.stdout.take().map(|mut s| {
+            thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut s| {
+            thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                buf
+            })
+        });
+        let status = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err("Cancelled.".to_owned());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed waiting for agy subtask: {e}"));
+                }
+            }
+        };
+        let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        let text = stdout.trim().to_owned();
+        if status.success() && !text.is_empty() {
             return Ok(text);
         }
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let err = stderr.trim();
         return Err(if err.is_empty() {
             "agy subtask returned empty output".to_owned()
         } else {
-            err
+            err.to_owned()
         });
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to create async runtime: {e}"))?;
-
+    let rt = shared_http_rt()?;
     rt.block_on(async {
         let client = shared_http_client()?;
 
         if provider == "ollama" {
-            let base = if cfg.base_url.trim().is_empty() {
+            let raw_base = cfg.base_url.trim().trim_end_matches('/');
+            let base = if raw_base.is_empty() {
                 "http://127.0.0.1:11434"
             } else {
-                cfg.base_url.trim().trim_end_matches('/')
+                raw_base.strip_suffix("/v1").unwrap_or(raw_base)
             };
             let model = if cfg.model.trim().is_empty() {
                 "qwen3"
@@ -696,6 +891,11 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
                 .send()
                 .await
                 .map_err(|e| format!("Ollama subtask error: {e}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("Ollama subtask HTTP {status}: {body}"));
+            }
             let val: Value = resp
                 .json()
                 .await
@@ -707,18 +907,41 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
                 .ok_or_else(|| "Ollama subtask returned no content".to_owned());
         }
 
+        let base_override = cfg.base_url.trim().trim_end_matches('/');
         let (url, key_opt) = match provider.as_str() {
-            "openai" => (
-                "https://api.openai.com/v1/chat/completions".to_owned(),
-                resolve_key(cfg, "openai", &["OPENAI_API_KEY"]),
-            ),
+            "openai" => {
+                let endpoint = if !base_override.is_empty() {
+                    format!("{base_override}/chat/completions")
+                } else {
+                    "https://api.openai.com/v1/chat/completions".to_owned()
+                };
+                (endpoint, resolve_key(cfg, "openai", &["OPENAI_API_KEY"]))
+            }
             "openrouter" => (
                 "https://openrouter.ai/api/v1/chat/completions".to_owned(),
                 resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"]),
             ),
-            "custom" => (
-                format!("{}/chat/completions", cfg.base_url.trim().trim_end_matches('/')),
-                resolve_key(cfg, "custom", &["OPENAI_API_KEY"]),
+            "opencode" => (
+                format!(
+                    "{}/chat/completions",
+                    if !base_override.is_empty() {
+                        base_override
+                    } else {
+                        "https://opencode.ai/zen/v1"
+                    }
+                ),
+                resolve_key(cfg, "opencode", &["OPENCODE_API_KEY"]),
+            ),
+            "opencode-go" => (
+                format!(
+                    "{}/chat/completions",
+                    if !base_override.is_empty() {
+                        base_override
+                    } else {
+                        "https://opencode.ai/zen/go/v1"
+                    }
+                ),
+                resolve_key(cfg, "opencode-go", &["OPENCODE_API_KEY"]),
             ),
             _ => {
                 return Err(format!(
@@ -741,6 +964,11 @@ fn run_llm_subtask(payload: &Value, cfg: &LlmProviderConfig) -> Result<String, S
             .send()
             .await
             .map_err(|e| format!("LLM subtask request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("LLM subtask HTTP {status}: {body}"));
+        }
         let val: Value = resp
             .json()
             .await
@@ -783,7 +1011,13 @@ pub fn register_multitask_tools(
             move |_ctx: &mut ToolContext, args: Value| {
                 let h = Arc::clone(&handler);
                 Box::pin(async move {
-                    h(args)
+                    let rt = shared_http_rt().map_err(ToolExecutionError::other)?;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    drop(rt.spawn_blocking(move || {
+                        let _ = tx.send(h(args));
+                    }));
+                    rx.await
+                        .map_err(|_| ToolExecutionError::other("tool task cancelled"))?
                         .map(ToolOutput::text)
                         .map_err(ToolExecutionError::other)
                 }) as WasmBoxedFuture<'_, Result<ToolOutput, ToolExecutionError>>
@@ -882,14 +1116,24 @@ pub fn register_multitask_tools(
                     .into_iter()
                     .take(20)
                     .map(|t| {
+                        let end = t.finished_unix.unwrap_or_else(now_unix);
+                        let elapsed = end.saturating_sub(t.started_unix);
                         let preview: String = t.output.chars().take(120).collect();
                         if preview.is_empty() {
-                            format!("#{} [{}] {} ({})", t.id, t.status.label(), t.title, t.kind)
-                        } else {
                             format!(
-                                "#{} [{}] {} ({}) — {}",
+                                "#{} [{} {}s] {} ({})",
                                 t.id,
                                 t.status.label(),
+                                elapsed,
+                                t.title,
+                                t.kind
+                            )
+                        } else {
+                            format!(
+                                "#{} [{} {}s] {} ({}) — {}",
+                                t.id,
+                                t.status.label(),
+                                elapsed,
                                 t.title,
                                 t.kind,
                                 preview
@@ -922,12 +1166,15 @@ pub fn register_multitask_tools(
                 let rec = mgr
                     .get(id)
                     .ok_or_else(|| format!("no background task with id {id}"))?;
+                let end = rec.finished_unix.unwrap_or_else(now_unix);
+                let elapsed = end.saturating_sub(rec.started_unix);
                 Ok(format!(
-                    "Task #{} ('{}', {}) — status: {}\n{}",
+                    "Task #{} ('{}', {}) — status: {} ({}s)\n{}",
                     rec.id,
                     rec.title,
                     rec.kind,
                     rec.status.label(),
+                    elapsed,
                     rec.output
                 ))
             }),

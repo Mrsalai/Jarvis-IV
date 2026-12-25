@@ -1,12 +1,3 @@
-#![allow(
-    dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
-
 use anyhow::{Context, Result, bail};
 use ort::session::Session;
 use ort::value::Tensor;
@@ -67,9 +58,9 @@ fn default_piper_noise_w() -> f32 {
 /// loudness normalization recipe recommended for the movie-accurate Jarvis HD model.
 const VOICE_TARGET_ACTIVE_RMS: f32 = 0.10;
 const VOICE_ACTIVE_RMS_THRESHOLD: f32 = 0.01;
-/// Low-pass cutoff that removes high-frequency VITS sizzle/crackle while preserving
-/// speech clarity.
-const VOICE_LOWPASS_HZ: f64 = 9_500.0;
+/// Low-pass cutoff that smooths high-frequency VITS/HiFi-GAN metallic buzz while
+/// preserving natural British speech clarity.
+const VOICE_LOWPASS_HZ: f64 = 8_200.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PiperInferenceScales {
@@ -95,14 +86,14 @@ fn piper_inference_scales(
         1.0
     };
     let noise_scale = if noise_scale.is_finite() {
-        noise_scale.clamp(0.25, 0.85)
+        (noise_scale + 0.05).clamp(0.35, 0.78)
     } else {
-        0.667
+        0.72
     };
     let noise_w = if noise_w.is_finite() {
-        noise_w.clamp(0.35, 0.95)
+        (noise_w + 0.05).clamp(0.45, 0.92)
     } else {
-        0.8
+        0.85
     };
     let length_scale = if length_scale.is_finite() {
         (length_scale / speed).clamp(0.55, 1.85)
@@ -134,16 +125,20 @@ fn apply_edge_fades(
         *s *= 0.5 * (1.0 - (std::f32::consts::PI * x).cos());
     }
     let fade_out = ((sr * fade_out_ms.max(0.0) / 1000.0).round() as usize).min(len / 2);
-    for i in 0..fade_out {
-        let x = (fade_out - i) as f32 / fade_out.max(1) as f32;
-        samples[len - fade_out + i] *= 0.5 * (1.0 - (std::f32::consts::PI * x).cos());
+    let out_start = len.saturating_sub(fade_out);
+    if let Some(tail) = samples.get_mut(out_start..) {
+        for (i, slot) in tail.iter_mut().enumerate() {
+            let x = (fade_out - i) as f32 / fade_out.max(1) as f32;
+            *slot *= 0.5 * (1.0 - (std::f32::consts::PI * x).cos());
+        }
     }
 }
 
-/// Applies clean, phase-coherent studio conditioning to synthesized J.A.R.V.I.S. speech:
-/// 65 Hz DC/rumble high-pass, 9.5 kHz analog-style low-pass, subtle warmth (+1.0 dB at
-/// 180 Hz) and diction clarity (+1.0 dB at 3.0 kHz), active-speech RMS loudness leveling,
-/// a transparent soft-knee limiter, and click-free cosine fade-in/fade-out.
+/// Applies warm, de-robotized studio conditioning to synthesized J.A.R.V.I.S. speech:
+/// 60 Hz DC/rumble high-pass, 8.2 kHz analog-style low-pass, warm baritone body
+/// (+2.4 dB at 165 Hz), metallic-resonance dip (-1.5 dB at 2.6 kHz), silky diction
+/// presence (+0.8 dB at 4.2 kHz), active-speech RMS leveling, gentle analog peak
+/// warmth, a transparent soft-knee limiter, and silky cosine edge fades.
 pub fn apply_jarvis_voice_dsp(samples: &mut [f32], sample_rate: u32) {
     if samples.is_empty() {
         return;
@@ -202,14 +197,15 @@ pub fn apply_jarvis_voice_dsp(samples: &mut [f32], sample_rate: u32) {
         }
     }
 
-    // 1. 65 Hz DC/rumble high-pass (initialized from first sample), analog-style 9.5 kHz
-    //    low-pass, and subtle warmth/presence EQ.
-    let hp_r = (1.0 - std::f64::consts::TAU * 65.0 / sr).clamp(0.90, 0.999) as f32;
-    let mut hp_prev_x = if samples[0].is_finite() { samples[0] } else { 0.0 };
+    // 1. 60 Hz DC/rumble high-pass (initialized from first sample), analog-style 8.2 kHz
+    //    low-pass, warm chest body, de-metallic mid dip, and silky upper diction clarity.
+    let hp_r = (1.0 - std::f64::consts::TAU * 60.0 / sr).clamp(0.90, 0.999) as f32;
+    let mut hp_prev_x = samples.first().copied().filter(|v| v.is_finite()).unwrap_or(0.0);
     let mut hp_prev_y = 0.0f32;
     let mut low_pass = Biquad::low_pass(sr, VOICE_LOWPASS_HZ);
-    let mut low_eq = Biquad::peaking(sr, 180.0, 0.9, 1.0);
-    let mut presence_eq = Biquad::peaking(sr, 3000.0, 1.1, 1.0);
+    let mut warmth_eq = Biquad::peaking(sr, 165.0, 0.75, 2.4);
+    let mut demetallic_eq = Biquad::peaking(sr, 2_600.0, 1.6, -1.5);
+    let mut air_eq = Biquad::peaking(sr, 4_200.0, 1.2, 0.8);
 
     for s in samples.iter_mut() {
         let x = if s.is_finite() { *s } else { 0.0 };
@@ -217,7 +213,8 @@ pub fn apply_jarvis_voice_dsp(samples: &mut [f32], sample_rate: u32) {
         hp_prev_x = x;
         hp_prev_y = hp;
         let filtered = low_pass.process(hp);
-        *s = presence_eq.process(low_eq.process(filtered));
+        let shaped = air_eq.process(demetallic_eq.process(warmth_eq.process(filtered)));
+        *s = shaped;
     }
 
     // 2. Steady active-speech loudness: normalize RMS of audible samples toward -20 dBFS
@@ -233,16 +230,16 @@ pub fn apply_jarvis_voice_dsp(samples: &mut [f32], sample_rate: u32) {
     if active_count > 0 {
         let active_rms = (active_sum_sq / active_count as f64).sqrt() as f32;
         if active_rms > 1e-5 {
-            let gain = (VOICE_TARGET_ACTIVE_RMS / active_rms).clamp(0.5, 2.5);
+            let gain = (VOICE_TARGET_ACTIVE_RMS / active_rms).clamp(0.2, 2.5);
             for s in samples.iter_mut() {
                 *s *= gain;
             }
         }
     }
 
-    // 3. Transparent soft-knee limiter keeping output cleanly within [-0.98, 0.98].
+    // 3. Subtle analog micro-warmth + transparent soft-knee limiter within [-0.98, 0.98].
     for s in samples.iter_mut() {
-        let y = *s;
+        let y = (*s * 1.06).tanh() / 1.06;
         *s = if y.abs() <= 0.88 {
             y
         } else {
@@ -251,8 +248,8 @@ pub fn apply_jarvis_voice_dsp(samples: &mut [f32], sample_rate: u32) {
         .clamp(-0.98, 0.98);
     }
 
-    // 4. Click-free 3 ms cosine fade-in and 6 ms cosine fade-out on chunk boundaries.
-    apply_edge_fades(samples, sample_rate, 3.0, 6.0);
+    // 4. Silky 5 ms cosine fade-in and 10 ms cosine fade-out on chunk boundaries.
+    apply_edge_fades(samples, sample_rate, 5.0, 10.0);
 }
 
 /// Converts IPA text to Piper VITS phoneme IDs (`^`, pad, each phoneme + pad, `$`).
@@ -334,6 +331,7 @@ pub fn sanitize_for_speech(input: &str) -> String {
         // Convert markdown links [label](url) -> label.
         let line = strip_markdown_links(line);
         // Strip inline markdown punctuation and normalize dashes/ellipses/quotes.
+        let line = line.replace(" - ", ", ");
         let mut cleaned = String::with_capacity(line.len());
         for c in line.chars() {
             match c {
@@ -344,6 +342,9 @@ pub fn sanitize_for_speech(input: &str) -> String {
                 _ => cleaned.push(c),
             }
         }
+        // Normalize the acronym before punctuation spacing would turn
+        // "J.A.R.V.I.S." into "J. A. R. V. I. S.".
+        let cleaned = replace_jarvis_acronym(&cleaned);
         let mut normalized = normalize_punctuation_for_speech(&cleaned);
         if !normalized.is_empty() {
             let ends_with_punct = normalized
@@ -357,14 +358,28 @@ pub fn sanitize_for_speech(input: &str) -> String {
         }
     }
 
-    let joined = lines_out
-        .join(" ")
-        .replace("J.A.R.V.I.S.", "Jarvis")
-        .replace("j.a.r.v.i.s.", "Jarvis")
-        .replace("J.A.R.V.I.S", "Jarvis")
-        .replace("j.a.r.v.i.s", "Jarvis");
+    lines_out.join(" ")
+}
 
-    normalize_punctuation_for_speech(&joined)
+/// Replaces `J.A.R.V.I.S.` / `J.A.R.V.I.S` in any casing (including a trailing
+/// period) with the spoken word `Jarvis`.
+fn replace_jarvis_acronym(input: &str) -> String {
+    const NEEDLE: &str = "j.a.r.v.i.s";
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower.get(cursor..).and_then(|s| s.find(NEEDLE)) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        out.push_str("Jarvis");
+        let mut end = start + NEEDLE.len();
+        if input.as_bytes().get(end) == Some(&b'.') {
+            end += 1;
+        }
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 fn normalize_punctuation_for_speech(input: &str) -> String {
@@ -504,11 +519,15 @@ impl SentenceChunker {
             let Some(split_idx) = self.find_sentence_boundary() else {
                 break;
             };
-            // Don't split a partial opening fence like "`" or "``" at the tail.
-            if self.buf.ends_with("``") || self.buf.ends_with('`') {
+            // Don't split a partial opening fence like "`" or "``" at the tail
+            // when the split point sits right next to it.
+            if split_idx >= self.buf.len().saturating_sub(2) && self.buf.ends_with('`') {
                 break;
             }
-            let chunk = self.buf[..split_idx].trim().to_string();
+            let Some(chunk_slice) = self.buf.get(..split_idx) else {
+                break;
+            };
+            let chunk = chunk_slice.trim().to_string();
             self.buf.drain(..split_idx);
             if !chunk.is_empty() {
                 ready.push(chunk);
@@ -570,13 +589,24 @@ impl SentenceChunker {
                 return Some(check_idx);
             }
         }
-        if self.buf.len() >= 56 {
+        if self.buf.len() >= 72 {
             for (i, ch) in self.buf.char_indices() {
                 let end_idx = i + ch.len_utf8();
-                if end_idx < 36 {
+                if end_idx < 42 {
                     continue;
                 }
-                if matches!(ch, ',' | ';' | ':') && bytes.get(end_idx) == Some(&b' ') {
+                if matches!(ch, ';' | ':') && bytes.get(end_idx) == Some(&b' ') {
+                    return Some(end_idx + 1);
+                }
+            }
+        }
+        if self.buf.len() >= 110 {
+            for (i, ch) in self.buf.char_indices() {
+                let end_idx = i + ch.len_utf8();
+                if end_idx < 55 {
+                    continue;
+                }
+                if ch == ',' && bytes.get(end_idx) == Some(&b' ') {
                     return Some(end_idx + 1);
                 }
             }
@@ -766,7 +796,7 @@ impl KokoroTts {
     /// Runs a tiny 1-word synthesis so ONNX Runtime's CPU arena and graph kernels
     /// are warm before the first real spoken reply.
     pub fn warm_up(&mut self) {
-        let _ = self.synthesize("Yes.", 1.0);
+        let _ = self.synthesize_streaming("Yes.", 1.0, |_pcm, _sr, _is_first| false);
     }
 
     /// Synthesizes `text` sentence-by-sentence, invoking `on_chunk(pcm, sample_rate, is_first)`
@@ -781,7 +811,11 @@ impl KokoroTts {
             return Ok(());
         }
 
-        let speed_val = speed.clamp(0.6, 1.8);
+        let speed_val = if speed.is_finite() {
+            speed.clamp(0.6, 1.8)
+        } else {
+            1.0
+        };
 
         match &mut self.backend {
             TtsBackend::Piper {
@@ -802,7 +836,8 @@ impl KokoroTts {
                     piper_inference_scales(*noise_scale, *length_scale, *noise_w, speed_val);
                 let mut emitted = 0usize;
 
-                for line in &sentences {
+                let last_idx = sentences.len().saturating_sub(1);
+                for (idx, line) in sentences.iter().enumerate() {
                     let (ids, missing) = id_map.ids(line);
                     if !missing.is_empty() {
                         tracing::warn!(
@@ -826,14 +861,35 @@ impl KokoroTts {
                         "input_lengths" => lengths_t,
                         "scales" => scales_t
                     ])?;
-                    let (_shape, wav) = outputs[0]
+                    let out0 = outputs
+                        .values()
+                        .next()
+                        .context("Piper TTS output[0] missing")?;
+                    let (_shape, wav) = out0
                         .try_extract_tensor::<f32>()
                         .context("failed to extract Piper audio waveform")?;
-                    let mut wav_vec = wav.to_vec();
+                    if wav.is_empty() {
+                        continue;
+                    }
+                    let mut wav_vec = crate::audio::playback::trim_edge_silence(
+                        wav,
+                        *sample_rate,
+                        8.0,
+                        45.0,
+                    );
                     if wav_vec.is_empty() {
                         continue;
                     }
                     apply_jarvis_voice_dsp(&mut wav_vec, *sample_rate);
+                    if idx < last_idx {
+                        let pause_secs = match line.trim_end().chars().last() {
+                            Some('?' | '!') => 0.145f32,
+                            Some(',' | ':' | ';') => 0.075f32,
+                            _ => 0.115f32,
+                        };
+                        let gap = (*sample_rate as f32 * pause_secs).round() as usize;
+                        wav_vec.resize(wav_vec.len() + gap, 0.0);
+                    }
                     let is_first = emitted == 0;
                     emitted += 1;
                     if !on_chunk(wav_vec, *sample_rate, is_first) {
@@ -863,7 +919,10 @@ impl KokoroTts {
                     let raw_len = seq_len.saturating_sub(2).max(1);
                     let style_row = (raw_len - 1).min(voice_rows.saturating_sub(1));
                     let style_start = style_row * STYLE_DIM;
-                    let style_slice = &voice_styles[style_start..style_start + STYLE_DIM];
+                    let Some(style_slice) = voice_styles.get(style_start..style_start + STYLE_DIM)
+                    else {
+                        continue;
+                    };
                     let speed_arr = [speed_val];
 
                     let ids_t = Tensor::from_array(([1usize, seq_len], token_ids))?;
@@ -876,14 +935,22 @@ impl KokoroTts {
                         speed_name.as_str() => speed_t
                     ])?;
 
-                    let (_shape, wav) = outputs[0]
+                    let out0 = outputs
+                        .values()
+                        .next()
+                        .context("Kokoro TTS output[0] missing")?;
+                    let (_shape, wav) = out0
                         .try_extract_tensor::<f32>()
                         .context("failed to extract Kokoro audio waveform")?;
-                    let mut chunk_audio = wav.to_vec();
+                    if wav.is_empty() {
+                        continue;
+                    }
+                    let mut chunk_audio =
+                        crate::audio::playback::trim_edge_silence(wav, KOKORO_SAMPLE_RATE, 8.0, 12.0);
                     if chunk_audio.is_empty() {
                         continue;
                     }
-                    apply_edge_fades(&mut chunk_audio, KOKORO_SAMPLE_RATE, 4.0, 8.0);
+                    apply_jarvis_voice_dsp(&mut chunk_audio, KOKORO_SAMPLE_RATE);
                     let is_first = emitted == 0;
                     emitted += 1;
                     if !on_chunk(chunk_audio, KOKORO_SAMPLE_RATE, is_first) {
@@ -891,135 +958,6 @@ impl KokoroTts {
                     }
                 }
                 Ok(())
-            }
-        }
-    }
-
-    pub fn synthesize(&mut self, text: &str, speed: f32) -> Result<Vec<f32>> {
-        let clean = sanitize_for_speech(text);
-        if clean.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let speed_val = speed.clamp(0.6, 1.8);
-
-        match &mut self.backend {
-            TtsBackend::Piper {
-                session,
-                id_map,
-                sample_rate,
-                noise_scale,
-                length_scale,
-                noise_w,
-            } => {
-                // Use uccharan's native Piper NFD per-sentence profile for crisp British RP cadence.
-                let analysed = self.phonemizer.analyze(&clean, &self.options);
-                let sentences = piper_sentences(&analysed);
-                if sentences.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let mut full_audio = Vec::new();
-                let multi_sentence = sentences.len() > 1;
-                let scales =
-                    piper_inference_scales(*noise_scale, *length_scale, *noise_w, speed_val);
-
-                for (idx, line) in sentences.iter().enumerate() {
-                    let (ids, missing) = id_map.ids(line);
-                    if !missing.is_empty() {
-                        tracing::warn!(
-                            ?missing,
-                            line,
-                            "Piper TTS skipped unmapped IPA symbols"
-                        );
-                    }
-                    if ids.len() <= 3 {
-                        continue;
-                    }
-                    if idx > 0 && !full_audio.is_empty() {
-                        let prev_end = sentences
-                            .get(idx - 1)
-                            .and_then(|s| s.trim_end().chars().last());
-                        let pause_secs = match prev_end {
-                            Some('?' | '!') => 0.22f32,
-                            _ => 0.18f32,
-                        };
-                        let gap_samples = (*sample_rate as f32 * pause_secs) as usize;
-                        full_audio.resize(full_audio.len() + gap_samples, 0.0);
-                    }
-                    let seq_len = ids.len();
-                    let input_t = Tensor::from_array(([1usize, seq_len], ids))?;
-                    let lengths_t = Tensor::from_array(([1usize], vec![seq_len as i64]))?;
-                    let scales_t = Tensor::from_array((
-                        [3usize],
-                        vec![scales.noise_scale, scales.length_scale, scales.noise_w],
-                    ))?;
-
-                    let outputs = session.run(ort::inputs![
-                        "input" => input_t,
-                        "input_lengths" => lengths_t,
-                        "scales" => scales_t
-                    ])?;
-                    let (_shape, wav) = outputs[0]
-                        .try_extract_tensor::<f32>()
-                        .context("failed to extract Piper audio waveform")?;
-                    let start = full_audio.len();
-                    full_audio.extend_from_slice(wav);
-                    // Fade each sentence edge so VITS boundary discontinuities never click
-                    // when sentence audio is concatenated with silence gaps.
-                    if multi_sentence {
-                        apply_edge_fades(&mut full_audio[start..], *sample_rate, 5.0, 10.0);
-                    }
-                }
-
-                apply_jarvis_voice_dsp(&mut full_audio, *sample_rate);
-                Ok(full_audio)
-            }
-            TtsBackend::Kokoro {
-                session,
-                input_ids_name,
-                style_name,
-                speed_name,
-                vocab,
-                voice_styles,
-                voice_rows,
-            } => {
-                let ipa = self.phonemizer.phonemize(&clean, &self.options);
-                let chunks = tokenize_ipa_chunks(&ipa, vocab);
-                if chunks.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let mut full_audio = Vec::new();
-                let gap_samples = (KOKORO_SAMPLE_RATE as f32 * 0.08) as usize;
-
-                for (idx, token_ids) in chunks.into_iter().enumerate() {
-                    if idx > 0 {
-                        full_audio.resize(full_audio.len() + gap_samples, 0.0);
-                    }
-                    let seq_len = token_ids.len();
-                    let raw_len = seq_len.saturating_sub(2).max(1);
-                    let style_row = (raw_len - 1).min(voice_rows.saturating_sub(1));
-                    let style_start = style_row * STYLE_DIM;
-                    let style_vec = voice_styles[style_start..style_start + STYLE_DIM].to_vec();
-
-                    let ids_t = Tensor::from_array(([1usize, seq_len], token_ids))?;
-                    let style_t = Tensor::from_array(([1usize, STYLE_DIM], style_vec))?;
-                    let speed_t = Tensor::from_array(([1usize], vec![speed_val]))?;
-
-                    let outputs = session.run(ort::inputs![
-                        input_ids_name.as_str() => ids_t,
-                        style_name.as_str() => style_t,
-                        speed_name.as_str() => speed_t
-                    ])?;
-
-                    let (_shape, wav) = outputs[0]
-                        .try_extract_tensor::<f32>()
-                        .context("failed to extract Kokoro audio waveform")?;
-                    full_audio.extend_from_slice(wav);
-                }
-
-                Ok(full_audio)
             }
         }
     }

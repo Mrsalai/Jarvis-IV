@@ -1,5 +1,3 @@
-#![allow(dead_code, clippy::indexing_slicing)]
-
 //! Windows UI Automation helpers for structured desktop control.
 //!
 //! Exposes named controls (buttons, edit fields, menus, tabs, lists) with bounding boxes and
@@ -28,7 +26,10 @@ pub struct UiElement {
 
 impl UiElement {
     pub fn center(&self) -> (i32, i32) {
-        (self.x + self.width / 2, self.y + self.height / 2)
+        (
+            self.x.saturating_add(self.width / 2),
+            self.y.saturating_add(self.height / 2),
+        )
     }
 
     pub fn summary(&self) -> String {
@@ -115,7 +116,7 @@ fn element_match_score(
     }
     let name = element.name.to_ascii_lowercase();
     let auto_id = element.automation_id.to_ascii_lowercase();
-    let control = element.control_type.to_ascii_lowercase();
+    let control = element.control_type.as_str();
     if auto_id == query {
         return Some(110);
     }
@@ -171,15 +172,6 @@ pub fn rank_ui_elements_by<T>(
     scored.into_iter().map(|(_, idx)| idx).collect()
 }
 
-/// Ranks matching elements best-first (stable for equal scores). Pure and testable.
-pub fn rank_ui_elements(
-    elements: &[UiElement],
-    query: &str,
-    control_type: Option<&str>,
-) -> Vec<usize> {
-    rank_ui_elements_by(elements, |el| el, query, control_type)
-}
-
 pub fn format_elements(elements: &[UiElement], limit: usize) -> String {
     if elements.is_empty() {
         return "No matching UI elements found.".to_string();
@@ -199,19 +191,22 @@ pub fn format_elements(elements: &[UiElement], limit: usize) -> String {
 mod windows_impl {
     use super::*;
     use anyhow::{Context, bail};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationValuePattern,
-        TreeScope_Children, TreeScope_Descendants, UIA_ExpandCollapsePatternId,
-        UIA_InvokePatternId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-        UIA_SelectionItemPatternId, UIA_ValuePatternId,
+        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+        UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+        UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     };
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
     use windows::core::BSTR;
 
     struct Collected {
@@ -240,8 +235,21 @@ mod windows_impl {
         }
     }
 
-    fn init_com() -> ComGuard {
-        ComGuard::new()
+    struct UiaSession {
+        api: IUIAutomation,
+        _com: ComGuard,
+    }
+
+    impl UiaSession {
+        /// Scoped COM + UIA instance kept on the call stack to avoid releasing COM
+        /// objects inside Windows FLS/TLS destructors during thread/process shutdown.
+        fn open() -> Result<Self> {
+            let com = ComGuard::new();
+            let api: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                    .context("failed to create UI Automation instance")?;
+            Ok(Self { api, _com: com })
+        }
     }
 
     fn bstr_to_string(value: windows::core::Result<BSTR>) -> String {
@@ -254,33 +262,69 @@ mod windows_impl {
     }
 
     fn resolve_window(window_query: Option<&str>) -> Result<(isize, String)> {
-        let windows = crate::desktop_control::list_windows();
         if let Some(query) = window_query.map(str::trim).filter(|q| !q.is_empty()) {
+            let windows = crate::desktop_control::list_windows();
             let matched = crate::desktop_control::rank_window(&windows, query)
                 .ok_or_else(|| anyhow::anyhow!("no visible window found matching '{query}'"))?;
             return Ok((matched.hwnd, matched.title));
         }
         let fg = unsafe { GetForegroundWindow() };
-        let fg_raw = fg.0 as isize;
         if fg.0.is_null() {
             bail!("no foreground window available");
         }
-        let title = windows
-            .iter()
-            .find(|w| w.hwnd == fg_raw)
-            .map(|w| w.title.clone())
-            .unwrap_or_default();
-        Ok((fg_raw, title))
+        let mut buf = [0u16; 256];
+        let written = unsafe { GetWindowTextW(fg, &mut buf) }.max(0) as usize;
+        let title = buf
+            .get(..written)
+            .map(String::from_utf16_lossy)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        Ok((fg.0 as isize, title))
+    }
+
+    /// Builds a UIA cache request so each element's name/id/type/rect/state are
+    /// fetched in one cross-process call instead of ~7 separate live COM reads.
+    fn create_cache_request(api: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+        let cache = unsafe { api.CreateCacheRequest() }.ok()?;
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsEnabledPropertyId,
+        ] {
+            if unsafe { cache.AddProperty(prop) }.is_err() {
+                return None;
+            }
+        }
+        Some(cache)
     }
 
     fn collect_root(
         root: &IUIAutomationElement,
         condition: &windows::Win32::UI::Accessibility::IUIAutomationCondition,
+        cache: Option<&IUIAutomationCacheRequest>,
         window_title: &str,
         max: usize,
     ) -> Result<Vec<Collected>> {
-        let array = unsafe { root.FindAll(TreeScope_Descendants, condition) }
-            .context("UI Automation FindAll failed")?;
+        let mut cached = cache.is_some();
+        let array = if let Some(cache_request) = cache {
+            match unsafe { root.FindAllBuildCache(TreeScope_Descendants, condition, cache_request) }
+            {
+                Ok(array) => array,
+                Err(_) => {
+                    cached = false;
+                    unsafe { root.FindAll(TreeScope_Descendants, condition) }
+                        .context("UI Automation FindAll failed")?
+                }
+            }
+        } else {
+            unsafe { root.FindAll(TreeScope_Descendants, condition) }
+                .context("UI Automation FindAll failed")?
+        };
         let length = unsafe { array.Length() }.context("UI Automation Length failed")?;
         let mut out = Vec::new();
         for i in 0..length {
@@ -290,17 +334,44 @@ mod windows_impl {
             let Ok(el) = (unsafe { array.GetElement(i) }) else {
                 continue;
             };
-            let offscreen = unsafe { el.CurrentIsOffscreen() }
-                .map(|b| b.as_bool())
-                .unwrap_or(true);
+            let offscreen = unsafe {
+                if cached {
+                    el.CachedIsOffscreen()
+                        .or_else(|_| el.CurrentIsOffscreen())
+                } else {
+                    el.CurrentIsOffscreen()
+                }
+            }
+            .map(|b| b.as_bool())
+            .unwrap_or(true);
             if offscreen {
                 continue;
             }
-            let name = bstr_to_string(unsafe { el.CurrentName() });
-            let automation_id = bstr_to_string(unsafe { el.CurrentAutomationId() });
-            let ctrl_id = unsafe { el.CurrentControlType() }
-                .map(|c| c.0)
-                .unwrap_or(0);
+            let name = bstr_to_string(unsafe {
+                if cached {
+                    el.CachedName().or_else(|_| el.CurrentName())
+                } else {
+                    el.CurrentName()
+                }
+            });
+            let automation_id = bstr_to_string(unsafe {
+                if cached {
+                    el.CachedAutomationId()
+                        .or_else(|_| el.CurrentAutomationId())
+                } else {
+                    el.CurrentAutomationId()
+                }
+            });
+            let ctrl_id = unsafe {
+                if cached {
+                    el.CachedControlType()
+                        .or_else(|_| el.CurrentControlType())
+                } else {
+                    el.CurrentControlType()
+                }
+            }
+            .map(|c| c.0)
+            .unwrap_or(0);
             let control_type = control_type_name(ctrl_id);
             if name.is_empty() && automation_id.is_empty() {
                 continue;
@@ -312,30 +383,54 @@ mod windows_impl {
                 // Skip long static document text; keep concise labels/controls.
                 continue;
             }
-            let rect = unsafe { el.CurrentBoundingRectangle() }.unwrap_or_default();
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
+            let rect = unsafe {
+                if cached {
+                    el.CachedBoundingRectangle()
+                        .or_else(|_| el.CurrentBoundingRectangle())
+                } else {
+                    el.CurrentBoundingRectangle()
+                }
+            }
+            .unwrap_or_default();
+            let width = rect.right.saturating_sub(rect.left);
+            let height = rect.bottom.saturating_sub(rect.top);
             if width <= 0 || height <= 0 {
                 continue;
             }
-            let is_password = unsafe { el.CurrentIsPassword() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let enabled = unsafe { el.CurrentIsEnabled() }
-                .map(|b| b.as_bool())
-                .unwrap_or(true);
+            let is_password = unsafe {
+                if cached {
+                    el.CachedIsPassword().or_else(|_| el.CurrentIsPassword())
+                } else {
+                    el.CurrentIsPassword()
+                }
+            }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+            let enabled = unsafe {
+                if cached {
+                    el.CachedIsEnabled().or_else(|_| el.CurrentIsEnabled())
+                } else {
+                    el.CurrentIsEnabled()
+                }
+            }
+            .map(|b| b.as_bool())
+            .unwrap_or(true);
             let info = UiElement {
                 name,
                 control_type: control_type.to_string(),
                 automation_id,
-                window_title: window_title.to_string(),
+                window_title: if window_title.is_empty() {
+                    String::new()
+                } else {
+                    window_title.to_string()
+                },
                 x: rect.left,
                 y: rect.top,
                 width,
                 height,
                 is_password,
                 enabled,
-                patterns: patterns_for_control(control_type),
+                patterns: Vec::new(),
             };
             out.push(Collected {
                 element: el,
@@ -345,28 +440,27 @@ mod windows_impl {
         Ok(out)
     }
 
-    struct CollectedBatch {
-        collected: Vec<Collected>,
-        _api: IUIAutomation,
-        _com: ComGuard,
+    fn populate_patterns(info: &mut UiElement) {
+        if info.patterns.is_empty() {
+            info.patterns = patterns_for_control(&info.control_type);
+        }
     }
 
     fn collect(
+        session: &UiaSession,
         hwnd: Option<isize>,
         window_title: &str,
         max: usize,
-    ) -> Result<CollectedBatch> {
-        let com = init_com();
-        let api: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-                .context("failed to create UI Automation instance")?;
+    ) -> Result<Vec<Collected>> {
+        let api = &session.api;
+        let cache = create_cache_request(api);
+        let condition = unsafe { api.CreateTrueCondition() }
+            .context("failed to create UI Automation condition")?;
         let collected = match hwnd {
             Some(raw) => {
                 let root = unsafe { api.ElementFromHandle(HWND(raw as *mut core::ffi::c_void)) }
                     .context("failed to access target window through UI Automation")?;
-                let condition = unsafe { api.CreateTrueCondition() }
-                    .context("failed to create UI Automation condition")?;
-                collect_root(&root, &condition, window_title, max)?
+                collect_root(&root, &condition, cache.as_ref(), window_title, max)?
             }
             None => {
                 // Only inspect top-level popup/menu/dialog children of the desktop root
@@ -375,8 +469,14 @@ mod windows_impl {
                     .context("failed to access desktop root through UI Automation")?;
                 let true_cond = unsafe { api.CreateTrueCondition() }
                     .context("failed to create UI Automation condition")?;
-                let children = unsafe { root.FindAll(TreeScope_Children, &true_cond) }
-                    .context("UI Automation desktop children FindAll failed")?;
+                let desktop_cache = create_cache_request(api);
+                let children = if let Some(dc) = desktop_cache.as_ref() {
+                    unsafe { root.FindAllBuildCache(TreeScope_Children, &true_cond, dc) }
+                        .or_else(|_| unsafe { root.FindAll(TreeScope_Children, &true_cond) })
+                } else {
+                    unsafe { root.FindAll(TreeScope_Children, &true_cond) }
+                }
+                .context("UI Automation desktop children FindAll failed")?;
                 let len = unsafe { children.Length() }.unwrap_or(0);
                 let mut out = Vec::new();
                 for i in 0..len {
@@ -386,9 +486,13 @@ mod windows_impl {
                     let Ok(child) = (unsafe { children.GetElement(i) }) else {
                         continue;
                     };
-                    let ctrl_id = unsafe { child.CurrentControlType() }
-                        .map(|c| c.0)
-                        .unwrap_or(0);
+                    let ctrl_id = unsafe {
+                        child
+                            .CachedControlType()
+                            .or_else(|_| child.CurrentControlType())
+                    }
+                    .map(|c| c.0)
+                    .unwrap_or(0);
                     let cls = bstr_to_string(unsafe { child.CurrentClassName() });
                     let is_popup_or_menu = ctrl_id == UIA_MenuControlTypeId.0
                         || ctrl_id == UIA_MenuBarControlTypeId.0
@@ -399,35 +503,47 @@ mod windows_impl {
                     if !is_popup_or_menu {
                         continue;
                     }
-                    if let Ok(mut sub) = collect_root(&child, &true_cond, window_title, max - out.len()) {
+                    if let Ok(mut sub) = collect_root(
+                        &child,
+                        &condition,
+                        cache.as_ref(),
+                        window_title,
+                        max.saturating_sub(out.len()),
+                    ) {
                         out.append(&mut sub);
                     }
                 }
                 out
             }
         };
-        Ok(CollectedBatch {
-            collected,
-            _api: api,
-            _com: com,
-        })
+        Ok(collected)
     }
 
-    fn collect_for_window(window_query: Option<&str>, max: usize) -> Result<CollectedBatch> {
+    fn collect_for_window(
+        session: &UiaSession,
+        window_query: Option<&str>,
+        max: usize,
+    ) -> Result<(isize, Vec<Collected>)> {
         let (hwnd, title) = resolve_window(window_query)?;
-        collect(Some(hwnd), &title, max)
+        let collected = collect(session, Some(hwnd), &title, max)?;
+        Ok((hwnd, collected))
     }
 
-    fn filtered<'a>(
-        collected: &'a [Collected],
+    fn filtered_infos(
+        collected: &[Collected],
         query: &str,
         control_type: Option<&str>,
         limit: usize,
-    ) -> Vec<&'a Collected> {
+    ) -> Vec<UiElement> {
         rank_ui_elements_by(collected, |c| &c.info, query, control_type)
             .into_iter()
             .take(limit)
-            .map(|idx| &collected[idx])
+            .filter_map(|idx| collected.get(idx))
+            .map(|c| {
+                let mut info = c.info.clone();
+                populate_patterns(&mut info);
+                info
+            })
             .collect()
     }
 
@@ -438,24 +554,20 @@ mod windows_impl {
         limit: usize,
     ) -> Result<Vec<UiElement>> {
         let limit = limit.clamp(1, 80);
-        let batch = collect_for_window(window_query, 1800)?;
-        let mut matches: Vec<UiElement> = filtered(&batch.collected, query, control_type, limit)
-            .into_iter()
-            .map(|c| c.info.clone())
-            .collect();
+        let session = UiaSession::open()?;
+        let (_hwnd, batch) = collect_for_window(&session, window_query, 1800)?;
+        let mut matches = filtered_infos(&batch, query, control_type, limit);
         if matches.is_empty() && window_query.is_none() {
             // Menus/popups can live under the desktop root rather than the focused window.
-            if let Ok(all) = collect(None, "desktop", 2500) {
-                matches = filtered(&all.collected, query, control_type, limit)
-                    .into_iter()
-                    .map(|c| c.info.clone())
-                    .collect();
+            if let Ok(all) = collect(&session, None, "desktop", 2500) {
+                matches = filtered_infos(&all, query, control_type, limit);
             }
         }
         Ok(matches)
     }
 
     fn perform_click(element: &IUIAutomationElement, info: &UiElement) -> Result<String> {
+        crate::desktop_control::suppress_foreground_watch(600);
         unsafe {
             if let Ok(invoke) =
                 element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -471,6 +583,12 @@ mod windows_impl {
             {
                 return Ok(format!("Selected {}", info.summary()));
             }
+            if let Ok(toggle) =
+                element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                && toggle.Toggle().is_ok()
+            {
+                return Ok(format!("Toggled {}", info.summary()));
+            }
             if let Ok(expand) = element
                 .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
@@ -485,26 +603,70 @@ mod windows_impl {
         Ok(format!("Clicked {} at ({cx}, {cy})", info.summary()))
     }
 
+    /// Attempts to activate the UI element at screen coordinates `(x, y)` purely via
+    /// UI Automation patterns (Invoke / Select / Toggle / Expand) without moving the
+    /// user's physical mouse cursor. Returns `Ok(true)` if activated cursor-free.
+    pub fn click_at_point_cursor_free(x: i32, y: i32) -> Result<bool> {
+        crate::desktop_control::suppress_foreground_watch(600);
+        let session = UiaSession::open()?;
+        let element = match unsafe { session.api.ElementFromPoint(POINT { x, y }) } {
+            Ok(el) => el,
+            Err(_) => return Ok(false),
+        };
+        unsafe {
+            if let Ok(invoke) =
+                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                && invoke.Invoke().is_ok()
+            {
+                return Ok(true);
+            }
+            if let Ok(selection) = element
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                && selection.Select().is_ok()
+            {
+                return Ok(true);
+            }
+            if let Ok(toggle) =
+                element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                && toggle.Toggle().is_ok()
+            {
+                return Ok(true);
+            }
+            if let Ok(expand) = element
+                .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                && expand.Expand().is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn locate(
+        session: &UiaSession,
         window_query: Option<&str>,
         query: &str,
         control_type: Option<&str>,
-    ) -> Result<(CollectedBatch, usize)> {
-        let batch = collect_for_window(window_query, 1800)?;
+    ) -> Result<(Option<isize>, Vec<Collected>, usize)> {
+        let (hwnd, batch) = collect_for_window(session, window_query, 1800)?;
         if let Some(idx) =
-            rank_ui_elements_by(&batch.collected, |c| &c.info, query, control_type)
+            rank_ui_elements_by(&batch, |c| &c.info, query, control_type)
                 .first()
                 .copied()
         {
-            return Ok((batch, idx));
+            return Ok((Some(hwnd), batch, idx));
         }
         if window_query.is_none()
-            && let Ok(all) = collect(None, "desktop", 2500)
-            && let Some(idx) = rank_ui_elements_by(&all.collected, |c| &c.info, query, control_type)
+            && let Ok(all) = collect(session, None, "desktop", 2500)
+            && let Some(idx) = rank_ui_elements_by(&all, |c| &c.info, query, control_type)
                 .first()
                 .copied()
         {
-            return Ok((all, idx));
+            return Ok((None, all, idx));
         }
         bail!(
             "no UI element matched '{}'{}",
@@ -518,8 +680,12 @@ mod windows_impl {
         query: &str,
         control_type: Option<&str>,
     ) -> Result<String> {
-        let (batch, idx) = locate(window_query, query, control_type)?;
-        let target = &batch.collected[idx];
+        let session = UiaSession::open()?;
+        let (_hwnd, mut batch, idx) = locate(&session, window_query, query, control_type)?;
+        let Some(target) = batch.get_mut(idx) else {
+            bail!("no UI element matched '{query}'");
+        };
+        populate_patterns(&mut target.info);
         if target.info.is_password {
             // Clicking a password field is permissible for focus, but never expose its value.
             tracing::info!("clicking password field by UI Automation query");
@@ -533,8 +699,13 @@ mod windows_impl {
         control_type: Option<&str>,
         text: &str,
     ) -> Result<String> {
-        let (batch, idx) = locate(window_query, query, control_type.or(Some("edit")))?;
-        let target = &batch.collected[idx];
+        let session = UiaSession::open()?;
+        let (hwnd, mut batch, idx) =
+            locate(&session, window_query, query, control_type.or(Some("edit")))?;
+        let Some(target) = batch.get_mut(idx) else {
+            bail!("no UI element matched '{query}'");
+        };
+        populate_patterns(&mut target.info);
         if target.info.is_password {
             bail!(
                 "refusing to write into password/sensitive field '{}'",
@@ -543,6 +714,7 @@ mod windows_impl {
         }
         let char_count = text.chars().count();
         let value = BSTR::from(text);
+        crate::desktop_control::suppress_foreground_watch(600);
         unsafe {
             if let Ok(pattern) = target
                 .element
@@ -556,10 +728,18 @@ mod windows_impl {
                 ));
             }
         }
-        // Fallback for legacy edit controls without ValuePattern: focus + select all + type.
+        // Fallback for legacy edit controls without ValuePattern: ensure the target window
+        // is foregrounded first so Ctrl+A / Backspace / typing never hits another app.
+        if let Some(target_hwnd) = hwnd {
+            crate::desktop_control::focus_hwnd(target_hwnd);
+            std::thread::sleep(Duration::from_millis(30));
+        }
         let (cx, cy) = target.info.center();
         crate::desktop_control::mouse_click(Some(cx), Some(cy), "left", false)?;
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(20));
+        if focused_element_is_password()? {
+            bail!("Refusing to type into a password/sensitive field after focus.");
+        }
         crate::desktop_control::keyboard_press("Ctrl+A")?;
         crate::desktop_control::keyboard_press("Backspace")?;
         crate::desktop_control::keyboard_type(text)?;
@@ -571,46 +751,53 @@ mod windows_impl {
     }
 
     pub fn select_menu_item(window_query: Option<&str>, query: &str) -> Result<String> {
-        if let Ok((batch, idx)) = locate(window_query, query, Some("menu_item")) {
-            let target = &batch.collected[idx];
-            return perform_click(&target.element, &target.info);
-        }
-        // Try a matching menu/menu_bar first, expand it, then select the item.
-        if let Ok((batch, idx)) = locate(window_query, query, Some("menu")) {
-            let target = &batch.collected[idx];
-            let _ = perform_click(&target.element, &target.info);
-            std::thread::sleep(Duration::from_millis(180));
-            if let Ok((again, idx2)) = locate(window_query, query, Some("menu_item")) {
-                let target = &again.collected[idx2];
-                return perform_click(&target.element, &target.info);
-            }
-        }
-        // Last resort: query might name the parent menu; collect menu items and click best.
-        let batch = collect_for_window(window_query, 1800)?;
-        if let Some(idx) = rank_ui_elements_by(&batch.collected, |c| &c.info, query, None)
-            .into_iter()
-            .find(|&i| {
-                let ct = batch.collected[i].info.control_type.as_str();
-                ct == "menu_item" || ct == "menu"
-            })
+        let session = UiaSession::open()?;
+        // Single initial window scan covering both menu_item and menu controls.
+        let (_hwnd, mut batch) = collect_for_window(&session, window_query, 1800)?;
+        let ranked = rank_ui_elements_by(&batch, |c| &c.info, query, None);
+        if let Some(idx) = ranked.iter().copied().find(|&i| {
+            batch
+                .get(i)
+                .is_some_and(|c| c.info.control_type == "menu_item")
+        }) && let Some(target) = batch.get_mut(idx)
         {
-            let target = &batch.collected[idx];
+            populate_patterns(&mut target.info);
             return perform_click(&target.element, &target.info);
+        }
+        if let Some(menu_idx) = ranked.iter().copied().find(|&i| {
+            batch.get(i).is_some_and(|c| c.info.control_type == "menu")
+        }) && let Some(target) = batch.get_mut(menu_idx)
+        {
+            populate_patterns(&mut target.info);
+            let menu_result = perform_click(&target.element, &target.info)?;
+            std::thread::sleep(Duration::from_millis(100));
+            if let Ok((_, mut again, idx2)) =
+                locate(&session, window_query, query, Some("menu_item"))
+                && let Some(item) = again.get_mut(idx2)
+            {
+                populate_patterns(&mut item.info);
+                return perform_click(&item.element, &item.info);
+            }
+            // Do not click the same menu a second time (which would collapse it).
+            return Ok(menu_result);
+        }
+        if window_query.is_none()
+            && let Ok((_, mut all, idx)) = locate(&session, None, query, Some("menu_item"))
+            && let Some(item) = all.get_mut(idx)
+        {
+            populate_patterns(&mut item.info);
+            return perform_click(&item.element, &item.info);
         }
         bail!("no menu item matched '{query}'")
     }
 
-    pub fn focused_element_is_password() -> bool {
-        let _com = init_com();
-        let Ok(api) = (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else {
-            return false;
-        };
-        let Ok(focused) = (unsafe { api.GetFocusedElement() }) else {
-            return false;
-        };
+    pub fn focused_element_is_password() -> Result<bool> {
+        let session = UiaSession::open()?;
+        let focused = unsafe { session.api.GetFocusedElement() }
+            .context("failed to query focused UI Automation element")?;
         unsafe { focused.CurrentIsPassword() }
             .map(|b| b.as_bool())
-            .unwrap_or(false)
+            .context("failed to read focused element IsPassword state")
     }
 }
 
@@ -645,11 +832,15 @@ mod windows_impl {
     pub fn select_menu_item(_window_query: Option<&str>, _query: &str) -> Result<String> {
         bail!("UI Automation is only supported on Windows")
     }
-    pub fn focused_element_is_password() -> bool {
-        false
+    pub fn focused_element_is_password() -> Result<bool> {
+        bail!("UI Automation is only supported on Windows")
+    }
+    pub fn click_at_point_cursor_free(_x: i32, _y: i32) -> Result<bool> {
+        Ok(false)
     }
 }
 
 pub use windows_impl::{
-    click_element, find_elements, focused_element_is_password, select_menu_item, set_element_text,
+    click_at_point_cursor_free, click_element, find_elements, focused_element_is_password,
+    select_menu_item, set_element_text,
 };

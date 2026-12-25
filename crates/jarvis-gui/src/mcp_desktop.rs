@@ -13,18 +13,19 @@ use serde_json::{Map, Value, json};
 /// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.
 pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io::Result<()> {
     desktop_control::ensure_dpi_aware();
-    let gui_cfg = crate::settings_io::load_gui_config(home);
-    let cfg = gui_cfg.desktop;
-    let policy = gui_cfg.policy;
+    let settings_path = home.settings();
+    let mut last_mtime = std::fs::metadata(&settings_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut gui_cfg = crate::settings_io::load_gui_config(home);
+    jarvis_desktop::set_cursor_mode(gui_cfg.desktop.cursor_mode);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
     for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break;
-        };
+        let raw = line?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -40,14 +41,48 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
             continue;
         };
 
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let Some(req_obj) = req.as_object() else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request" }
+            });
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        };
+
+        let id = req_obj.get("id").cloned();
+        let Some(method) = req_obj.get("method").and_then(Value::as_str) else {
+            if let Some(id_val) = id {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32600, "message": "Invalid Request: missing method" }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+            }
+            continue;
+        };
+        let params = req_obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
         let Some(id_val) = id else {
             // Notification (e.g. notifications/initialized); no response required.
             continue;
         };
+
+        // Reload settings.toml when modified so policy changes apply live.
+        let current_mtime = std::fs::metadata(&settings_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if current_mtime != last_mtime {
+            last_mtime = current_mtime;
+            gui_cfg = crate::settings_io::load_gui_config(home);
+            jarvis_desktop::set_cursor_mode(gui_cfg.desktop.cursor_mode);
+        }
+        let cfg = &gui_cfg.desktop;
+        let policy = &gui_cfg.policy;
 
         let response = match method {
             "initialize" => json!({
@@ -83,7 +118,7 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
                     }
                 })
             }
-            "tools/call" => handle_tools_call(id_val, &params, &cfg, &policy),
+            "tools/call" => handle_tools_call(id_val, &params, cfg, policy),
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -114,16 +149,22 @@ fn handle_tools_call(
             "error": { "code": -32602, "message": "Missing tool name" }
         });
     };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(obj) if obj.is_object() => obj.clone(),
+        Some(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": "Tool arguments must be a JSON object" }
+            });
+        }
+    };
     let args_map: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
 
     if !cfg.enabled {
         return tool_error_result(id, "Desktop control is disabled in Settings.".to_owned());
     }
-    jarvis_desktop::set_cursor_mode(cfg.cursor_mode);
     if let Some(refusal) = app_list_refusal(name, &args_map, policy) {
         return tool_error_result(id, refusal);
     }

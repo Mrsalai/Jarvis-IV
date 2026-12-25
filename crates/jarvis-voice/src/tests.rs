@@ -2,6 +2,30 @@ use super::*;
 use crate::wakeword::{WakePhraseMatch, match_wake_phrase};
 
 #[test]
+fn resume_phrases_are_recognized() {
+    for phrase in [
+        "resume",
+        "Resume.",
+        "Jarvis, resume",
+        "okay Jarvis continue",
+        "carry on",
+        "keep going",
+        "continue actions",
+        "unpause",
+    ] {
+        assert!(is_resume_phrase(phrase), "{phrase:?} should resume actions");
+    }
+    for phrase in [
+        "resume the game",
+        "what does resume mean",
+        "open resume.pdf",
+        "continue writing the essay about quantum mechanics please",
+    ] {
+        assert!(!is_resume_phrase(phrase), "{phrase:?} should not resume");
+    }
+}
+
+#[test]
 fn wake_phrase_matching_handles_command_and_fuzzy_typos() {
     assert_eq!(
         match_wake_phrase("Jarvis"),
@@ -108,6 +132,41 @@ fn sleep_phrase_matching_handles_natural_closings() {
         );
     }
     assert_eq!(WakeWordConfig::default().prompt_delay_ms, 550);
+}
+
+#[test]
+fn goodbye_sensitivity_threshold_and_natural_closings() {
+    for phrase in [
+        "goodbye for now then",
+        "have a good night",
+        "see you soon",
+        "that's all for now",
+        "we're done",
+        "I'm done",
+        "thanks for your help",
+        "talk later",
+        "Jarvis, bye bye",
+    ] {
+        assert!(
+            is_sleep_phrase(phrase),
+            "{phrase:?} should be recognized as a closing phrase"
+        );
+    }
+
+    // Bare "bye" relies on standby's addressee rule, while "Jarvis, bye" is explicit.
+    assert!(!is_standby_sleep_phrase("bye"));
+    assert!(is_standby_sleep_phrase("Jarvis, bye"));
+    assert!(!is_interrupt_sleep_phrase("thanks"));
+    assert!(is_interrupt_sleep_phrase("Jarvis, bye"));
+
+    // Lower sensitivity tolerates ASR misspellings; default/strict does not.
+    assert!(!is_sleep_phrase_with_threshold("gudbye", 0.90));
+    assert!(is_sleep_phrase_with_threshold("gudbye", 0.60));
+    assert!(is_sleep_phrase_with_threshold("goodbye", 0.99));
+    assert_eq!(
+        WakeWordConfig::default().goodbye_threshold,
+        DEFAULT_GOODBYE_THRESHOLD
+    );
 }
 
 #[test]
@@ -548,6 +607,51 @@ fn follow_up_listening_defaults_to_false() {
 }
 
 #[test]
+fn voice_dsp_warms_low_mids_and_chunker_keeps_short_clauses_fluid() {
+    use crate::audio::playback::trim_edge_silence;
+    use crate::tts::apply_jarvis_voice_dsp;
+
+    let sr = 22_050u32;
+    let gen_rms = |freq_hz: f32| -> f32 {
+        let mut buf: Vec<f32> = (0..sr)
+            .map(|i| 0.25 * (std::f32::consts::TAU * freq_hz * i as f32 / sr as f32).sin())
+            .collect();
+        apply_jarvis_voice_dsp(&mut buf, sr);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.98));
+        crate::audio::rms_level(&buf)
+    };
+    let warm_rms = gen_rms(165.0);
+    let mid_rms = gen_rms(2_600.0);
+    assert!(
+        warm_rms > mid_rms,
+        "expected 165 Hz warmth ({warm_rms}) > 2.6 kHz dip ({mid_rms})"
+    );
+
+    let mut chunker = SentenceChunker::new(10);
+    let early = chunker.push("Well, sir, Notepad is open.");
+    assert!(
+        early.is_empty(),
+        "short comma clause must stay intact until sentence end, got {early:?}"
+    );
+    assert_eq!(
+        chunker.flush().as_deref(),
+        Some("Well, sir, Notepad is open.")
+    );
+
+    let mut padded = vec![0.0f32; 4_000];
+    padded.extend((0..1_000).map(|i| 0.2 * (i as f32 * 0.1).sin()));
+    padded.extend(vec![0.0f32; 6_000]);
+    let trimmed = trim_edge_silence(&padded, 22_050, 8.0, 45.0);
+    assert!(trimmed.len() < 3_000 && trimmed.len() >= 1_000);
+
+    let spoken = crate::tts::sanitize_for_speech("J.A.R.V.I.S. is online.");
+    assert!(spoken.contains("Jarvis"), "got {spoken:?}");
+    assert!(!spoken.contains("J. A. R."), "acronym was letter-spaced: {spoken:?}");
+    assert!(crate::wakeword::is_resume_phrase("resume now"));
+    assert!(crate::wakeword::is_resume_phrase("go ahead then"));
+}
+
+#[test]
 fn utterance_recorder_preserves_pre_roll_and_bridges_short_closures() {
     use crate::vad::{VAD_CHUNK_SAMPLES, UtteranceRecorder};
 
@@ -568,6 +672,7 @@ fn utterance_recorder_preserves_pre_roll_and_bridges_short_closures() {
     assert!(rec.is_recording());
     // Pre-roll (2 chunks) + speech (1 chunk) = 3 chunks.
     assert_eq!(rec.current_audio().len(), VAD_CHUNK_SAMPLES * 3);
+    assert_eq!(rec.speech_samples(), VAD_CHUNK_SAMPLES);
 
     // A 2-chunk (64 ms) dip below start_threshold but above continue_threshold (0.35)
     // must bridge the intra-word stop-consonant closure rather than ending the utterance.
@@ -594,4 +699,117 @@ fn chimes_render_non_empty_finite_samples() {
             "{kind:?} chime samples must stay finite within [-1.0, 1.0]"
         );
     }
+}
+
+#[test]
+fn jarvis_name_normalization_handles_vocative_mishearings() {
+    use crate::stt::{clean_transcript, normalize_jarvis_transcript};
+
+    assert_eq!(
+        normalize_jarvis_transcript("Hey Jablis, open Notepad"),
+        "Hey Jarvis, open Notepad"
+    );
+    assert_eq!(
+        normalize_jarvis_transcript("Java, open Notepad"),
+        "Jarvis, open Notepad"
+    );
+    assert_eq!(
+        normalize_jarvis_transcript("Nothing. Goodbye, James."),
+        "Nothing. Goodbye, Jarvis."
+    );
+    // Ordinary mentions of Java/James/channels must not be rewritten unless vocative.
+    assert_eq!(
+        normalize_jarvis_transcript("Open Java and email James"),
+        "Open Java and email James"
+    );
+    assert_eq!(
+        normalize_jarvis_transcript("Open channels"),
+        "Open channels"
+    );
+    assert_eq!(
+        clean_transcript("[BLANK_AUDIO] Thanks Jablis."),
+        "Thanks Jarvis."
+    );
+}
+
+#[test]
+fn stt_repetition_guard_trims_looped_ngrams() {
+    use crate::stt::trim_repeated_tail;
+
+    let mut tokens = vec![10, 11, 12, 10, 11, 12, 10, 11, 12];
+    trim_repeated_tail(&mut tokens);
+    assert_eq!(tokens, vec![10, 11, 12]);
+
+    let mut normal = vec![1, 2, 3, 4];
+    trim_repeated_tail(&mut normal);
+    assert_eq!(normal, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn stt_compression_ratio_flags_loops_not_speech() {
+    use crate::stt::compression_ratio;
+
+    assert!(
+        compression_ratio(
+            "I'm glad to be here. I'm glad to be here. I'm glad to be here. I'm glad to be here. \
+             I'm glad to be here. I'm glad to be here. I'm glad to be here. I'm glad to be here."
+        ) > 2.4
+    );
+    assert!(compression_ratio("Open the settings page and enable dark mode.") < 2.4);
+}
+
+#[test]
+fn whisper_rfft_power_matches_reference_dft() {
+    let mut frame = [0.0f32; 400];
+    for (n, slot) in frame.iter_mut().enumerate() {
+        let t = n as f32 / 400.0;
+        *slot = (std::f32::consts::TAU * 7.0 * t).sin() * 0.6
+            + (std::f32::consts::TAU * 31.0 * t).cos() * 0.35
+            + 0.1 * (t * 13.0).sin();
+    }
+    let mut fft_power = [0.0f32; 201];
+    crate::stt::whisper_rfft_power(&frame, &mut fft_power);
+
+    let mut max_err = 0.0f32;
+    for (k, &got) in fft_power.iter().enumerate() {
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let freq = std::f64::consts::TAU * k as f64 / 400.0;
+        for (n, &x) in frame.iter().enumerate() {
+            let angle = freq * n as f64;
+            re += f64::from(x) * angle.cos();
+            im -= f64::from(x) * angle.sin();
+        }
+        let expected = (re * re + im * im) as f32;
+        let err = (got - expected).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    assert!(max_err < 1e-2, "mixed-radix FFT power max error too high: {max_err}");
+}
+
+#[test]
+fn rms_level_handles_nan_and_chunker_handles_trailing_inline_backtick() {
+    assert_eq!(crate::audio::rms_level(&[f32::NAN, f32::INFINITY]), 0.0);
+    let r = crate::audio::rms_level(&[0.5, f32::NAN, -0.5]);
+    assert!((r - 0.5).abs() < 1e-5, "expected 0.5 ignoring NaN, got {r}");
+
+    let mut chunker = SentenceChunker::new(8);
+    let emitted = chunker.push("Hello sir. Here is `code`");
+    assert_eq!(emitted, vec!["Hello sir.".to_owned()]);
+}
+
+#[test]
+fn model_paths_resolve_returns_configured_dir_when_none_exist() {
+    let mut settings = JarvisVoiceSettings::default();
+    settings.stt.repo_id = "openai/whisper-medium.en".to_owned();
+    let dir = std::env::temp_dir().join("jarvis_nonexistent_models_dir_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let paths = ModelPaths::resolve(&dir, &settings);
+    assert!(
+        paths.whisper_dir.ends_with("openai__whisper-medium.en"),
+        "expected configured whisper dir when missing, got {}",
+        paths.whisper_dir.display()
+    );
 }

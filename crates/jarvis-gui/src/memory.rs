@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use tokenizers::Tokenizer;
 
 use crate::agent_bridge::AgentEvent;
+use crate::settings_io::non_empty_file;
 
 const MAX_CONTENT_CHARS: usize = 220;
 const HABIT_PROMOTION_THRESHOLD: u32 = 3;
@@ -165,7 +166,6 @@ pub fn contains_sensitive_secret(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const PREFIXES: &[&str] = &[
         "sk-",
-        "aiza",
         "ghp_",
         "gho_",
         "github_pat_",
@@ -174,6 +174,16 @@ pub fn contains_sensitive_secret(text: &str) -> bool {
         "bearer ",
     ];
     if PREFIXES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // Require case-sensitive Google API key prefix ("AIza") on a token >= 30 chars
+    // so ordinary names like "Faiza" never trigger false positives.
+    if text.contains("AIza")
+        && text.split_whitespace().any(|tok| {
+            let trimmed = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            trimmed.starts_with("AIza") && trimmed.len() >= 30
+        })
+    {
         return true;
     }
 
@@ -343,8 +353,33 @@ fn is_transient_phrase(lower: &str) -> bool {
     IGNORED.iter().any(|p| lower.contains(p))
 }
 
-fn non_empty_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_break = matches!(ch, '!' | '?' | ';' | '\n')
+            || (ch == '.'
+                && chars
+                    .peek()
+                    .is_none_or(|&(_, next)| next.is_whitespace()));
+        if is_break {
+            if let Some(slice) = text.get(start..idx) {
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed);
+                }
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if let Some(tail) = text.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    parts
 }
 
 struct LocalEmbedder {
@@ -461,12 +496,15 @@ impl LocalEmbedder {
 
 struct JarvisMemory {
     conn: Connection,
+    is_persistent: bool,
     max_entries: usize,
     embedding_dir: Option<PathBuf>,
     embedding_available: bool,
     embedder: Option<LocalEmbedder>,
     embedder_last_used: Option<Instant>,
     backfilled: bool,
+    generation: u64,
+    cached_embeddings: Option<Vec<(u64, Vec<f32>)>>,
 }
 
 fn embedding_files_present(dir: &Path) -> bool {
@@ -483,29 +521,42 @@ impl JarvisMemory {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(&db_path)
-            .or_else(|_| Connection::open_in_memory())
-            .unwrap_or_else(|_| panic_free_dummy_conn());
+        let (conn, is_persistent) = match Connection::open(&db_path) {
+            Ok(c) => (c, true),
+            Err(_) => (
+                Connection::open_in_memory().unwrap_or_else(|_| panic_free_dummy_conn()),
+                false,
+            ),
+        };
         init_schema(&conn);
 
         let embedding_available = embedding_dir.as_deref().is_some_and(embedding_files_present);
         let mut mem = Self {
             conn,
+            is_persistent,
             max_entries: max_entries.max(10),
             embedding_dir,
             embedding_available,
             embedder: None,
             embedder_last_used: None,
             backfilled: false,
+            generation: 0,
+            cached_embeddings: None,
         };
 
-        if mem.len() == 0
+        if mem.is_persistent
+            && mem.len() == 0
             && let Some(json_path) = legacy_json_path
             && json_path.is_file()
         {
             mem.migrate_legacy_json(&json_path);
         }
         mem
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_embeddings = None;
     }
 
     fn ensure_embedder(&mut self) -> Option<&mut LocalEmbedder> {
@@ -543,34 +594,37 @@ impl JarvisMemory {
         let Ok(legacy) = serde_json::from_str::<LegacyMemoryStoreFile>(&raw) else {
             return;
         };
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            return;
+        };
+        let mut migrated_any = false;
         for entry in legacy.entries {
             if contains_sensitive_secret(&entry.content) {
                 continue;
             }
-            let emb_blob = self
-                .embedder
-                .as_mut()
-                .and_then(|e| e.embed(&entry.content))
-                .map(|v| encode_embedding(&v));
-            let _ = self.conn.execute(
-                "INSERT INTO memories (category, key, content, source, confidence, reinforcements, pinned, created_unix, updated_unix, embedding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    entry.category.as_db_str(),
-                    entry.key,
-                    entry.content,
-                    entry.source.as_db_str(),
-                    entry.confidence as f64,
-                    entry.reinforcements as i64,
-                    if entry.pinned { 1i64 } else { 0i64 },
-                    entry.created_unix as i64,
-                    entry.updated_unix as i64,
-                    emb_blob,
-                ],
-            );
+            if tx
+                .execute(
+                    "INSERT INTO memories (category, key, content, source, confidence, reinforcements, pinned, created_unix, updated_unix, embedding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                    params![
+                        entry.category.as_db_str(),
+                        entry.key,
+                        entry.content,
+                        entry.source.as_db_str(),
+                        entry.confidence as f64,
+                        entry.reinforcements as i64,
+                        if entry.pinned { 1i64 } else { 0i64 },
+                        entry.created_unix as i64,
+                        entry.updated_unix as i64,
+                    ],
+                )
+                .is_ok()
+            {
+                migrated_any = true;
+            }
         }
         for habit in legacy.habits {
-            let _ = self.conn.execute(
+            let _ = tx.execute(
                 "INSERT OR IGNORE INTO habits (action_key, display_label, count, last_unix)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![
@@ -581,16 +635,17 @@ impl JarvisMemory {
                 ],
             );
         }
-        // Rename legacy JSON after migration so Clear All + restart never resurrects it.
-        let _ = std::fs::rename(json_path, json_path.with_extension("json.migrated"));
+        if tx.commit().is_ok() {
+            if migrated_any {
+                self.bump_generation();
+            }
+            // Rename legacy JSON after migration so Clear All + restart never resurrects it.
+            let _ = std::fs::rename(json_path, json_path.with_extension("json.migrated"));
+        }
     }
 
-    fn backfill_embeddings(&mut self) {
-        let Some(mut embedder) = self.embedder.take() else {
-            return;
-        };
-        let pending: Vec<(i64, String)> = self
-            .conn
+    fn pending_embedding_rows(&self) -> Vec<(i64, String)> {
+        self.conn
             .prepare("SELECT id, content FROM memories WHERE embedding IS NULL")
             .ok()
             .and_then(|mut stmt| {
@@ -598,33 +653,69 @@ impl JarvisMemory {
                     .ok()
                     .map(|rows| rows.filter_map(Result::ok).collect())
             })
-            .unwrap_or_default();
-        let updates: Vec<(i64, Vec<u8>)> = pending
-            .into_iter()
-            .filter_map(|(id, content)| embedder.embed(&content).map(|vec| (id, encode_embedding(&vec))))
-            .collect();
-        if !updates.is_empty()
-            && let Ok(tx) = self.conn.unchecked_transaction()
-        {
+            .unwrap_or_default()
+    }
+
+    fn apply_embedding_updates(&mut self, updates: Vec<(i64, Vec<u8>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let committed = if let Ok(tx) = self.conn.unchecked_transaction() {
             for (id, blob) in updates {
                 let _ = tx.execute(
                     "UPDATE memories SET embedding = ?1 WHERE id = ?2",
                     params![blob, id],
                 );
             }
-            let _ = tx.commit();
+            tx.commit().is_ok()
+        } else {
+            false
+        };
+        if committed {
+            self.bump_generation();
         }
+    }
+
+    fn backfill_embeddings(&mut self) {
+        let Some(mut embedder) = self.embedder.take() else {
+            return;
+        };
+        let pending = self.pending_embedding_rows();
+        let updates: Vec<(i64, Vec<u8>)> = pending
+            .into_iter()
+            .filter_map(|(id, content)| {
+                embedder
+                    .embed(&content)
+                    .map(|vec| (id, encode_embedding(&vec)))
+            })
+            .collect();
+        self.apply_embedding_updates(updates);
         self.embedder = Some(embedder);
     }
 
-    fn reload_embedder(&mut self) -> bool {
-        self.embedding_available = self
-            .embedding_dir
-            .as_deref()
-            .is_some_and(embedding_files_present);
-        self.embedder = None;
-        self.backfilled = false;
-        self.ensure_embedder().is_some()
+    fn ensure_embedding_cache(&mut self) {
+        if self.cached_embeddings.is_some() {
+            return;
+        }
+        let rows = self
+            .conn
+            .prepare("SELECT id, embedding FROM memories WHERE embedding IS NOT NULL")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    let id = row.get::<_, i64>(0).unwrap_or(0).max(0) as u64;
+                    let blob: Vec<u8> = row.get(1)?;
+                    Ok((id, decode_embedding(&blob)))
+                })
+                .ok()
+                .map(|r| {
+                    r.filter_map(Result::ok)
+                        .filter(|(_, v)| !v.is_empty())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        self.cached_embeddings = Some(rows);
     }
 
     fn len(&self) -> usize {
@@ -637,54 +728,11 @@ impl JarvisMemory {
             .unwrap_or(0)
     }
 
-    fn load_all_rows(&self) -> Vec<(MemoryEntry, Option<Vec<f32>>)> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, category, key, content, source, confidence, reinforcements, pinned, created_unix, updated_unix, embedding
-             FROM memories",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
-            let id = row.get::<_, i64>(0).unwrap_or(0).max(0) as u64;
-            let cat_raw: String = row.get(1)?;
-            let key: String = row.get(2)?;
-            let content: String = row.get(3)?;
-            let src_raw: String = row.get(4)?;
-            let confidence = row.get::<_, f64>(5).unwrap_or(0.8) as f32;
-            let reinforcements = row.get::<_, i64>(6).unwrap_or(1).max(1) as u32;
-            let pinned = row.get::<_, i64>(7).unwrap_or(0) != 0;
-            let created_unix = row.get::<_, i64>(8).unwrap_or(0).max(0) as u64;
-            let updated_unix = row.get::<_, i64>(9).unwrap_or(0).max(0) as u64;
-            let emb_blob: Option<Vec<u8>> = row.get(10)?;
-            let emb = emb_blob
-                .as_deref()
-                .map(decode_embedding)
-                .filter(|v| !v.is_empty());
-            Ok((
-                MemoryEntry {
-                    id,
-                    category: MemoryCategory::parse(&cat_raw),
-                    key,
-                    content,
-                    source: MemorySource::parse(&src_raw),
-                    confidence,
-                    reinforcements,
-                    pinned,
-                    created_unix,
-                    updated_unix,
-                },
-                emb,
-            ))
-        }) else {
-            return Vec::new();
-        };
-        rows.filter_map(Result::ok).collect()
-    }
-
     fn load_entries_meta(&self) -> Vec<MemoryEntry> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT id, category, key, content, source, confidence, reinforcements, pinned, created_unix, updated_unix
-             FROM memories",
+             FROM memories
+             ORDER BY pinned DESC, updated_unix DESC",
         ) else {
             return Vec::new();
         };
@@ -718,13 +766,7 @@ impl JarvisMemory {
     }
 
     fn snapshot_entries(&self) -> Vec<MemoryEntry> {
-        let mut out = self.load_entries_meta();
-        out.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.updated_unix.cmp(&a.updated_unix))
-        });
-        out
+        self.load_entries_meta()
     }
 
     fn prune(&mut self) {
@@ -733,14 +775,57 @@ impl JarvisMemory {
             return;
         }
         let excess = (count - self.max_entries) as i64;
-        let _ = self.conn.execute(
-            "DELETE FROM memories WHERE id IN (
-                SELECT id FROM memories WHERE pinned = 0
-                ORDER BY reinforcements ASC, updated_unix ASC
-                LIMIT ?1
-            )",
-            params![excess],
-        );
+        if self
+            .conn
+            .execute(
+                "DELETE FROM memories WHERE id IN (
+                    SELECT id FROM memories WHERE pinned = 0
+                    ORDER BY reinforcements ASC, updated_unix ASC
+                    LIMIT ?1
+                )",
+                params![excess],
+            )
+            .is_ok_and(|n| n > 0)
+        {
+            self.bump_generation();
+        }
+    }
+
+    fn find_by_key(&self, key: &str) -> Option<MemoryEntry> {
+        if key.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT id, category, key, content, source, confidence, reinforcements, pinned, created_unix, updated_unix
+                 FROM memories WHERE key = ?1 LIMIT 1",
+                params![key],
+                |row| {
+                    let id = row.get::<_, i64>(0).unwrap_or(0).max(0) as u64;
+                    let cat_raw: String = row.get(1)?;
+                    let key: String = row.get(2)?;
+                    let content: String = row.get(3)?;
+                    let src_raw: String = row.get(4)?;
+                    let confidence = row.get::<_, f64>(5).unwrap_or(0.8) as f32;
+                    let reinforcements = row.get::<_, i64>(6).unwrap_or(1).max(1) as u32;
+                    let pinned = row.get::<_, i64>(7).unwrap_or(0) != 0;
+                    let created_unix = row.get::<_, i64>(8).unwrap_or(0).max(0) as u64;
+                    let updated_unix = row.get::<_, i64>(9).unwrap_or(0).max(0) as u64;
+                    Ok(MemoryEntry {
+                        id,
+                        category: MemoryCategory::parse(&cat_raw),
+                        key,
+                        content,
+                        source: MemorySource::parse(&src_raw),
+                        confidence,
+                        reinforcements,
+                        pinned,
+                        created_unix,
+                        updated_unix,
+                    })
+                },
+            )
+            .ok()
     }
 
     fn upsert(
@@ -751,6 +836,18 @@ impl JarvisMemory {
         source: MemorySource,
         pinned: bool,
     ) -> Result<MemoryEntry, String> {
+        self.upsert_inner(category, explicit_key, raw_content, source, pinned)
+            .map(|(entry, _)| entry)
+    }
+
+    fn upsert_inner(
+        &mut self,
+        category: MemoryCategory,
+        explicit_key: Option<&str>,
+        raw_content: &str,
+        source: MemorySource,
+        pinned: bool,
+    ) -> Result<(MemoryEntry, bool), String> {
         let content = normalize_content(raw_content);
         if content.is_empty() {
             return Err("Memory content cannot be empty.".to_owned());
@@ -768,38 +865,31 @@ impl JarvisMemory {
         let new_emb = self.ensure_embedder().and_then(|e| e.embed(&content));
         let new_emb_blob = new_emb.as_deref().map(encode_embedding);
 
-        let existing = if new_emb.is_some() {
-            self.load_all_rows().into_iter().find(|(e, emb)| {
-                if !key.is_empty() && e.key == key {
-                    return true;
-                }
-                if e.category == category && jaccard_similarity(&e.content, &content) >= 0.75 {
-                    return true;
-                }
-                if let (Some(nv), Some(ev)) = (new_emb.as_deref(), emb.as_deref())
-                    && cosine_similarity(nv, ev) >= 0.90
-                {
-                    return true;
-                }
-                false
+        let existing = if let Some(entry) = self.find_by_key(&key) {
+            Some(entry)
+        } else if let Some(nv) = new_emb.as_deref() {
+            self.ensure_embedding_cache();
+            let emb_match_id = self.cached_embeddings.as_ref().and_then(|rows| {
+                rows.iter()
+                    .find(|(_, ev)| cosine_similarity(nv, ev) >= 0.90)
+                    .map(|(id, _)| *id)
+            });
+            self.load_entries_meta().into_iter().find(|e| {
+                (e.category == category && jaccard_similarity(&e.content, &content) >= 0.75)
+                    || emb_match_id == Some(e.id)
             })
         } else {
-            self.load_entries_meta().into_iter().find_map(|e| {
-                if (!key.is_empty() && e.key == key)
-                    || (e.category == category && jaccard_similarity(&e.content, &content) >= 0.75)
-                {
-                    Some((e, None))
-                } else {
-                    None
-                }
-            })
+            self.load_entries_meta()
+                .into_iter()
+                .find(|e| e.category == category && jaccard_similarity(&e.content, &content) >= 0.75)
         };
 
-        let saved = if let Some((mut entry, _)) = existing {
+        let (saved, changed) = if let Some(mut entry) = existing {
             if entry.pinned && source == MemorySource::AutoLearned {
                 // Never overwrite manually pinned entries via auto-learning.
-                return Ok(entry);
+                return Ok((entry, false));
             }
+            entry.category = category;
             entry.content = content;
             entry.reinforcements = entry.reinforcements.saturating_add(1);
             entry.confidence = (entry.confidence + 0.1).min(1.0);
@@ -813,10 +903,11 @@ impl JarvisMemory {
             self.conn
                 .execute(
                     "UPDATE memories
-                     SET content = ?1, source = ?2, confidence = ?3, reinforcements = ?4,
-                         pinned = ?5, updated_unix = ?6, embedding = COALESCE(?7, embedding)
-                     WHERE id = ?8",
+                     SET category = ?1, content = ?2, source = ?3, confidence = ?4, reinforcements = ?5,
+                         pinned = ?6, updated_unix = ?7, embedding = COALESCE(?8, embedding)
+                     WHERE id = ?9",
                     params![
+                        entry.category.as_db_str(),
                         entry.content,
                         entry.source.as_db_str(),
                         entry.confidence as f64,
@@ -828,7 +919,7 @@ impl JarvisMemory {
                     ],
                 )
                 .map_err(|err| format!("failed to update memory: {err}"))?;
-            entry
+            (entry, true)
         } else {
             let confidence = match source {
                 MemorySource::Manual => 1.0f32,
@@ -853,22 +944,26 @@ impl JarvisMemory {
                 )
                 .map_err(|err| format!("failed to insert memory: {err}"))?;
             let id = self.conn.last_insert_rowid().max(0) as u64;
-            MemoryEntry {
-                id,
-                category,
-                key,
-                content,
-                source,
-                confidence,
-                reinforcements: 1,
-                pinned,
-                created_unix: now,
-                updated_unix: now,
-            }
+            (
+                MemoryEntry {
+                    id,
+                    category,
+                    key,
+                    content,
+                    source,
+                    confidence,
+                    reinforcements: 1,
+                    pinned,
+                    created_unix: now,
+                    updated_unix: now,
+                },
+                true,
+            )
         };
 
+        self.bump_generation();
         self.prune();
-        Ok(saved)
+        Ok((saved, changed))
     }
 
     fn fts_scores(&self, query: &str) -> HashMap<u64, f32> {
@@ -902,10 +997,17 @@ impl JarvisMemory {
             return 0;
         }
         if let Ok(id) = trimmed.parse::<u64>() {
-            return self
+            let n = self
                 .conn
-                .execute("DELETE FROM memories WHERE id = ?1", params![id as i64])
+                .execute(
+                    "DELETE FROM memories WHERE id = ?1 AND pinned = 0",
+                    params![id as i64],
+                )
                 .unwrap_or(0);
+            if n > 0 {
+                self.bump_generation();
+            }
+            return n;
         }
         let lower = trimmed.to_ascii_lowercase();
         let q_tokens = tokenize(&lower);
@@ -935,22 +1037,35 @@ impl JarvisMemory {
             })
             .collect();
         let mut removed = 0usize;
-        for id in to_delete {
-            if self
-                .conn
-                .execute("DELETE FROM memories WHERE id = ?1", params![id as i64])
-                .is_ok_and(|n| n > 0)
-            {
-                removed = removed.saturating_add(1);
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            for id in to_delete {
+                if tx
+                    .execute(
+                        "DELETE FROM memories WHERE id = ?1 AND pinned = 0",
+                        params![id as i64],
+                    )
+                    .is_ok_and(|n| n > 0)
+                {
+                    removed = removed.saturating_add(1);
+                }
             }
+            let _ = tx.commit();
+        }
+        if removed > 0 {
+            self.bump_generation();
         }
         removed
     }
 
     fn delete_by_id(&mut self, id: u64) -> bool {
-        self.conn
+        let deleted = self
+            .conn
             .execute("DELETE FROM memories WHERE id = ?1", params![id as i64])
-            .is_ok_and(|n| n > 0)
+            .is_ok_and(|n| n > 0);
+        if deleted {
+            self.bump_generation();
+        }
+        deleted
     }
 
     fn toggle_pin(&mut self, id: u64) -> Option<bool> {
@@ -969,12 +1084,14 @@ impl JarvisMemory {
                 params![next, now_unix() as i64, id as i64],
             )
             .ok()?;
+        self.bump_generation();
         Some(next != 0)
     }
 
     fn clear_all(&mut self) {
         let _ = self.conn.execute("DELETE FROM memories", []);
         let _ = self.conn.execute("DELETE FROM habits", []);
+        self.bump_generation();
     }
 
     fn recall(&mut self, query: &str, limit: usize) -> Vec<MemoryEntry> {
@@ -986,14 +1103,23 @@ impl JarvisMemory {
             self.ensure_embedder().and_then(|e| e.embed(query))
         };
         let mut scored: Vec<(f32, MemoryEntry)> = if let Some(qv) = query_vec.as_deref() {
-            self.load_all_rows()
+            self.ensure_embedding_cache();
+            let emb_map: HashMap<u64, &[f32]> = self
+                .cached_embeddings
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|(id, vec)| (*id, vec.as_slice()))
+                .collect();
+            self.load_entries_meta()
                 .into_iter()
-                .map(|(entry, emb)| {
+                .map(|entry| {
                     let meta = (if entry.pinned { 4.0 } else { 0.0 })
                         + entry.category.base_weight()
-                        + 0.3 * (entry.reinforcements.min(10) as f32);
+                        + 0.3 * (entry.reinforcements.min(10) as f32)
+                        + 0.5 * entry.confidence;
                     let fts = fts_scores.get(&entry.id).copied().unwrap_or(0.0);
-                    let score = if let Some(ev) = emb.as_deref() {
+                    let score = if let Some(ev) = emb_map.get(&entry.id) {
                         let sem = cosine_similarity(qv, ev).clamp(0.0, 1.0);
                         meta + 4.0 * fts + 5.0 * sem
                     } else {
@@ -1008,9 +1134,11 @@ impl JarvisMemory {
                 .map(|entry| {
                     let meta = (if entry.pinned { 4.0 } else { 0.0 })
                         + entry.category.base_weight()
-                        + 0.3 * (entry.reinforcements.min(10) as f32);
+                        + 0.3 * (entry.reinforcements.min(10) as f32)
+                        + 0.5 * entry.confidence;
                     let fts = fts_scores.get(&entry.id).copied().unwrap_or(0.0);
-                    let score = meta + 5.0 * fts + 2.0 * overlap_ratio_tokens(&query_tokens, &entry.content);
+                    let score =
+                        meta + 5.0 * fts + 2.0 * overlap_ratio_tokens(&query_tokens, &entry.content);
                     (score, entry)
                 })
                 .collect()
@@ -1062,8 +1190,7 @@ impl JarvisMemory {
             return outcome;
         }
 
-        for raw_clause in trimmed.split(['.', '!', '?', ';', '\n']) {
-            let clause = raw_clause.trim();
+        for clause in split_sentences(trimmed) {
             if clause.len() < 6 {
                 continue;
             }
@@ -1109,7 +1236,7 @@ impl JarvisMemory {
                     && words
                         .iter()
                         .all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-'))
-                    && let Ok(entry) = self.upsert(
+                    && let Ok((entry, true)) = self.upsert_inner(
                         MemoryCategory::Fact,
                         Some("user.name"),
                         &format!("User's name is {name}."),
@@ -1123,13 +1250,16 @@ impl JarvisMemory {
             }
 
             if let Some(val) = strip_prefix_case_insensitive(clause, "remember that ")
-                .or_else(|| strip_prefix_case_insensitive(clause, "remember my "))
+                .or_else(|| {
+                    strip_prefix_case_insensitive(clause, "remember ")
+                        .filter(|rest| rest.to_ascii_lowercase().starts_with("my "))
+                })
                 .or_else(|| strip_prefix_case_insensitive(clause, "don't forget that "))
                 .or_else(|| strip_prefix_case_insensitive(clause, "note that "))
             {
                 if val.len() >= 4
                     && val.len() <= 180
-                    && let Ok(entry) = self.upsert(
+                    && let Ok((entry, true)) = self.upsert_inner(
                         MemoryCategory::Fact,
                         None,
                         val,
@@ -1151,7 +1281,7 @@ impl JarvisMemory {
             {
                 if val.len() >= 4
                     && val.len() <= 180
-                    && let Ok(entry) = self.upsert(
+                    && let Ok((entry, true)) = self.upsert_inner(
                         MemoryCategory::Preference,
                         None,
                         clause,
@@ -1179,7 +1309,7 @@ impl JarvisMemory {
             {
                 if val.len() >= 4
                     && val.len() <= 180
-                    && let Ok(entry) = self.upsert(
+                    && let Ok((entry, true)) = self.upsert_inner(
                         MemoryCategory::Correction,
                         None,
                         clause,
@@ -1198,7 +1328,7 @@ impl JarvisMemory {
                 .or_else(|| strip_prefix_case_insensitive(clause, "i live in "))
                 && val.len() >= 3
                 && val.len() <= 180
-                && let Ok(entry) = self.upsert(
+                && let Ok((entry, true)) = self.upsert_inner(
                     MemoryCategory::Fact,
                     None,
                     clause,
@@ -1283,17 +1413,18 @@ impl JarvisMemory {
             .ok()
             .map_or(1, |n| n.max(1) as u32);
 
-        if count >= HABIT_PROMOTION_THRESHOLD {
+        if count == HABIT_PROMOTION_THRESHOLD {
             let key = format!("habit.{action_key}");
             return self
-                .upsert(
+                .upsert_inner(
                     MemoryCategory::Habit,
                     Some(&key),
                     &display_label,
                     MemorySource::AutoLearned,
                     false,
                 )
-                .ok();
+                .ok()
+                .and_then(|(entry, changed)| if changed { Some(entry) } else { None });
         }
         None
     }
@@ -1392,6 +1523,11 @@ impl SharedMemory {
         ))))
     }
 
+    /// Monotonically increasing mutation generation counter for prompt caching.
+    pub fn generation(&self) -> u64 {
+        self.0.lock().map_or(0, |g| g.generation)
+    }
+
     /// Returns true when the local ONNX semantic embedding model is available on disk.
     pub fn is_semantic_active(&self) -> bool {
         self.0.lock().is_ok_and(|g| g.embedding_available)
@@ -1404,9 +1540,48 @@ impl SharedMemory {
         }
     }
 
-    /// Attempts to load the local ONNX semantic embedding model and backfill missing vectors.
+    /// Loads the local ONNX semantic embedding model and backfills missing vectors
+    /// without holding the `SharedMemory` mutex during ONNX inference.
     pub fn reload_embedder(&self) -> bool {
-        self.0.lock().is_ok_and(|mut g| g.reload_embedder())
+        let (dir, pending) = {
+            let Ok(mut guard) = self.0.lock() else {
+                return false;
+            };
+            let available = guard
+                .embedding_dir
+                .as_deref()
+                .is_some_and(embedding_files_present);
+            guard.embedding_available = available;
+            guard.embedder = None;
+            guard.backfilled = false;
+            if !available {
+                return false;
+            }
+            (guard.embedding_dir.clone(), guard.pending_embedding_rows())
+        };
+        let Some(dir) = dir else {
+            return false;
+        };
+        let Some(mut embedder) = LocalEmbedder::try_load(&dir) else {
+            return false;
+        };
+        let updates: Vec<(i64, Vec<u8>)> = pending
+            .into_iter()
+            .filter_map(|(id, content)| {
+                embedder
+                    .embed(&content)
+                    .map(|vec| (id, encode_embedding(&vec)))
+            })
+            .collect();
+        if let Ok(mut guard) = self.0.lock() {
+            guard.apply_embedding_updates(updates);
+            guard.embedder = Some(embedder);
+            guard.embedder_last_used = Some(Instant::now());
+            guard.backfilled = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Updates the max-entry limit and prunes if needed.
@@ -1651,18 +1826,23 @@ pub fn register_memory_tools(
             "required": ["query_or_id"]
         });
         let definition = ToolDefinition::new(name.clone(), description.clone(), parameters.clone());
+        let forget_tx = evt_tx.clone();
         let handler = DynamicTool::new_with_context(
             name,
             description,
             parameters,
             move |_ctx: &mut ToolContext, args: Value| {
                 let mem = memory.clone();
+                let tx = forget_tx.clone();
                 Box::pin(async move {
                     let target = args
                         .get("query_or_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let removed = mem.forget(target);
+                    if removed > 0 {
+                        let _ = tx.send(AgentEvent::MemoryChanged);
+                    }
                     Ok(ToolOutput::text(format!(
                         "Removed {removed} memory entry(s)."
                     )))

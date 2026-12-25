@@ -17,6 +17,7 @@ fn main() -> iced::Result {
                 jarvis_desktop::config::set_pictures_dir(home.root().join("pictures"));
                 if let Err(err) = jarvis_gui::mcp_desktop::run_stdio_mcp_server(&home) {
                     eprintln!("jarvis mcp-desktop error: {err}");
+                    std::process::exit(1);
                 }
                 return Ok(());
             }

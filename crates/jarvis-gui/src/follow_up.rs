@@ -7,11 +7,12 @@ pub fn reply_expects_follow_up(reply: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.contains('?') {
+    if has_question_mark_outside_urls(trimmed) {
         return true;
     }
 
     let normalized = normalize(reply);
+    let padded = format!(" {normalized} ");
     const FOLLOW_UP_CUES: &[&str] = &[
         "let me know",
         "tell me",
@@ -44,15 +45,33 @@ pub fn reply_expects_follow_up(reply: &str) -> bool {
         "respond with",
         "what would you like",
         "what do you want",
-        "do you want me to",
-        "would you like me to",
         "allow or deny",
         "yes to allow",
         "no to deny",
     ];
-    FOLLOW_UP_CUES
-        .iter()
-        .any(|cue| normalized.contains(cue))
+    FOLLOW_UP_CUES.iter().any(|cue| {
+        let mut pat = String::with_capacity(cue.len() + 2);
+        pat.push(' ');
+        pat.push_str(cue);
+        pat.push(' ');
+        padded.contains(&pat)
+    })
+}
+
+fn has_question_mark_outside_urls(text: &str) -> bool {
+    for token in text.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("www.")
+        {
+            continue;
+        }
+        if token.contains('?') {
+            return true;
+        }
+    }
+    false
 }
 
 fn normalize(input: &str) -> String {
