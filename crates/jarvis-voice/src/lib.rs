@@ -61,7 +61,7 @@ pub use models::{
     whisper_slug,
 };
 pub use tts::SentenceChunker;
-pub use wakeword::is_sleep_phrase;
+pub use wakeword::{is_interrupt_sleep_phrase, is_sleep_phrase, is_standby_sleep_phrase};
 pub use worker::{VoiceCommand, VoiceEvent, VoiceHandle, WakeCallback};
 
 #[cfg(test)]

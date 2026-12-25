@@ -65,11 +65,6 @@ const MAX_PROMPT_TOKENS: usize = 64;
 const MAX_CONSECUTIVE_REPEAT: usize = 6;
 const BEGIN_SUPPRESS_SPACE_TOKEN: u32 = 220;
 
-/// Compact context prompt biased toward vocabulary Jarvis expects. Kept short so the
-/// fixed-shape ONNX decoder stays in a fast cached shape; custom vocabulary terms are appended.
-const ENGLISH_DECODER_PROMPT: &str =
-    "Jarvis, Hey Jarvis, sir. Thank you, goodbye. Spotify, Notepad, screenshot.";
-
 fn build_decoder_prompt_tokens(tokenizer: &Tokenizer, prompt: &str) -> Vec<u32> {
     let Some(prev_token) = tokenizer.token_to_id("<|startofprev|>") else {
         return Vec::new();
@@ -88,23 +83,20 @@ fn build_decoder_prompt_tokens(tokenizer: &Tokenizer, prompt: &str) -> Vec<u32> 
 }
 
 fn build_prompt_text(custom_vocabulary: &[String]) -> String {
-    let mut prompt = ENGLISH_DECODER_PROMPT.to_string();
+    let mut terms: Vec<&str> = Vec::new();
     for term in custom_vocabulary {
         let trimmed = term.trim();
         if trimmed.is_empty() {
             continue;
         }
-        // Keep the prompt compact: dedupe terms already present in the base prompt.
-        if prompt.to_ascii_lowercase().contains(&trimmed.to_ascii_lowercase()) {
-            continue;
-        }
-        prompt.push(' ');
-        prompt.push_str(trimmed);
-        if !prompt.ends_with('.') && !prompt.ends_with(',') {
-            prompt.push(',');
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+            terms.push(trimmed);
         }
     }
-    prompt
+    if terms.is_empty() {
+        return String::new();
+    }
+    format!("Context terms: {}.", terms.join(", "))
 }
 
 /// Computes the Slaney-scaled Mel filterbank matrix of shape `[n_mels, n_fft/2 + 1]`
@@ -252,12 +244,14 @@ pub fn clean_transcript(raw: &str) -> String {
 }
 
 /// Removes DC offset and sub-bass rumble, gates pure silence (returning `None` so Whisper
-/// never hallucinates `"you"` on dead air), and gently normalizes quiet laptop microphones.
+/// never hallucinates `"you"` on dead air), normalizes active-speech RMS with a soft-knee
+/// limiter, and prepends a short silence pad so Whisper's first STFT frame never clips.
 fn condition_audio_for_whisper(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     if pcm_16k.len() < 1600 {
         return None;
     }
     const ALPHA: f32 = 0.97;
+    const LEAD_PAD: usize = 1_600; // 100 ms leading silence
     // Initialize prev_x with the first sample so a mic DC offset never creates a turn-on spike.
     let mut prev_x = if pcm_16k[0].is_finite() {
         pcm_16k[0]
@@ -265,8 +259,11 @@ fn condition_audio_for_whisper(pcm_16k: &[f32]) -> Option<Vec<f32>> {
         0.0
     };
     let mut prev_y = 0.0f32;
-    let mut out = Vec::with_capacity(pcm_16k.len());
+    let mut out = Vec::with_capacity(LEAD_PAD + pcm_16k.len());
+    out.resize(LEAD_PAD, 0.0);
     let mut sum_sq = 0.0f64;
+    let mut active_sq = 0.0f64;
+    let mut active_count = 0usize;
     let mut peak = 0.0f32;
     for &x in pcm_16k {
         let xf = if x.is_finite() { x } else { 0.0 };
@@ -274,21 +271,36 @@ fn condition_audio_for_whisper(pcm_16k: &[f32]) -> Option<Vec<f32>> {
         prev_x = xf;
         prev_y = y;
         out.push(y);
-        sum_sq += (y as f64) * (y as f64);
+        let sq = (y as f64) * (y as f64);
+        sum_sq += sq;
         let a = y.abs();
+        if a >= 0.004 {
+            active_sq += sq;
+            active_count += 1;
+        }
         if a > peak {
             peak = a;
         }
     }
-    let rms = (sum_sq / out.len() as f64).sqrt() as f32;
+    let rms = (sum_sq / pcm_16k.len() as f64).sqrt() as f32;
     if rms < 0.0015 && peak < 0.008 {
         return None;
     }
-    if peak > 0.0 && peak < 0.65 {
-        let gain = (0.85 / peak).min(18.0);
-        for s in &mut out {
-            *s = (*s * gain).clamp(-1.0, 1.0);
-        }
+    let active_rms = if active_count >= 160 {
+        (active_sq / active_count as f64).sqrt() as f32
+    } else {
+        rms
+    };
+    const TARGET_RMS: f32 = 0.09;
+    let gain = (TARGET_RMS / active_rms.max(1e-4)).clamp(1.0, 8.0);
+    for s in &mut out[LEAD_PAD..] {
+        let v = *s * gain;
+        let a = v.abs();
+        *s = if a <= 0.85 {
+            v
+        } else {
+            v.signum() * (0.85 + 0.14 * ((a - 0.85) / 0.14).tanh())
+        };
     }
     Some(out)
 }
@@ -796,13 +808,7 @@ impl WhisperStt {
             None
         };
         let prompt_enabled = norm_lang.starts_with("en");
-        let prompt_tokens = if prompt_enabled {
-            let mut tokens = build_decoder_prompt_tokens(&tokenizer, &build_prompt_text(&[]));
-            tokens.truncate(MAX_PROMPT_TOKENS);
-            tokens
-        } else {
-            Vec::new()
-        };
+        let prompt_tokens = Vec::new();
 
         // Prefer ONNX Whisper (OpenVINO NPU encoder + DirectML GPU minimum-power decoder)
         // to keep Whisper off the CPU; prefer quantized ONNX variants to cut RAM usage.
@@ -815,6 +821,7 @@ impl WhisperStt {
         {
             match Self::load_onnx_backend(
                 &config,
+                &tokenizer,
                 &onnx_dir,
                 encoder_path,
                 decoder_path,
@@ -891,6 +898,7 @@ impl WhisperStt {
     #[allow(clippy::too_many_arguments)]
     fn load_onnx_backend(
         config: &Config,
+        tokenizer: &Tokenizer,
         _onnx_dir: &Path,
         encoder_path: &Path,
         decoder_path: &Path,
@@ -907,16 +915,30 @@ impl WhisperStt {
                 *slot = true;
             }
         }
+        // Fallback when config.json omits suppress_tokens (common for HuggingFace repos):
+        // suppress non-speech bracket/symbol tokens Whisper hallucinates on noise.
+        if config.suppress_tokens.is_empty() {
+            for sym in [
+                "[", "]", "(", ")", "\u{266a}", "\u{266b}", "*", "#", "~", "^", "|", "_", "\\",
+            ] {
+                if let Ok(enc) = tokenizer.encode(sym, false) {
+                    let ids = enc.get_ids();
+                    if ids.len() == 1
+                        && let Some(slot) = lib_suppress_mask.get_mut(ids[0] as usize)
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
         for tok in [sot_token, transcribe_token, no_timestamps_token] {
             if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
                 *slot = true;
             }
         }
-        // Suppress all timestamp tokens (>= no_timestamps_token) since we decode plain text.
-        for slot in lib_suppress_mask
-            .iter_mut()
-            .skip(no_timestamps_token as usize)
-        {
+        // Suppress all Whisper special/control/timestamp tokens after eot_token so they
+        // can never leak into decoded text even when config.json omits suppress_tokens.
+        for slot in lib_suppress_mask.iter_mut().skip(eot_token as usize + 1) {
             *slot = true;
         }
         if let Some(slot) = lib_suppress_mask.get_mut(eot_token as usize) {
@@ -1067,6 +1089,10 @@ impl WhisperStt {
             return;
         }
         let text = build_prompt_text(vocabulary);
+        if text.is_empty() {
+            self.prompt_tokens.clear();
+            return;
+        }
         let mut tokens = build_decoder_prompt_tokens(&self.tokenizer, &text);
         tokens.truncate(MAX_PROMPT_TOKENS);
         self.prompt_tokens = tokens;

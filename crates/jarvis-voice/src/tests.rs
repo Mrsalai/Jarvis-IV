@@ -95,9 +95,6 @@ fn sleep_phrase_matching_handles_natural_closings() {
         "stop listening",
         "all done thanks",
         "never mind",
-        "I think goodbye.",
-        "alright then, goodbye",
-        "thank, goodbye",
     ] {
         assert!(is_sleep_phrase(phrase), "{phrase:?} should be a sleep phrase");
     }
@@ -108,6 +105,12 @@ fn sleep_phrase_matching_handles_natural_closings() {
         "what is the weather today",
         "say goodbye",
         "what does goodbye mean",
+        "I think goodbye.",
+        "goodbye everyone",
+        "thank, goodbye",
+        "all good",
+        "bye",
+        "stop",
     ] {
         assert!(
             !is_sleep_phrase(phrase),
@@ -549,17 +552,11 @@ fn model_paths_resolve_ignores_empty_repo_id() {
 #[test]
 fn sleep_phrase_catches_whisper_goodbye_variants() {
     for phrase in [
-        "good buy",
-        "good by",
-        "goodby",
+        "goodbye",
+        "good bye",
         "goodbye now",
         "all right goodbye",
-        "goodbye everyone",
         "that will be all",
-        "bye now",
-        "good boy",
-        "buh bye",
-        "stop",
         "stop talking",
         "be quiet",
         "cancel that",
@@ -575,12 +572,57 @@ fn sleep_phrase_catches_whisper_goodbye_variants() {
         "what does goodbye mean",
         "open notepad",
         "tell me about good buys",
+        "good buy",
+        "good by",
+        "good boy",
+        "good vibes",
+        "bye now",
     ] {
         assert!(
             !is_sleep_phrase(non_sleep),
             "expected `{non_sleep}` NOT to be recognized as a sleep phrase"
         );
     }
+
+    // Interrupt & standby checks must ignore bare "thank you"/"thanks" hallucinations.
+    assert!(is_interrupt_sleep_phrase("goodbye"));
+    assert!(is_interrupt_sleep_phrase("stop talking"));
+    assert!(!is_interrupt_sleep_phrase("thank you"));
+    assert!(!is_interrupt_sleep_phrase("thanks"));
+
+    assert!(is_standby_sleep_phrase("goodbye jarvis"));
+    assert!(is_standby_sleep_phrase("stop listening"));
+    assert!(!is_standby_sleep_phrase("goodbye"));
+    assert!(!is_standby_sleep_phrase("thank you"));
+}
+
+#[test]
+fn utterance_recorder_preserves_pre_roll_and_bridges_short_closures() {
+    use crate::vad::{VAD_CHUNK_SAMPLES, UtteranceRecorder};
+
+    let cfg = VadConfig {
+        speech_threshold: 0.5,
+        silence_ms: 96, // 3 chunks
+        min_speech_ms: 64, // 2 chunks
+        pre_roll_ms: 64, // 2 chunks
+        initial_wait_ms: 2000,
+        ..VadConfig::default()
+    };
+    let mut rec = UtteranceRecorder::new(&cfg);
+    let pre = vec![0.25f32; VAD_CHUNK_SAMPLES * 2];
+    rec.seed_pre_roll(&pre);
+
+    let speech = vec![0.5f32; VAD_CHUNK_SAMPLES];
+    assert!(rec.feed(&speech, 0.9).is_none());
+    assert!(rec.is_recording());
+    // Pre-roll (2 chunks) + speech (1 chunk) = 3 chunks.
+    assert_eq!(rec.current_audio().len(), VAD_CHUNK_SAMPLES * 3);
+
+    // A 2-chunk (64 ms) dip below start_threshold but above continue_threshold (0.35)
+    // must bridge the intra-word stop-consonant closure rather than ending the utterance.
+    assert!(rec.feed(&speech, 0.4).is_none());
+    assert!(rec.feed(&speech, 0.4).is_none());
+    assert!(rec.is_recording());
 }
 
 #[test]

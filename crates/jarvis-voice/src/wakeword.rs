@@ -213,50 +213,11 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         .into_iter()
         .map(|w| w.norm)
         .collect();
-    if raw_words.is_empty() || raw_words.len() > 7 {
+    if raw_words.is_empty() || raw_words.len() > 5 {
         return false;
     }
 
-    let is_leading_filler = |w: &str| {
-        matches!(
-            w,
-            "ok" | "okay"
-                | "alright"
-                | "great"
-                | "awesome"
-                | "cool"
-                | "well"
-                | "so"
-                | "now"
-                | "then"
-                | "oh"
-                | "um"
-                | "uh"
-                | "hey"
-                | "yes"
-                | "yeah"
-                | "yep"
-                | "no"
-                | "nope"
-                | "nah"
-        )
-    };
-    let is_trailing_filler = |w: &str| {
-        matches!(
-            w,
-            "now"
-                | "then"
-                | "everyone"
-                | "everybody"
-                | "buddy"
-                | "friend"
-                | "man"
-                | "pal"
-                | "mate"
-                | "too"
-                | "again"
-        )
-    };
+    let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey" | "no");
     let is_addressee = |w: &str| {
         matches!(
             w,
@@ -283,9 +244,8 @@ pub fn is_sleep_phrase(input: &str) -> bool {
         break;
     }
     while words.len() > 1
-        && let Some(&last) = words.last()
-        && is_trailing_filler(last)
-        && !(last == "now" && words.get(words.len() - 2) == Some(&"for"))
+        && words.last() == Some(&"now")
+        && words.get(words.len() - 2) != Some(&"for")
     {
         words.pop();
     }
@@ -294,37 +254,16 @@ pub fn is_sleep_phrase(input: &str) -> bool {
     }
 
     let phrase = words.join(" ");
-    let exact_match = matches!(
+    matches!(
         phrase.as_str(),
         "goodbye"
-            | "goodby"
-            | "goobye"
-            | "goodbaye"
-            | "goodbyes"
             | "good bye"
-            | "good by"
-            | "good buy"
-            | "good bi"
-            | "good byes"
-            | "good boy"
-            | "good vibe"
-            | "good vibes"
-            | "buh bye"
-            | "buhbye"
             | "goodbye for now"
             | "good bye for now"
-            | "bye"
             | "bye bye"
-            | "byebye"
             | "bye for now"
             | "goodnight"
             | "good night"
-            | "see you"
-            | "see you soon"
-            | "see ya"
-            | "see you later"
-            | "talk to you later"
-            | "catch you later"
             | "thank you"
             | "thankyou"
             | "thank you so much"
@@ -342,21 +281,13 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "thats it"
             | "that is it"
             | "all done"
-            | "all good"
-            | "im good"
-            | "i am good"
             | "nothing else"
-            | "sleep"
             | "go to sleep"
-            | "stop"
             | "stop talking"
             | "stop listening"
             | "be quiet"
             | "shut up"
-            | "quiet"
-            | "cancel"
             | "cancel that"
-            | "enough"
             | "thats enough"
             | "that is enough"
             | "dismiss"
@@ -365,91 +296,105 @@ pub fn is_sleep_phrase(input: &str) -> bool {
             | "nevermind"
             | "stand down"
             | "thank you goodbye"
-            | "thank you bye"
             | "thanks goodbye"
-            | "thanks bye"
             | "thank you thats all"
             | "thanks thats all"
             | "thats all thank you"
             | "thats all thanks"
-            | "all good thanks"
-            | "all good thank you"
             | "all done thanks"
             | "all done thank you"
-            | "im good thanks"
-            | "im good thank you"
-    );
-    if exact_match {
-        return true;
+    )
+}
+
+/// Strict sleep/interrupt check used while J.A.R.V.I.S. is speaking (barge-in).
+/// Rejects casual phrases like "thank you" or "thanks" so Whisper echo hallucinations
+/// never cut off speech mid-sentence.
+pub fn is_interrupt_sleep_phrase(input: &str) -> bool {
+    let raw_words: Vec<String> = tokenize_with_spans(input)
+        .into_iter()
+        .map(|w| w.norm)
+        .collect();
+    if raw_words.is_empty() || raw_words.len() > 4 {
+        return false;
     }
 
-    // Catch short Whisper mishearings (e.g. "I think goodbye.", "good buy", "goodby")
-    // while rejecting questions or actual commands containing a closing word.
-    if words.len() <= 5 {
-        let has_blocked_word = words.iter().any(|&w| {
-            matches!(
-                w,
-                "what"
-                    | "how"
-                    | "why"
-                    | "when"
-                    | "where"
-                    | "who"
-                    | "open"
-                    | "close"
-                    | "play"
-                    | "search"
-                    | "find"
-                    | "write"
-                    | "type"
-                    | "click"
-                    | "send"
-                    | "tell"
-                    | "explain"
-                    | "for"
-                    | "settings"
-                    | "world"
-                    | "mean"
-                    | "means"
-                    | "say"
-                    | "translate"
-            )
-        });
-        if !has_blocked_word {
-            if words
-                .iter()
-                .any(|&w| w == "goodbye" || (w.len() >= 5 && levenshtein_distance(w, "goodbye") <= 1))
-            {
-                return true;
-            }
-            const TRAILING_CLOSINGS: &[&str] = &[
-                "goodbye",
-                "good bye",
-                "good by",
-                "good buy",
-                "goodnight",
-                "good night",
-                "bye bye",
-                "byebye",
-                "bye",
-                "thank you",
-                "thankyou",
-                "thanks",
-                "thats all",
-                "that is all",
-                "go to sleep",
-                "stop listening",
-            ];
-            return TRAILING_CLOSINGS.iter().any(|&closing| {
-                phrase == closing
-                    || phrase
-                        .strip_suffix(closing)
-                        .is_some_and(|prefix| prefix.ends_with(' '))
-            });
-        }
+    let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey");
+    let is_addressee = |w: &str| {
+        matches!(
+            w,
+            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
+        )
+    };
+
+    let mut words: Vec<&str> = raw_words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_addressee(w))
+        .collect();
+    while let Some(&first) = words.first()
+        && is_leading_filler(first)
+    {
+        words.remove(0);
+    }
+    if words.is_empty() {
+        return false;
     }
 
-    false
+    let phrase = words.join(" ");
+    matches!(
+        phrase.as_str(),
+        "goodbye"
+            | "good bye"
+            | "stop talking"
+            | "stop listening"
+            | "be quiet"
+            | "shut up"
+            | "go to sleep"
+            | "stand down"
+            | "cancel that"
+    )
+}
+
+/// Strict sleep check used in standby (background room audio).
+/// Accepts explicit multi-word sleep commands, or "goodbye" only when paired with "jarvis".
+pub fn is_standby_sleep_phrase(input: &str) -> bool {
+    let raw_words: Vec<String> = tokenize_with_spans(input)
+        .into_iter()
+        .map(|w| w.norm)
+        .collect();
+    if raw_words.is_empty() || raw_words.len() > 4 {
+        return false;
+    }
+    let has_jarvis = raw_words
+        .iter()
+        .any(|w| matches!(w.as_str(), "jarvis" | "jarvus" | "javis" | "jarvas"));
+    let is_leading_filler = |w: &str| matches!(w, "ok" | "okay" | "alright" | "hey");
+    let is_addressee = |w: &str| {
+        matches!(
+            w,
+            "jarvis" | "jarvus" | "javis" | "jarvas" | "please" | "sir"
+        )
+    };
+
+    let mut words: Vec<&str> = raw_words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !is_addressee(w))
+        .collect();
+    while let Some(&first) = words.first()
+        && is_leading_filler(first)
+    {
+        words.remove(0);
+    }
+    if words.is_empty() {
+        return false;
+    }
+
+    let phrase = words.join(" ");
+    matches!(
+        phrase.as_str(),
+        "stop talking" | "stop listening" | "go to sleep" | "stand down"
+    ) || (has_jarvis && matches!(phrase.as_str(), "goodbye" | "good bye"))
 }
 
 /// Applies openWakeWord's mel spectrogram scaling to match Google's TF speech_embedding model.

@@ -22,7 +22,8 @@ use crate::stt::WhisperStt;
 use crate::tts::KokoroTts;
 use crate::vad::{UtteranceEvent, UtteranceRecorder, VAD_CHUNK_SAMPLES, VadDetector};
 use crate::wakeword::{
-    CHUNK_SAMPLES, WakePhraseMatch, WakeWordDetector, is_sleep_phrase, match_wake_phrase,
+    CHUNK_SAMPLES, WakePhraseMatch, WakeWordDetector, is_interrupt_sleep_phrase,
+    is_sleep_phrase, is_standby_sleep_phrase, match_wake_phrase,
 };
 
 /// Commands sent from Bevy ECS systems to the voice worker.
@@ -673,6 +674,14 @@ fn next_stt_job(hi: &Receiver<SttJob>, lo: &Receiver<SttJob>) -> Option<SttJob> 
     }
 }
 
+fn seed_recorder_pre_roll(recorder: &mut UtteranceRecorder, recent_audio: &VecDeque<f32>) {
+    let skip = recent_audio.len().saturating_sub(5_600);
+    let buf: Vec<f32> = recent_audio.iter().skip(skip).copied().collect();
+    if !buf.is_empty() {
+        recorder.seed_pre_roll(&buf);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audio_loop(
     settings: JarvisVoiceSettings,
@@ -1024,7 +1033,7 @@ fn run_audio_loop(
                         continue;
                     }
                     let text = text.trim();
-                    if is_sleep_phrase(text) {
+                    if is_standby_sleep_phrase(text) {
                         peek_cancel.store(true, Ordering::Release);
                         wake_epoch.fetch_add(1, Ordering::AcqRel);
                         if let Some(det) = wake_detector.as_mut() {
@@ -1043,7 +1052,7 @@ fn run_audio_loop(
                     if let Some(wake_match) = match_wake_phrase(text)
                         && !matches!(
                             &wake_match,
-                            WakePhraseMatch::WakeWithCommand(cmd) if is_sleep_phrase(cmd)
+                            WakePhraseMatch::WakeWithCommand(cmd) if is_interrupt_sleep_phrase(cmd)
                         )
                     {
                         peek_cancel.store(true, Ordering::Release);
@@ -1079,6 +1088,7 @@ fn run_audio_loop(
                         if !prior_audio.is_empty() {
                             recorder.seed_from_ongoing(&prior_audio);
                         } else {
+                            seed_recorder_pre_roll(&mut recorder, &recent_audio);
                             recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
                             vad.reset_state();
                         }
@@ -1095,7 +1105,7 @@ fn run_audio_loop(
                         continue;
                     }
                     let text = text.trim();
-                    if is_sleep_phrase(text) {
+                    if is_standby_sleep_phrase(text) {
                         peek_cancel.store(true, Ordering::Release);
                         wake_epoch.fetch_add(1, Ordering::AcqRel);
                         if let Some(det) = wake_detector.as_mut() {
@@ -1115,7 +1125,7 @@ fn run_audio_loop(
                     if let Some(peek_match) = match_wake_phrase(text) {
                         let is_sleep = matches!(
                             &peek_match,
-                            WakePhraseMatch::WakeWithCommand(cmd) if is_sleep_phrase(cmd)
+                            WakePhraseMatch::WakeWithCommand(cmd) if is_interrupt_sleep_phrase(cmd)
                         );
                         if !is_sleep && !standby_visual_wake_emitted {
                             standby_visual_wake_emitted = true;
@@ -1143,10 +1153,10 @@ fn run_audio_loop(
                     }
                     let text = text.trim();
                     let wake_match = match_wake_phrase(text);
-                    let sleep_hit = is_sleep_phrase(text)
+                    let sleep_hit = is_standby_sleep_phrase(text)
                         || matches!(
                             &wake_match,
-                            Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_sleep_phrase(cmd)
+                            Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_interrupt_sleep_phrase(cmd)
                         );
                     if sleep_hit {
                         peek_cancel.store(true, Ordering::Release);
@@ -1227,10 +1237,10 @@ fn run_audio_loop(
                         continue;
                     }
                     let text = text.trim();
-                    let sleep_hit = is_sleep_phrase(text)
+                    let sleep_hit = is_interrupt_sleep_phrase(text)
                         || matches!(
                             match_wake_phrase(text),
-                            Some(WakePhraseMatch::WakeWithCommand(ref cmd)) if is_sleep_phrase(cmd)
+                            Some(WakePhraseMatch::WakeWithCommand(ref cmd)) if is_interrupt_sleep_phrase(cmd)
                         );
                     if sleep_hit {
                         peek_cancel.store(true, Ordering::Release);
@@ -1264,10 +1274,10 @@ fn run_audio_loop(
                     }
                     let text = text.trim();
                     let wake_match = match_wake_phrase(text);
-                    let sleep_hit = is_sleep_phrase(text)
+                    let sleep_hit = is_interrupt_sleep_phrase(text)
                         || matches!(
                             &wake_match,
-                            Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_sleep_phrase(cmd)
+                            Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_interrupt_sleep_phrase(cmd)
                         );
                     if sleep_hit {
                         peek_cancel.store(true, Ordering::Release);
@@ -1718,6 +1728,7 @@ fn run_audio_loop(
                 if !prior_audio.is_empty() {
                     recorder.seed_from_ongoing(&prior_audio);
                 } else {
+                    seed_recorder_pre_roll(&mut recorder, &recent_audio);
                     recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
                     vad.reset_state();
                 }
@@ -1751,7 +1762,7 @@ fn run_audio_loop(
                             {
                                 barge_in_peeks_done = 1;
                                 let partial = barge_in_recorder.current_audio();
-                                if crate::audio::rms_level(partial) >= 0.010 {
+                                if crate::audio::rms_level(partial) >= 0.015 {
                                     let _ = stt_lo_tx.send(SttJob::BargeInPeek {
                                         clip: partial.to_vec(),
                                         epoch: wake_epoch.load(Ordering::Acquire),
@@ -1766,7 +1777,7 @@ fn run_audio_loop(
                         Some(UtteranceEvent::Completed(audio)) => {
                             barge_in_peeks_done = 0;
                             vad.reset_state();
-                            if crate::audio::rms_level(&audio) < 0.010 {
+                            if crate::audio::rms_level(&audio) < 0.015 {
                                 continue;
                             }
                             peek_cancel.store(true, Ordering::Release);

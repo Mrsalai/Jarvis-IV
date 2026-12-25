@@ -446,10 +446,40 @@ where
 
                 mono.clear();
                 let active_ch = channels.clamp(1, 2);
-                for frame in data.chunks(channels) {
-                    let take = frame.len().min(active_ch);
-                    let sum: f32 = frame[..take].iter().map(|&s| to_f32(s)).sum();
-                    mono.push(sum / take.max(1) as f32);
+                if active_ch == 2 {
+                    let mut ch0_sq = 0.0f64;
+                    let mut ch1_sq = 0.0f64;
+                    for frame in data.chunks(channels) {
+                        if frame.len() >= 2 {
+                            let s0 = to_f32(frame[0]) as f64;
+                            let s1 = to_f32(frame[1]) as f64;
+                            ch0_sq += s0 * s0;
+                            ch1_sq += s1 * s1;
+                        }
+                    }
+                    if ch0_sq > ch1_sq * 4.0 && ch0_sq > 1e-8 {
+                        for frame in data.chunks(channels) {
+                            mono.push(to_f32(frame[0]));
+                        }
+                    } else if ch1_sq > ch0_sq * 4.0 && ch1_sq > 1e-8 {
+                        for frame in data.chunks(channels) {
+                            if frame.len() >= 2 {
+                                mono.push(to_f32(frame[1]));
+                            }
+                        }
+                    } else {
+                        for frame in data.chunks(channels) {
+                            let take = frame.len().min(2);
+                            let sum: f32 = frame[..take].iter().map(|&s| to_f32(s)).sum();
+                            mono.push(sum / take.max(1) as f32);
+                        }
+                    }
+                } else {
+                    for frame in data.chunks(channels) {
+                        if let Some(&s) = frame.first() {
+                            mono.push(to_f32(s));
+                        }
+                    }
                 }
 
                 let level = rms_level(&mono);

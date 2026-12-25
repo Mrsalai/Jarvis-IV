@@ -274,6 +274,17 @@ impl UtteranceRecorder {
         &self.recorded
     }
 
+    /// Populates the pre-roll ring buffer from trailing audio so speech onset right after
+    /// wake/follow-up never clips opening consonants.
+    pub fn seed_pre_roll(&mut self, recent: &[f32]) {
+        self.pre_roll.clear();
+        let max_samples = self.pre_roll_chunks.saturating_mul(VAD_CHUNK_SAMPLES);
+        let skip = recent.len().saturating_sub(max_samples);
+        for chunk in recent[skip..].as_chunks::<VAD_CHUNK_SAMPLES>().0 {
+            self.pre_roll.push_back(*chunk);
+        }
+    }
+
     /// Seeds the recorder with already-captured speech audio so transitioning from
     /// standby to active listening mid-sentence never drops what the user said.
     pub fn seed_from_ongoing(&mut self, prior_audio: &[f32]) {
@@ -317,9 +328,9 @@ impl UtteranceRecorder {
         }
 
         self.recorded.extend_from_slice(chunk);
-        // Once silence has begun, require full onset confidence to resume speech so faint
-        // room noise / clicks cannot indefinitely stall automatic end-of-speech detection.
-        let is_active_speech = if self.silence_chunks == 0 {
+        // Keep continuation hysteresis active through short intra-word stop-consonant closures
+        // (< 128 ms) so words with p/t/k/b/d/g stops are not prematurely cut off.
+        let is_active_speech = if self.silence_chunks < 4 {
             speech_prob >= self.continue_threshold
         } else {
             speech_prob >= self.start_threshold
