@@ -39,6 +39,20 @@ pub const HUD_WINDOW_WIDTH: f32 = 420.0;
 pub const HUD_WINDOW_HEIGHT: f32 = 380.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
+/// Seconds a completed floating HUD caption remains fully visible before fading.
+pub const HUD_CAPTION_HOLD_SECS: f32 = 5.0;
+/// Duration in seconds of the smooth fade-out after [`HUD_CAPTION_HOLD_SECS`].
+pub const HUD_CAPTION_FADE_SECS: f32 = 1.5;
+
+/// Computes the caption opacity multiplier in `0.0..=1.0` from elapsed seconds since
+/// the last caption activity.
+pub fn hud_caption_alpha(elapsed_secs: f32) -> f32 {
+    if elapsed_secs <= HUD_CAPTION_HOLD_SECS {
+        1.0
+    } else {
+        (1.0 - (elapsed_secs - HUD_CAPTION_HOLD_SECS) / HUD_CAPTION_FADE_SECS).clamp(0.0, 1.0)
+    }
+}
 
 /// Collapses whitespace/newlines and keeps the trailing `max_chars` so streaming
 /// replies stay readable inside the compact floating caption below the orb.
@@ -64,6 +78,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     orb_canvas: FloatingOrbCanvas,
     user_text: &'a str,
     ai_text: &'a str,
+    caption_alpha: f32,
     active_tool: Option<&'a str>,
     approval_label: Option<&'a str>,
     on_allow: Option<M>,
@@ -191,17 +206,18 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
 
     let user_trimmed = user_text.trim();
     let ai_trimmed = ai_text.trim();
+    let cap_alpha = alpha * caption_alpha.clamp(0.0, 1.0);
 
-    if !user_trimmed.is_empty() {
+    if !user_trimmed.is_empty() && cap_alpha > 0.01 {
         let user_pill = container(
             row![
                 text("YOU")
                     .size(9)
-                    .color(Color::from_rgba(0.35, 0.82, 1.0, 0.88 * alpha)),
+                    .color(Color::from_rgba(0.35, 0.82, 1.0, 0.88 * cap_alpha)),
                 text(format_hud_caption_tail(user_trimmed, 84))
                     .size(11)
                     .wrapping(text::Wrapping::WordOrGlyph)
-                    .color(Color::from_rgba(0.86, 0.94, 1.0, 0.94 * alpha)),
+                    .color(Color::from_rgba(0.86, 0.94, 1.0, 0.94 * cap_alpha)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -213,10 +229,10 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                 0.04,
                 0.09,
                 0.16,
-                0.56 * alpha,
+                0.56 * cap_alpha,
             ))),
             border: Border {
-                color: Color::from_rgba(0.45, 0.82, 1.0, 0.22 * alpha),
+                color: Color::from_rgba(0.45, 0.82, 1.0, 0.22 * cap_alpha),
                 width: 1.0,
                 radius: 12.0.into(),
             },
@@ -225,14 +241,14 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         content = content.push(user_pill);
     }
 
-    if !ai_trimmed.is_empty() {
+    if !ai_trimmed.is_empty() && cap_alpha > 0.01 {
         let accent_pip = container(Space::new().width(6.0).height(6.0)).style(
             move |_theme: &Theme| container::Style {
                 background: Some(Background::Color(Color::from_rgba(
                     0.18,
                     0.90,
                     1.0,
-                    0.92 * alpha,
+                    0.92 * cap_alpha,
                 ))),
                 border: Border {
                     radius: 999.0.into(),
@@ -248,7 +264,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                     accent_pip,
                     text("J.A.R.V.I.S.")
                         .size(9)
-                        .color(Color::from_rgba(0.22, 0.88, 1.0, 0.88 * alpha)),
+                        .color(Color::from_rgba(0.22, 0.88, 1.0, 0.88 * cap_alpha)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -256,7 +272,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                     .size(13)
                     .line_height(1.35)
                     .wrapping(text::Wrapping::WordOrGlyph)
-                    .color(Color::from_rgba(0.94, 0.98, 1.0, alpha)),
+                    .color(Color::from_rgba(0.94, 0.98, 1.0, cap_alpha)),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -269,10 +285,10 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
                 0.02,
                 0.06,
                 0.12,
-                0.72 * alpha,
+                0.72 * cap_alpha,
             ))),
             border: Border {
-                color: Color::from_rgba(0.18, 0.88, 1.0, 0.24 * alpha),
+                color: Color::from_rgba(0.18, 0.88, 1.0, 0.24 * cap_alpha),
                 width: 1.0,
                 radius: 12.0.into(),
             },
@@ -480,6 +496,8 @@ pub struct FloatingHudApp {
     status_text: String,
     last_user_text: String,
     last_ai_text: String,
+    caption_updated_at: Option<Instant>,
+    caption_alpha: f32,
     wake_greeter: WakeGreeter,
     last_position: Option<Point>,
 }
@@ -522,6 +540,8 @@ impl FloatingHudApp {
             status_text,
             last_user_text: String::new(),
             last_ai_text: String::new(),
+            caption_updated_at: None,
+            caption_alpha: 1.0,
             wake_greeter: WakeGreeter::new(),
             last_position,
         };
@@ -581,6 +601,31 @@ impl FloatingHudApp {
                         .is_some_and(VoiceHandle::is_speaking);
                 if active {
                     self.last_activity = now;
+                }
+                if !self.last_user_text.is_empty() || !self.last_ai_text.is_empty() {
+                    let hold_caption = matches!(
+                        self.phase,
+                        ReactorPhase::Thinking | ReactorPhase::Speaking
+                    ) || self.pending_ask.is_some()
+                        || self
+                            .voice_worker
+                            .as_ref()
+                            .is_some_and(VoiceHandle::is_speaking);
+                    if hold_caption {
+                        self.caption_updated_at = Some(now);
+                        self.caption_alpha = 1.0;
+                    } else {
+                        let elapsed = self
+                            .caption_updated_at
+                            .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+                        self.caption_alpha = hud_caption_alpha(elapsed);
+                        if self.caption_alpha <= 0.001 {
+                            self.last_user_text.clear();
+                            self.last_ai_text.clear();
+                            self.caption_updated_at = None;
+                            self.caption_alpha = 1.0;
+                        }
+                    }
                 }
                 if self.visible
                     && self.config.hud.auto_hide_seconds > 0
@@ -713,6 +758,7 @@ impl FloatingHudApp {
             },
             &self.last_user_text,
             &self.last_ai_text,
+            self.caption_alpha,
             None,
             self.pending_ask.as_deref(),
             Some(HudMessage::AnswerAsk(true)),
@@ -836,6 +882,8 @@ impl FloatingHudApp {
                     self.turn_reply_text.clear();
                     self.last_user_text = heard.clone();
                     self.last_ai_text.clear();
+                    self.caption_updated_at = Some(Instant::now());
+                    self.caption_alpha = 1.0;
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::SendMessage(heard.clone()));
                     }
@@ -878,6 +926,8 @@ impl FloatingHudApp {
         let reply = self.wake_greeter.next_reply();
         self.status_text = truncate_pill(reply, 24);
         self.last_ai_text = reply.to_owned();
+        self.caption_updated_at = Some(Instant::now());
+        self.caption_alpha = 1.0;
         if let Some(worker) = &self.voice_worker {
             worker.send(VoiceCommand::Speak(reply.to_owned()));
             worker.send(VoiceCommand::TurnFinished {
@@ -900,6 +950,8 @@ impl FloatingHudApp {
                 AgentEvent::TextDelta(delta) => {
                     self.turn_reply_text.push_str(&delta);
                     self.last_ai_text.push_str(&delta);
+                    self.caption_updated_at = Some(Instant::now());
+                    self.caption_alpha = 1.0;
                     if let Some(worker) = &self.voice_worker {
                         for sentence in self.speech_chunker.push(&delta) {
                             worker.send(VoiceCommand::Speak(sentence));

@@ -1350,7 +1350,7 @@ impl SharedMemory {
 
     /// Drops the lazy-loaded ONNX embedder if it has been idle past the timeout.
     pub fn unload_idle_embedder(&self) {
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.0.try_lock() {
             guard.unload_idle_embedder();
         }
     }

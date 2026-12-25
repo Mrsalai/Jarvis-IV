@@ -820,3 +820,15 @@ fn memory_fts5_stemmed_recall_and_legacy_json_migration() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hud_caption_alpha_holds_then_fades_out() {
+    use crate::floating_hud::{HUD_CAPTION_FADE_SECS, HUD_CAPTION_HOLD_SECS, hud_caption_alpha};
+
+    assert!((hud_caption_alpha(0.0) - 1.0).abs() < 1e-6);
+    assert!((hud_caption_alpha(HUD_CAPTION_HOLD_SECS) - 1.0).abs() < 1e-6);
+    let mid = hud_caption_alpha(HUD_CAPTION_HOLD_SECS + HUD_CAPTION_FADE_SECS * 0.5);
+    assert!(mid > 0.4 && mid < 0.6);
+    assert!(hud_caption_alpha(HUD_CAPTION_HOLD_SECS + HUD_CAPTION_FADE_SECS).abs() < 1e-6);
+    assert!(hud_caption_alpha(HUD_CAPTION_HOLD_SECS + HUD_CAPTION_FADE_SECS + 10.0).abs() < 1e-6);
+}

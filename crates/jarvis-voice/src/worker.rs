@@ -1212,8 +1212,8 @@ fn run_audio_loop(
                 .as_ref()
                 .and_then(WakeWordDetector::soft_candidate)
             && last_soft_verify_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
-            && recent_audio.len() >= 8_000
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+            && recent_audio.len() >= 6_400
             && let Some(engine) = stt.as_mut()
         {
             last_soft_verify_at = Some(Instant::now());
@@ -1306,18 +1306,20 @@ fn run_audio_loop(
                             if !standby_recorder.is_recording() {
                                 standby_peeks_done = 0;
                                 standby_visual_wake_emitted = false;
-                            } else if !standby_visual_wake_emitted && standby_peeks_done < 6 {
+                            } else if !standby_visual_wake_emitted && standby_peeks_done < 8 {
                                 let target = standby_pre_roll_samples
-                                    + 6_400
-                                    + usize::from(standby_peeks_done) * 8_000;
+                                    + 4_000
+                                    + usize::from(standby_peeks_done) * 4_800;
                                 let partial = standby_recorder.current_audio();
                                 if partial.len() >= target {
                                     standby_peeks_done = standby_peeks_done.saturating_add(1);
                                     let cooldown_ok =
                                         last_wake_at.is_none_or(|t| t.elapsed() >= wake_cooldown);
-                                    if cooldown_ok && crate::audio::rms_level(partial) >= 0.001
+                                    let peek_start = partial.len().saturating_sub(40_000);
+                                    let peek_slice = partial.get(peek_start..).unwrap_or(partial);
+                                    if cooldown_ok && crate::audio::rms_level(peek_slice) >= 0.001
                                         && let Some(engine) = stt.as_mut()
-                                        && let Ok(raw) = engine.transcribe(partial)
+                                        && let Ok(raw) = engine.transcribe(peek_slice)
                                     {
                                         let text = raw.trim();
                                         if !text.is_empty() {

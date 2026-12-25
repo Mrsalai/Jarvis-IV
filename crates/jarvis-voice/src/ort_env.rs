@@ -170,13 +170,7 @@ pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Res
         .with_inter_threads(1)
         .map_err(|e| anyhow::anyhow!("failed to configure ORT inter threads: {e}"))?
         .with_parallel_execution(false)
-        .map_err(|e| anyhow::anyhow!("failed to disable ORT parallel execution: {e}"))?
-        .with_memory_pattern(false)
-        .map_err(|e| anyhow::anyhow!("failed to disable ORT memory pattern: {e}"))?
-        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
-        .map_err(|e| anyhow::anyhow!("failed to configure lean ORT CPU provider: {e}"))?
-        .with_config_entry("session.use_env_allocators", "1")
-        .map_err(|e| anyhow::anyhow!("failed to enable ORT shared env allocators: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to disable ORT parallel execution: {e}"))?;
     builder
         .commit_from_file(model_path)
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", model_path.display()))

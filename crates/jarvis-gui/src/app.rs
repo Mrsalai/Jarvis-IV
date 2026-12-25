@@ -391,6 +391,8 @@ pub struct JarvisGuiApp {
     hud_status_text: String,
     hud_user_text: String,
     hud_ai_text: String,
+    hud_caption_updated_at: Option<Instant>,
+    hud_caption_alpha: f32,
     hud_active_tool: Option<String>,
     hud_position_dirty: Option<Instant>,
     reactor_phase: ReactorPhase,
@@ -578,6 +580,8 @@ impl JarvisGuiApp {
             hud_status_text: "Say \"Hey Jarvis\"".to_owned(),
             hud_user_text: String::new(),
             hud_ai_text: String::new(),
+            hud_caption_updated_at: None,
+            hud_caption_alpha: 1.0,
             hud_active_tool: None,
             hud_position_dirty: None,
             reactor_phase: ReactorPhase::Standby,
@@ -681,7 +685,7 @@ impl JarvisGuiApp {
                     .clamp(0.001, 0.1);
                 self.last_frame = now;
                 if self.hud_visible {
-                    self.hud_presence = (self.hud_presence + dt / 0.16).min(1.0);
+                    self.hud_presence = (self.hud_presence + dt / 0.10).min(1.0);
                 }
                 if self.hud_visible
                     || (self.control_window.is_some() && self.active_tab == Tab::Dashboard)
@@ -719,6 +723,8 @@ impl JarvisGuiApp {
                     self.status_banner = Some((true, msg.clone()));
                     self.push_log(format!("[TIMER] {msg}"));
                     self.hud_ai_text = msg.clone();
+                    self.hud_caption_updated_at = Some(now);
+                    self.hud_caption_alpha = 1.0;
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Approval));
                         worker.send(VoiceCommand::Speak(msg));
@@ -730,6 +736,32 @@ impl JarvisGuiApp {
                 {
                     self.hud_position_dirty = None;
                     self.persist_hud_position();
+                }
+                if self.hud_visible && (!self.hud_user_text.is_empty() || !self.hud_ai_text.is_empty()) {
+                    let hold_caption = matches!(
+                        self.reactor_phase,
+                        ReactorPhase::Thinking | ReactorPhase::Speaking
+                    ) || self.pending_ask.is_some()
+                        || self.pending_cloud_prompt.is_some()
+                        || self
+                            .voice_worker
+                            .as_ref()
+                            .is_some_and(VoiceHandle::is_speaking);
+                    if hold_caption {
+                        self.hud_caption_updated_at = Some(now);
+                        self.hud_caption_alpha = 1.0;
+                    } else {
+                        let elapsed = self
+                            .hud_caption_updated_at
+                            .map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+                        self.hud_caption_alpha = crate::floating_hud::hud_caption_alpha(elapsed);
+                        if self.hud_caption_alpha <= 0.001 {
+                            self.hud_user_text.clear();
+                            self.hud_ai_text.clear();
+                            self.hud_caption_updated_at = None;
+                            self.hud_caption_alpha = 1.0;
+                        }
+                    }
                 }
                 if self.hud_visible && self.config.hud.auto_hide_seconds > 0 {
                     let active = matches!(
@@ -1538,6 +1570,7 @@ impl JarvisGuiApp {
             },
             &self.hud_user_text,
             &self.hud_ai_text,
+            self.hud_caption_alpha,
             self.hud_active_tool.as_deref(),
             approval_label,
             on_allow,
@@ -3260,7 +3293,7 @@ impl JarvisGuiApp {
         }
         if let Some(id) = self.hud_window {
             self.hud_visible = true;
-            self.hud_presence = 0.25;
+            self.hud_presence = 0.55;
             self.hud_last_activity = Instant::now();
             self.hud_position = load_hud_placement(&self.home).point();
             return window::set_mode(id, window::Mode::Windowed);
@@ -3269,7 +3302,7 @@ impl JarvisGuiApp {
         self.hud_window = Some(id);
         self.hud_visible = true;
         self.hud_position = load_hud_placement(&self.home).point();
-        self.hud_presence = 0.25;
+        self.hud_presence = 0.55;
         self.hud_last_activity = Instant::now();
         task.map(Message::WindowOpened)
     }
@@ -3298,6 +3331,8 @@ impl JarvisGuiApp {
         let reply = self.wake_greeter.next_reply();
         self.hud_status_text = truncate_label(reply, 22);
         self.hud_ai_text = reply.to_owned();
+        self.hud_caption_updated_at = Some(Instant::now());
+        self.hud_caption_alpha = 1.0;
         self.push_log(format!("J.A.R.V.I.S.: {reply}"));
         if let Some(worker) = &self.voice_worker {
             worker.send(VoiceCommand::Speak(reply.to_owned()));
@@ -3727,6 +3762,8 @@ impl JarvisGuiApp {
         self.push_log(format!("[PROMPT ({source})] {text}"));
         self.hud_user_text = text.clone();
         self.hud_ai_text.clear();
+        self.hud_caption_updated_at = Some(Instant::now());
+        self.hud_caption_alpha = 1.0;
         self.transcript.push(("You".to_owned(), text.clone()));
         save_chat_history(&self.home, &self.transcript);
         self.streaming_reply_idx = None;
@@ -3811,6 +3848,8 @@ impl JarvisGuiApp {
                 AgentEvent::TextDelta(delta) => {
                     self.turn_reply_text.push_str(&delta);
                     self.hud_ai_text.push_str(&delta);
+                    self.hud_caption_updated_at = Some(Instant::now());
+                    self.hud_caption_alpha = 1.0;
                     if let Some(idx) = self.streaming_reply_idx
                         && let Some((_, buf)) = self.transcript.get_mut(idx)
                     {
