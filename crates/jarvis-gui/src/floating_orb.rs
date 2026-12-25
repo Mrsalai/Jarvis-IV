@@ -181,24 +181,24 @@ struct MatrixPalette {
 fn palette_for_phase(phase: ReactorPhase) -> MatrixPalette {
     match phase {
         ReactorPhase::Standby => MatrixPalette {
-            primary: rgb(0xF5, 0xA6, 0x23),
-            secondary: rgb(0xFF, 0x8F, 0x00),
-            hot_core: rgb(0xFF, 0xF3, 0xD1),
+            primary: rgb(0x38, 0xBD, 0xF8),
+            secondary: rgb(0x25, 0x63, 0xEB),
+            hot_core: rgb(0xE0, 0xF2, 0xFE),
         },
         ReactorPhase::Listening => MatrixPalette {
-            primary: rgb(0x00, 0xE5, 0xFF),
-            secondary: rgb(0xFF, 0xB8, 0x30),
-            hot_core: rgb(0xE6, 0xFF, 0xFF),
+            primary: rgb(0x00, 0xF5, 0xFF),
+            secondary: rgb(0x06, 0xB6, 0xD4),
+            hot_core: rgb(0xEC, 0xFE, 0xFF),
         },
         ReactorPhase::Thinking => MatrixPalette {
-            primary: rgb(0xA8, 0x55, 0xF7),
-            secondary: rgb(0x63, 0x66, 0xF1),
-            hot_core: rgb(0xF3, 0xE8, 0xFF),
+            primary: rgb(0xF5, 0x9E, 0x0B),
+            secondary: rgb(0xEA, 0x58, 0x0C),
+            hot_core: rgb(0xFE, 0xF3, 0xC7),
         },
         ReactorPhase::Speaking => MatrixPalette {
-            primary: rgb(0xFF, 0xC9, 0x40),
-            secondary: rgb(0x2D, 0xF0, 0xC4),
-            hot_core: rgb(0xFF, 0xFD, 0xF0),
+            primary: rgb(0x10, 0xB9, 0x81),
+            secondary: rgb(0x2D, 0xD4, 0xBF),
+            hot_core: rgb(0xEC, 0xFD, 0xF5),
         },
         ReactorPhase::Muted => MatrixPalette {
             primary: rgb(0x64, 0x74, 0x8B),
@@ -206,8 +206,8 @@ fn palette_for_phase(phase: ReactorPhase) -> MatrixPalette {
             hot_core: rgb(0xCB, 0xD5, 0xE1),
         },
         ReactorPhase::Error | ReactorPhase::EmergencyStop => MatrixPalette {
-            primary: rgb(0xFF, 0x4D, 0x4D),
-            secondary: rgb(0xFF, 0x78, 0x49),
+            primary: rgb(0xEF, 0x44, 0x44),
+            secondary: rgb(0xF9, 0x73, 0x16),
             hot_core: rgb(0xFF, 0xE4, 0xE6),
         },
     }
