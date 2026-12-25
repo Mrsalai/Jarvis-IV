@@ -11,10 +11,11 @@ use jarvis_policy::{ActionTier, JarvisPolicySettings, app_list_refusal, classify
 use serde_json::{Map, Value, json};
 
 /// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.
-pub fn run_stdio_mcp_server() -> std::io::Result<()> {
+pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io::Result<()> {
     desktop_control::ensure_dpi_aware();
-    let cfg = DesktopControlConfig::default();
-    let policy = JarvisPolicySettings::default();
+    let gui_cfg = crate::settings_io::load_gui_config(home);
+    let cfg = gui_cfg.desktop;
+    let policy = gui_cfg.policy;
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();

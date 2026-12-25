@@ -1,13 +1,17 @@
+#[cfg(feature = "harness")]
 use rig_core::message::ToolName;
+#[cfg(feature = "harness")]
 use rig_harness::prelude::*;
 
 use super::*;
 
+#[cfg(feature = "harness")]
 #[test]
 fn stages_are_ordered() {
     rig_defaults_test_support::assert_stages_ordered(JarvisDesktopPlugin);
 }
 
+#[cfg(feature = "harness")]
 #[test]
 fn registers_all_desktop_tools_with_valid_schemas() {
     let mut app = App::new();

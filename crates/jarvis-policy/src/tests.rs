@@ -35,7 +35,7 @@ fn classifies_safe_reversible_and_risky_calls() {
     );
     assert_eq!(
         classify_tool_call("forget_memory", &empty, &settings).0,
-        ActionTier::Safe
+        ActionTier::Reversible
     );
     assert_eq!(
         classify_tool_call("focus_window", &empty, &settings).0,
@@ -260,6 +260,30 @@ fn desktop_actions_batch_propagates_risk_and_denylist() {
         ]),
     );
     assert!(app_list_refusal("desktop_actions", &denied_batch, &settings).is_some());
+}
+
+#[test]
+fn uia_tools_check_window_not_query_and_forget_memory_is_not_safe() {
+    let settings = JarvisPolicySettings {
+        app_denylist: vec!["1password".to_owned()],
+        app_allowlist: vec!["notepad".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+
+    let mut denied_uia = Map::new();
+    denied_uia.insert("window".to_owned(), json!("1Password"));
+    denied_uia.insert("query".to_owned(), json!("Reveal"));
+    assert!(app_list_refusal("click_element", &denied_uia, &settings).is_some());
+
+    let mut allowed_uia = Map::new();
+    allowed_uia.insert("window".to_owned(), json!("Notepad"));
+    allowed_uia.insert("query".to_owned(), json!("File"));
+    assert!(app_list_refusal("click_element", &allowed_uia, &settings).is_none());
+
+    assert_ne!(
+        classify_tool_call("forget_memory", &Map::new(), &settings).0,
+        ActionTier::Safe
+    );
 }
 
 #[test]

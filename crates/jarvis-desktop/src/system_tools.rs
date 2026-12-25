@@ -217,7 +217,15 @@ pub fn get_clipboard_text() -> Result<String> {
     {
         const CF_UNICODETEXT: u32 = 13;
         unsafe {
-            if windows_sys::Win32::System::DataExchange::OpenClipboard(0) == 0 {
+            let mut opened = false;
+            for _ in 0..5 {
+                if windows_sys::Win32::System::DataExchange::OpenClipboard(0) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !opened {
                 return Err(anyhow!("failed to open clipboard"));
             }
             let result = (|| -> Result<String> {
@@ -228,12 +236,15 @@ pub fn get_clipboard_text() -> Result<String> {
                     return Ok(String::new());
                 }
                 let hmem = handle as windows_sys::Win32::Foundation::HGLOBAL;
+                let global_bytes = windows_sys::Win32::System::Memory::GlobalSize(hmem);
                 let ptr = windows_sys::Win32::System::Memory::GlobalLock(hmem) as *const u16;
                 if ptr.is_null() {
                     return Err(anyhow!("failed to lock clipboard memory"));
                 }
                 let mut len = 0usize;
-                let max_units = MAX_CLIPBOARD_CHARS.saturating_mul(2);
+                let max_units = MAX_CLIPBOARD_CHARS
+                    .saturating_mul(2)
+                    .min(global_bytes / std::mem::size_of::<u16>());
                 while len < max_units && *ptr.add(len) != 0 {
                     len = len.saturating_add(1);
                 }
@@ -265,7 +276,15 @@ pub fn set_clipboard_text(text: &str) -> Result<usize> {
         let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
 
         unsafe {
-            if windows_sys::Win32::System::DataExchange::OpenClipboard(0) == 0 {
+            let mut opened = false;
+            for _ in 0..5 {
+                if windows_sys::Win32::System::DataExchange::OpenClipboard(0) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !opened {
                 return Err(anyhow!("failed to open clipboard"));
             }
             let result = (|| -> Result<()> {
@@ -361,7 +380,11 @@ fn search_dir_recursive(
         if name.to_ascii_lowercase().contains(needle) {
             matches.push(path.clone());
         }
-        if path.is_dir() && depth < MAX_SEARCH_DEPTH {
+        if let Ok(ft) = entry.file_type()
+            && ft.is_dir()
+            && !ft.is_symlink()
+            && depth < MAX_SEARCH_DEPTH
+        {
             search_dir_recursive(&path, needle, depth.saturating_add(1), limit, matches);
         }
     }
@@ -385,7 +408,7 @@ pub fn system_power_action(action: &str) -> Result<String> {
                 const WM_SYSCOMMAND: u32 = 0x0112;
                 const SC_MONITORPOWER: usize = 0xF170;
                 unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                         HWND_BROADCAST,
                         WM_SYSCOMMAND,
                         SC_MONITORPOWER,

@@ -301,7 +301,7 @@ impl<S: Source<Item = f32>> EchoTapSource<S> {
             phase: 0.0,
             acc: 0.0,
             count: 0,
-            out: Vec::with_capacity(256),
+            out: Vec::with_capacity(128),
         }
     }
 
@@ -309,7 +309,7 @@ impl<S: Source<Item = f32>> EchoTapSource<S> {
         if self.out.is_empty() {
             return;
         }
-        let block = std::mem::replace(&mut self.out, Vec::with_capacity(256));
+        let block = std::mem::replace(&mut self.out, Vec::with_capacity(128));
         // Never block the real-time audio thread: if the consumer lags, drop this block.
         let _ = self.tx.try_send(block);
     }
@@ -351,7 +351,7 @@ impl<S: Source<Item = f32>> Iterator for EchoTapSource<S> {
             self.acc = 0.0;
             self.count = 0;
             self.phase -= self.step;
-            if self.out.len() >= 256 {
+            if self.out.len() >= 128 {
                 self.flush();
             }
         }

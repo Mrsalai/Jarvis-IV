@@ -2766,7 +2766,6 @@ dependencies = [
  "tracing",
  "uccharan",
  "wasapi",
- "windows 0.62.2",
  "winreg",
 ]
 

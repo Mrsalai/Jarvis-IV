@@ -297,7 +297,17 @@ impl AgyBackend {
                 };
 
                 let stdout = child.stdout.take();
-                let mut stderr = child.stderr.take();
+                let stderr = child.stderr.take();
+                let stderr_handle = stderr.map(|mut err_stream| {
+                    thread::Builder::new()
+                        .name("jarvis-agy-stderr".to_owned())
+                        .spawn(move || {
+                            let mut err_buf = String::new();
+                            let _ = err_stream.read_to_string(&mut err_buf);
+                            err_buf
+                        })
+                        .ok()
+                });
                 if let Ok(mut guard) = active_child.lock() {
                     *guard = Some(child);
                 }
@@ -373,11 +383,11 @@ impl AgyBackend {
                     .is_some_and(|s| s.success());
 
                 if !cancelled.load(Ordering::Acquire) {
+                    let err_buf = stderr_handle
+                        .flatten()
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
                     if !exit_ok && !emitted_error {
-                        let mut err_buf = String::new();
-                        if let Some(ref mut err_stream) = stderr {
-                            let _ = err_stream.read_to_string(&mut err_buf);
-                        }
                         let msg = err_buf.trim();
                         if msg.is_empty() {
                             let _ = evt_tx.send(AgentEvent::Error(

@@ -791,8 +791,12 @@ fn run_audio_loop(
                 VoiceCommand::Shutdown => return,
                 VoiceCommand::StopSpeaking => {
                     player.stop();
+                    echo_reader.clear();
+                    aec.reset_history();
                     arm_follow_up_after_speech = false;
-                    wake_prompt.cancel();
+                    if state != ListenState::Listening {
+                        wake_prompt.cancel();
+                    }
                     standby_recorder.reset();
                     standby_peeks_done = 0;
                     standby_visual_wake_emitted = false;
@@ -803,10 +807,11 @@ fn run_audio_loop(
                     standby_peeks_done = 0;
                     standby_visual_wake_emitted = false;
                     if expect_reply || settings.follow_up_enabled {
-                        if settings.tts.enabled {
+                        let currently_speaking = player.is_speaking.load(Ordering::Acquire);
+                        if settings.tts.enabled && currently_speaking {
                             arm_follow_up_after_speech = true;
                         } else {
-                            // No TTS playback will occur to trigger the after-speech callback.
+                            // No active TTS playback to trigger the after-speech edge.
                             set_listen_state(
                                 &mut state,
                                 &mut last_listening_emitted,
@@ -849,6 +854,11 @@ fn run_audio_loop(
                         standby_recorder.reset();
                         standby_peeks_done = 0;
                         standby_visual_wake_emitted = false;
+                        wake_buf.clear();
+                        vad_buf.clear();
+                        barge_in_vad_buf.clear();
+                        recent_audio.clear();
+                        follow_up_deadline = None;
                         set_listen_state(
                             &mut state,
                             &mut last_listening_emitted,

@@ -353,15 +353,20 @@ fn capture_system_audio_on_thread(
                     packet.clear();
                     packet.resize(bytes, 0);
                     match capture_client.read_from_device(&mut packet) {
-                        Ok((frames_read, _info)) => {
+                        Ok((frames_read, info)) => {
                             let used = frames_read as usize * block_align;
                             if used > 0 {
-                                downmix_frames_mono_into(
-                                    &packet[..used],
-                                    sample_format,
-                                    channels,
-                                    &mut mono,
-                                );
+                                if info.flags.silent {
+                                    // AUDCLNT_BUFFERFLAGS_SILENT: packet bytes may be uninitialized.
+                                    mono.extend(std::iter::repeat_n(0.0f32, frames_read as usize));
+                                } else {
+                                    downmix_frames_mono_into(
+                                        &packet[..used],
+                                        sample_format,
+                                        channels,
+                                        &mut mono,
+                                    );
+                                }
                             }
                         }
                         Err(err) => {

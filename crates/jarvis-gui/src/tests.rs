@@ -832,3 +832,31 @@ fn hud_caption_alpha_holds_then_fades_out() {
     assert!(hud_caption_alpha(HUD_CAPTION_HOLD_SECS + HUD_CAPTION_FADE_SECS).abs() < 1e-6);
     assert!(hud_caption_alpha(HUD_CAPTION_HOLD_SECS + HUD_CAPTION_FADE_SECS + 10.0).abs() < 1e-6);
 }
+
+#[test]
+fn desktop_action_confirmation_helpers_work() {
+    use crate::app::{format_desktop_confirmation, is_desktop_action_tool};
+
+    assert!(is_desktop_action_tool("launch_app"));
+    assert!(is_desktop_action_tool("snap_window"));
+    assert!(is_desktop_action_tool("click_element"));
+    assert!(!is_desktop_action_tool("list_windows"));
+    assert!(!is_desktop_action_tool("capture_screen"));
+
+    assert_eq!(
+        format_desktop_confirmation("launch_app", true, "OK: Opened Notepad."),
+        "Done, sir. Opened Notepad."
+    );
+    assert_eq!(
+        format_desktop_confirmation("launch_app", false, "permission denied"),
+        "I couldn't complete that desktop action, sir."
+    );
+    assert_eq!(
+        format_desktop_confirmation("launch_app", true, ""),
+        "App launched, sir."
+    );
+    assert_eq!(
+        format_desktop_confirmation("snap_window", true, "{\"ok\":true}"),
+        "Window updated, sir."
+    );
+}

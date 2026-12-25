@@ -153,7 +153,6 @@ pub fn classify_tool_call(
             | "get_clipboard"
             | "remember_fact"
             | "recall_memories"
-            | "forget_memory"
             | "read"
             | "list"
             | "search"
@@ -266,7 +265,7 @@ pub fn app_list_refusal(
     ) {
         return None;
     }
-    let target = targeted_app(args)?;
+    let target = targeted_app_for_tool(name, args)?;
     let lower = target.to_ascii_lowercase();
     if name == "launch_app" && (lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
@@ -300,16 +299,30 @@ pub fn app_list_refusal(
     None
 }
 
+fn targeted_app_for_tool<'a>(name: &str, args: &'a Map<String, Value>) -> Option<&'a str> {
+    if matches!(
+        name,
+        "list_elements" | "find_element" | "click_element" | "set_text" | "select_menu_item"
+    ) {
+        return args
+            .get("window")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+    }
+    targeted_app(args)
+}
+
 fn targeted_app(args: &Map<String, Value>) -> Option<&str> {
     for key in [
+        "window",
         "target",
         "title_query",
-        "query",
         "app",
         "application",
         "name",
         "title",
-        "window",
+        "query",
         "command",
     ] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {

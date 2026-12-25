@@ -736,13 +736,13 @@ async fn download_one_file(
             );
         }
 
-        write_recorded_sha256(&spec.dest, &hash)?;
         if spec.dest.exists() {
             let _ = tokio::fs::remove_file(&spec.dest).await;
         }
         tokio::fs::rename(&part_path, &spec.dest)
             .await
             .with_context(|| format!("failed moving {} into place", spec.dest.display()))?;
+        write_recorded_sha256(&spec.dest, &hash)?;
 
         let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
             completed_files,

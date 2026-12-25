@@ -35,9 +35,4 @@ uccharan = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = { workspace = true }
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_UI_WindowsAndMessaging",
-] }
 winreg = { workspace = true }

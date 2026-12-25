@@ -24,7 +24,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test -p jarvis-gui -p jarvis-voice
+        run: cargo test -p jarvis-gui -p jarvis-voice -p jarvis-desktop -p jarvis-policy -p jarvis-persona
+
+      - name: Run clippy
+        run: cargo clippy -p jarvis-gui -p jarvis-voice -p jarvis-desktop -p jarvis-persona -p jarvis-policy --no-deps --all-targets -- -D warnings
 
       - name: Build release binary
         run: cargo build --release -p jarvis-gui --bin jarvis

@@ -225,7 +225,10 @@ pub fn build_gpu_session(
         }
     }
 
-    let sess = build_cpu_session(model_path, None)
+    let fallback_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 4))
+        .unwrap_or(2);
+    let sess = build_cpu_session(model_path, Some(fallback_threads))
         .with_context(|| format!("failed to load ONNX model {}", model_path.display()))?;
     Ok((sess, ExecutionDevice::Cpu))
 }

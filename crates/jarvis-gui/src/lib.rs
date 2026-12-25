@@ -20,7 +20,7 @@ use iced::Color;
 
 pub use agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
 pub use app::{JarvisGuiApp, LaunchMode, Message, SettingsSection, Tab};
-pub use arc_reactor::{ArcReactorCanvas, ReactorPhase};
+pub use arc_reactor::ReactorPhase;
 pub use follow_up::reply_expects_follow_up;
 pub use memory::{MemoryCategory, MemoryEntry, MemorySource, SharedMemory};
 pub use floating_hud::{

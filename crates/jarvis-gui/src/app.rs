@@ -172,11 +172,13 @@ impl LogFilter {
             LogFilter::Voice => {
                 line.contains("[VOICE]")
                     || line.contains("[WAKE]")
+                    || line.contains("Wake:")
                     || line.contains("[USER]")
                     || line.contains("[AI]")
                     || line.contains("[BOT]")
                     || line.contains("[PROMPT")
                     || line.contains("[SLEEP]")
+                    || line.contains("[INTERRUPT]")
                     || line.contains("[BARGE-IN]")
             }
             LogFilter::Tools => {
@@ -185,11 +187,12 @@ impl LogFilter {
                     || line.contains("[SKILLS]")
                     || line.contains("[MEMORY]")
             }
-            LogFilter::Cloud => line.contains("[CLOUD]"),
+            LogFilter::Cloud => line.contains("[CLOUD"),
             LogFilter::Alerts => {
                 line.contains("[STOP]")
+                    || line.contains("[EMERGENCY STOP]")
                     || line.contains("[ERROR]")
-                    || line.contains("[APPROVAL]")
+                    || line.contains("[APPROVAL")
                     || line.contains("[DENIED]")
                     || lower.contains("failed")
                     || lower.contains("error")
@@ -198,15 +201,87 @@ impl LogFilter {
     }
 }
 
+pub(crate) fn is_desktop_action_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "launch_app"
+            | "focus_window"
+            | "close_window"
+            | "snap_window"
+            | "maximize_window"
+            | "minimize_window"
+            | "resize_window"
+            | "move_window_to_monitor"
+            | "hide_other_windows"
+            | "click_element"
+            | "set_text"
+            | "select_menu_item"
+            | "mouse_move"
+            | "mouse_click"
+            | "mouse_drag"
+            | "mouse_scroll"
+            | "keyboard_type"
+            | "keyboard_press"
+            | "desktop_actions"
+            | "undo_last_action"
+            | "set_clipboard"
+            | "system_media_control"
+            | "system_power"
+            | "set_timer"
+            | "cancel_timer"
+    )
+}
+
+pub(crate) fn format_desktop_confirmation(tool: &str, ok: bool, summary: &str) -> String {
+    if !ok {
+        return "I couldn't complete that desktop action, sir.".to_owned();
+    }
+    let cleaned = summary
+        .trim()
+        .strip_prefix("OK: ")
+        .unwrap_or_else(|| summary.trim())
+        .trim();
+    if !cleaned.is_empty()
+        && cleaned.chars().count() <= 90
+        && !cleaned.contains('\n')
+        && !cleaned.starts_with('{')
+        && !cleaned.starts_with('[')
+    {
+        let mut msg = format!("Done, sir. {cleaned}");
+        if !msg.ends_with('.') && !msg.ends_with('!') {
+            msg.push('.');
+        }
+        return msg;
+    }
+    match tool {
+        "launch_app" => "App launched, sir.",
+        "focus_window"
+        | "snap_window"
+        | "maximize_window"
+        | "minimize_window"
+        | "resize_window"
+        | "move_window_to_monitor"
+        | "hide_other_windows"
+        | "close_window" => "Window updated, sir.",
+        "system_media_control" => "Media updated, sir.",
+        "set_clipboard" => "Clipboard updated, sir.",
+        "set_timer" | "cancel_timer" => "Timer updated, sir.",
+        "undo_last_action" => "Undone, sir.",
+        _ => "Done, sir.",
+    }
+    .to_owned()
+}
+
 fn log_line_color(line: &str) -> iced::Color {
     let lower = line.to_ascii_lowercase();
     if line.contains("[STOP]")
+        || line.contains("[EMERGENCY STOP]")
         || line.contains("[ERROR]")
         || lower.contains("error")
         || lower.contains("denied")
     {
         RED_DANGER
-    } else if line.contains("[CLOUD]") || line.contains("[APPROVAL]") {
+    } else if line.contains("[CLOUD") || line.contains("[APPROVAL") {
         AMBER
     } else if line.contains("[TOOL")
         || line.contains("[TIMER]")
@@ -394,6 +469,7 @@ pub struct JarvisGuiApp {
     hud_caption_updated_at: Option<Instant>,
     hud_caption_alpha: f32,
     hud_active_tool: Option<String>,
+    turn_desktop_action_outcome: Option<(String, bool, String)>,
     hud_position_dirty: Option<Instant>,
     reactor_phase: ReactorPhase,
     voice_worker: Option<VoiceHandle>,
@@ -583,6 +659,7 @@ impl JarvisGuiApp {
             hud_caption_updated_at: None,
             hud_caption_alpha: 1.0,
             hud_active_tool: None,
+            turn_desktop_action_outcome: None,
             hud_position_dirty: None,
             reactor_phase: ReactorPhase::Standby,
             voice_worker: None,
@@ -769,6 +846,7 @@ impl JarvisGuiApp {
                         ReactorPhase::Listening | ReactorPhase::Thinking | ReactorPhase::Speaking
                     ) || self.emergency_stop
                         || self.pending_ask.is_some()
+                        || self.pending_cloud_prompt.is_some()
                         || self
                             .voice_worker
                             .as_ref()
@@ -840,7 +918,11 @@ impl JarvisGuiApp {
                 return window::close(id);
             }
             Message::WindowMoved(id, pos) => {
-                if self.hud_window == Some(id) {
+                if self.hud_window == Some(id)
+                    && self.hud_visible
+                    && pos.x > -10_000.0
+                    && pos.y > -10_000.0
+                {
                     self.hud_last_activity = Instant::now();
                     self.hud_position = Some(pos);
                     self.hud_position_dirty = Some(Instant::now());
@@ -1383,6 +1465,9 @@ impl JarvisGuiApp {
             }
             Message::SaveSettings => {
                 self.sync_text_fields_into_config();
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::UpdatePolicy(self.config.policy.clone()));
+                }
                 match save_gui_config(&self.home, &self.config) {
                     Ok(path) => {
                         let msg = format!("Saved {}", path.display());
@@ -3295,7 +3380,9 @@ impl JarvisGuiApp {
             self.hud_visible = true;
             self.hud_presence = 0.55;
             self.hud_last_activity = Instant::now();
-            self.hud_position = load_hud_placement(&self.home).point();
+            if self.hud_position.is_none() {
+                self.hud_position = load_hud_placement(&self.home).point();
+            }
             return window::set_mode(id, window::Mode::Windowed);
         }
         let (id, task) = open_hud_window(&self.home, true);
@@ -3412,6 +3499,7 @@ impl JarvisGuiApp {
                         self.push_log("[HOTKEY] Alt+J ignored while Emergency Stop is active.");
                     } else {
                         self.push_log("[HOTKEY] Alt+J summon triggered.");
+                        self.ensure_voice_worker_started();
                         if let Some(worker) = &self.voice_worker {
                             if worker.is_speaking() {
                                 worker.send(VoiceCommand::StopSpeaking);
@@ -3606,6 +3694,7 @@ impl JarvisGuiApp {
                     self.hud_user_text.clear();
                     self.hud_ai_text.clear();
                     self.hud_active_tool = None;
+                    self.turn_desktop_action_outcome = None;
                     self.pending_cloud_prompt = None;
                     self.pending_ask = None;
                     if let Some(agent) = &self.agent_bridge {
@@ -3613,7 +3702,6 @@ impl JarvisGuiApp {
                     }
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::StopSpeaking);
-                        worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Sleep));
                     }
                     if !self.emergency_stop {
                         self.reactor_phase = ReactorPhase::Standby;
@@ -3627,6 +3715,7 @@ impl JarvisGuiApp {
                     self.speech_chunker = SentenceChunker::new(32);
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
+                    self.turn_desktop_action_outcome = None;
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
@@ -3647,13 +3736,14 @@ impl JarvisGuiApp {
                         self.hud_user_text.clear();
                         self.hud_ai_text.clear();
                         self.hud_active_tool = None;
+                        self.turn_desktop_action_outcome = None;
                         self.pending_ask = None;
+                        self.pending_cloud_prompt = None;
                         if let Some(agent) = &self.agent_bridge {
                             agent.send(AgentCommand::StopTurn);
                         }
                         if let Some(worker) = &self.voice_worker {
                             worker.send(VoiceCommand::StopSpeaking);
-                            worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::Sleep));
                         }
                         if !self.emergency_stop {
                             self.reactor_phase = ReactorPhase::Standby;
@@ -3724,6 +3814,7 @@ impl JarvisGuiApp {
     }
 
     fn submit_user_message(&mut self, text: String, source: &str) {
+        self.turn_desktop_action_outcome = None;
         let boundary = self.config.llm.boundary(self.connected_model.as_deref());
         if self.confirm_cloud_uploads
             && boundary == crate::settings_io::ExecutionBoundary::Cloud
@@ -3876,21 +3967,25 @@ impl JarvisGuiApp {
                 }
                 AgentEvent::ToolFinished { name, ok, summary } => {
                     self.hud_active_tool = None;
+                    if is_desktop_action_tool(&name) {
+                        self.turn_desktop_action_outcome = Some((name.clone(), ok, summary.clone()));
+                    }
                     let tag = if ok { "TOOL OK" } else { "TOOL BLOCKED/ERR" };
                     self.push_log(format!("[{tag}] {name} -> {summary}"));
                     self.audit_entries = desktop_control::recent_desktop_audit(20);
                 }
                 AgentEvent::TurnFinished => {
                     self.hud_active_tool = None;
+                    let desktop_outcome = self.turn_desktop_action_outcome.take();
                     let reply_trimmed = self.turn_reply_text.trim();
-                    if !reply_trimmed.is_empty() {
+                    let had_reply = !reply_trimmed.is_empty();
+                    if had_reply {
                         let preview: String = reply_trimmed.chars().take(240).collect();
                         self.push_log(format!("[BOT] {preview}"));
                     }
                     let expect_reply = reply_expects_follow_up(&self.turn_reply_text);
                     self.turn_reply_text.clear();
                     self.streaming_reply_idx = None;
-                    save_chat_history(&self.home, &self.transcript);
                     let mut queued_tail = false;
                     if let Some(tail) = self.speech_chunker.flush()
                         && let Some(worker) = &self.voice_worker
@@ -3898,6 +3993,23 @@ impl JarvisGuiApp {
                         worker.send(VoiceCommand::Speak(tail));
                         queued_tail = true;
                     }
+                    if !had_reply
+                        && !queued_tail
+                        && let Some((tool, ok, summary)) = desktop_outcome
+                    {
+                        let confirmation = format_desktop_confirmation(&tool, ok, &summary);
+                        self.push_log(format!("[BOT] {confirmation}"));
+                        self.transcript
+                            .push(("J.A.R.V.I.S.".to_owned(), confirmation.clone()));
+                        self.hud_ai_text = confirmation.clone();
+                        self.hud_caption_updated_at = Some(Instant::now());
+                        self.hud_caption_alpha = 1.0;
+                        if let Some(worker) = &self.voice_worker {
+                            worker.send(VoiceCommand::Speak(confirmation));
+                            queued_tail = true;
+                        }
+                    }
+                    save_chat_history(&self.home, &self.transcript);
                     if let Some(worker) = &self.voice_worker {
                         worker.send(VoiceCommand::TurnFinished { expect_reply });
                     }

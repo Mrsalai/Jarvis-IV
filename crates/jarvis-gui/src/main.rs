@@ -12,7 +12,9 @@ fn main() -> iced::Result {
             "--setup" => mode = LaunchMode::SetupWizard,
             "--hud" => mode = LaunchMode::HudOnly,
             "--mcp-desktop" => {
-                if let Err(err) = jarvis_gui::mcp_desktop::run_stdio_mcp_server() {
+                home.ensure_dirs();
+                jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
+                if let Err(err) = jarvis_gui::mcp_desktop::run_stdio_mcp_server(&home) {
                     eprintln!("jarvis mcp-desktop error: {err}");
                 }
                 return Ok(());

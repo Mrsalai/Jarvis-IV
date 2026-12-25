@@ -247,7 +247,7 @@ impl EchoCanceller {
                             (ratio_now - *ratio_baseline) * RATIO_BASELINE_RATE;
                     }
                 }
-            } else {
+            } else if self.tail_remaining == 0 {
                 *reference_run = 0;
                 *double_talk_hold = 0;
                 *residual_ema = 0.0;

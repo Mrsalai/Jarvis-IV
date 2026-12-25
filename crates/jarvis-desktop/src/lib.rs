@@ -30,7 +30,7 @@ use rig_harness::prelude::*;
 pub use config::{CursorMode, DesktopControlConfig, cursor_mode, set_cursor_mode};
 pub use tools::{DESKTOP_TOOL_COUNT, register_desktop_tools};
 
-#[cfg(all(test, feature = "harness"))]
+#[cfg(test)]
 mod tests;
 
 /// Plugin name for logs and ownership markers.

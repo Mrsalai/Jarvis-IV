@@ -283,6 +283,8 @@ pub fn is_destructive_key_combo(combo: &str) -> bool {
         || (has("ctrl") && has("w"))
         || (has("ctrl") && has("f4"))
         || (has("win") && has("l"))
+        || (has("win") && has("r"))
+        || (has("win") && has("x"))
         || (has("ctrl") && has("alt") && has("del"))
         || (has("ctrl") && has("shift") && has("esc"))
         || (has("shift") && has("del"))
@@ -406,6 +408,23 @@ pub fn ensure_dpi_aware() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
+        type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> i32;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+        let user32 = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(
+            c"user32.dll".as_ptr().cast(),
+        );
+        if user32 != 0 {
+            let proc = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                user32,
+                c"SetProcessDpiAwarenessContext".as_ptr().cast(),
+            );
+            if let Some(func) = proc {
+                let set_ctx: SetProcessDpiAwarenessContextFn = std::mem::transmute(func);
+                if set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                    return;
+                }
+            }
+        }
         let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
     });
 }
@@ -3702,11 +3721,22 @@ fn opt_control_type(args: &Value) -> Option<&str> {
 
 fn looks_like_url(target: &str) -> bool {
     let lower = target.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("shell:")
-        || lower.contains("://")
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
+}
+
+fn is_read_only_safe_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_windows"
+            | "list_elements"
+            | "find_element"
+            | "capture_screen"
+            | "get_system_status"
+            | "list_monitors"
+            | "find_files"
+            | "list_timers"
+            | "get_clipboard"
+    )
 }
 
 /// Execute a desktop control tool by name with JSON arguments using the default safety policy.
@@ -3722,7 +3752,7 @@ pub fn execute_tool_with_config(
     args: &Value,
     cfg: &crate::config::DesktopControlConfig,
 ) -> Result<ToolExecutionOutput> {
-    if emergency_stop_requested() {
+    if emergency_stop_requested() && !is_read_only_safe_tool(name) {
         bail!("Emergency stop is active; desktop actions are paused until re-armed.");
     }
     if !cfg.enabled {
@@ -3742,9 +3772,20 @@ pub fn execute_tool_with_config(
             if let Ok(query) = req_window_query(args) {
                 check_window_policy(query, cfg)?;
             }
-            if name == "close_window" {
-                risky_action_allowed("close_window", cfg)?;
+            if matches!(name, "close_window" | "hide_other_windows") {
+                risky_action_allowed(name, cfg)?;
             }
+        }
+        "list_elements" | "find_element" | "click_element" | "set_text" | "select_menu_item" => {
+            if let Some(window) = args.get("window").and_then(Value::as_str) {
+                let trimmed = window.trim();
+                if !trimmed.is_empty() {
+                    check_window_policy(trimmed, cfg)?;
+                }
+            }
+        }
+        "system_power" => {
+            risky_action_allowed("system_power", cfg)?;
         }
         "keyboard_press" => {
             let combo = req_str(args, "combo")?;
@@ -4105,8 +4146,11 @@ fn execute_tool_inner(
             })
         }
         "undo_last_action" => {
-            let recent = recent_desktop_audit(1);
-            let Some(last) = recent.first() else {
+            let recent = recent_desktop_audit(20);
+            let Some(last) = recent
+                .iter()
+                .find(|entry| entry.tool != "desktop_actions" && !is_read_only_safe_tool(&entry.tool))
+            else {
                 bail!("No recent desktop action to undo.");
             };
             if !last.undoable || !matches!(last.tool.as_str(), "keyboard_type" | "set_text") {
@@ -4217,18 +4261,24 @@ fn execute_tool_inner(
                         inputs[0].r#type =
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD;
                         inputs[0].Anonymous.ki.wVk = vk;
+                        inputs[0].Anonymous.ki.dwFlags =
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY;
                         inputs[1].r#type =
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD;
                         inputs[1].Anonymous.ki.wVk = vk;
                         inputs[1].Anonymous.ki.dwFlags =
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
-                        windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput(
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY
+                                | windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+                        let sent = windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput(
                             2,
                             inputs.as_ptr(),
                             std::mem::size_of::<
                                 windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT,
                             >() as i32,
                         );
+                        if sent == 0 {
+                            bail!("failed to send media key event ({label})");
+                        }
                     }
                 }
                 Ok(ToolExecutionOutput {

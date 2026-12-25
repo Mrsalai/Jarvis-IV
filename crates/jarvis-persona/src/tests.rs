@@ -1,8 +1,11 @@
+#[cfg(feature = "harness")]
 use rig_core::completion::{CompletionRequest, SystemPrompt as PromptData};
+#[cfg(feature = "harness")]
 use rig_harness::prelude::*;
 
 use super::*;
 
+#[cfg(feature = "harness")]
 #[test]
 fn stages_are_ordered_replacing_default_prompt() {
     rig_defaults_test_support::assert_stages_ordered_replacing::<
@@ -42,6 +45,7 @@ fn select_prompt_respects_voice_mode_and_override() {
     );
 }
 
+#[cfg(feature = "harness")]
 fn make_app(settings_toml: &str, voice: bool) -> App {
     let mut app = App::new();
     app.insert_resource(Settings::from_toml(settings_toml))
@@ -51,6 +55,7 @@ fn make_app(settings_toml: &str, voice: bool) -> App {
     app
 }
 
+#[cfg(feature = "harness")]
 fn test_model_request(role: &str) -> ModelRequest {
     let mut req = ModelRequest::new(CompletionRequest::new("hello"));
     req.prompt = Some(PromptData {
@@ -60,6 +65,7 @@ fn test_model_request(role: &str) -> ModelRequest {
     req
 }
 
+#[cfg(feature = "harness")]
 #[test]
 fn injects_voice_prompt_when_role_is_empty() {
     let mut app = make_app("", true);
@@ -76,6 +82,7 @@ fn injects_voice_prompt_when_role_is_empty() {
     assert_eq!(role, Some(JARVIS_VOICE_SYSTEM_PROMPT));
 }
 
+#[cfg(feature = "harness")]
 #[test]
 fn preserves_existing_role() {
     let mut app = make_app("", true);
