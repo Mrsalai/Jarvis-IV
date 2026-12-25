@@ -1,17 +1,16 @@
-# J.A.R.V.I.S. IV v0.5.2
+# J.A.R.V.I.S. IV v0.5.3
 
-Small polish update making it easier to switch and download Whisper speech-to-text models directly from **Voice & Audio** settings.
+Critical speech-to-text accuracy fix and a calmer floating orb voice pulse.
 
 ## Highlights
 
-- **Whisper STT Model Selector in Voice Settings**
-  - Added a **Speech Recognition Model (Whisper STT)** dropdown inside **Voice & Audio → Audio Devices & Engines**, right alongside the hardware and assistant voice controls.
-  - Shows live status beside the selector (`READY`, `Download Missing (N)` one-click button, or `DOWNLOADING...` with a Cancel button). Saving automatically restarts the voice worker when the model changes.
-- **`(Recommended)` Default Tag**
-  - Labeled the default best-balance English model **`distil-whisper/distil-medium.en (Recommended)`** in both **Voice & Audio** and **Setup Wizard → Models**.
+- **Whisper STT Log-Mel Fix**
+  - Removed the custom per-utterance spectral-subtraction noise-floor pass from `compute_whisper_log_mel_into()`, which was erasing soft consonants and distorting Whisper's input distribution.
+  - Whisper now receives exact OpenAI reference log-mel features (`log10(max(mel_power, 1e-10))`, clamped to `max - 8.0`, scaled `(v + 4.0) / 4.0`), improving transcription accuracy and cutting per-utterance work.
+- **Calmer Orb Voice Breathing**
+  - Reduced floating orb voice expansion/contraction by 50%: whole-orb breathing `0.96×–1.14×` (was `0.92×–1.28×`), matrix expansion `0.12` (was `0.24`), gyro-ring expansion `0.55` (was `0.80`), core pulse `0.22` (was `0.44`), and corona bar amplitude `0.11` (was `0.175`).
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.5.2-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.5.3-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).
-3. Open **Voice & Audio**, confirm **`distil-whisper/distil-medium.en (Recommended)`** is selected, and click **Download Missing** if it isn't downloaded yet.

@@ -437,13 +437,12 @@ fn compute_whisper_log_mel_into(
     let active_frames = ((copy_len + PAD) / HOP_LENGTH + 2).min(ENCODER_FRAMES);
     let tbl = fft_table();
 
-    // Active entries hold linear mel power until the denoise pass; inactive frames stay at
-    // the -10 floor so padding never contributes to the noise estimate.
     let total_len = n_mels * ENCODER_FRAMES;
     log_spec.clear();
     log_spec.resize(total_len, -10.0f32);
     let mut frame_buf = [0.0f32; N_FFT];
     let mut power = [0.0f32; N_FREQS];
+    let mut mmax = -10.0f32;
 
     for frame_idx in 0..active_frames {
         let base = frame_idx * HOP_LENGTH;
@@ -477,81 +476,12 @@ fn compute_whisper_log_mel_into(
                     sum += fw * p;
                 }
             }
+            let val = sum.max(1e-10).log10();
             if let Some(slot) = log_spec.get_mut(m * ENCODER_FRAMES + frame_idx) {
-                *slot = sum.max(1e-10);
-            }
-        }
-    }
-
-    // Stationary background-noise reduction: estimate the noise spectrum from the quietest
-    // ~2% of *non-digital-silence* frames so synthetic zero `lead_pad` frames never collapse
-    // the noise floor to 1e-10.
-    let silence_floor = n_mels as f32 * 1e-9;
-    let mut frame_energy = vec![0.0f32; active_frames];
-    let mut non_silent_energies = Vec::with_capacity(active_frames);
-    for (frame_idx, energy) in frame_energy.iter_mut().enumerate() {
-        let mut sum = 0.0f64;
-        for m in 0..n_mels {
-            sum += f64::from(
-                log_spec
-                    .get(m * ENCODER_FRAMES + frame_idx)
-                    .copied()
-                    .unwrap_or(1e-10),
-            );
-        }
-        let e = sum as f32;
-        *energy = e;
-        if e > silence_floor {
-            non_silent_energies.push(e);
-        }
-    }
-    let quiet_threshold = if !non_silent_energies.is_empty() {
-        let quiet_count = ((non_silent_energies.len() * 2).div_ceil(100))
-            .clamp(4, 64)
-            .min(non_silent_energies.len());
-        non_silent_energies.sort_unstable_by(f32::total_cmp);
-        non_silent_energies
-            .get(quiet_count.saturating_sub(1))
-            .copied()
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let mut noise_power = vec![0.0f64; n_mels];
-    let mut quiet_frames = 0usize;
-    for (frame_idx, &energy) in frame_energy.iter().enumerate() {
-        if energy > silence_floor && energy <= quiet_threshold {
-            quiet_frames += 1;
-            for (m, noise_slot) in noise_power.iter_mut().enumerate() {
-                *noise_slot += f64::from(
-                    log_spec
-                        .get(m * ENCODER_FRAMES + frame_idx)
-                        .copied()
-                        .unwrap_or(1e-10),
-                );
-            }
-        }
-    }
-    if quiet_frames > 0 {
-        for slot in &mut noise_power {
-            *slot /= quiet_frames as f64;
-        }
-    }
-
-    let mut mmax = -10.0f32;
-    for (m, &noise_avg) in noise_power.iter().enumerate() {
-        let noise = (noise_avg as f32).max(1e-10);
-        let floor = (noise * 0.1).max(1e-10);
-        for frame_idx in 0..active_frames {
-            let idx = m * ENCODER_FRAMES + frame_idx;
-            if let Some(slot) = log_spec.get_mut(idx) {
-                let raw = *slot;
-                let cleaned = (raw - noise).max(floor).max(1e-10);
-                let val = cleaned.log10();
                 *slot = val;
-                if val > mmax {
-                    mmax = val;
-                }
+            }
+            if val > mmax {
+                mmax = val;
             }
         }
     }

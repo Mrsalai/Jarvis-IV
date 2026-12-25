@@ -399,8 +399,8 @@ pub fn draw_floating_orb(
     let max_radius = half * 0.90;
     let bob = (time * 1.55).sin() * 1.15 * presence;
     let center = Point::new(width * 0.5, height * 0.5 + bob);
-    // Subtle contraction during quiet pauses (~0.92x) and strong expansion on vocal peaks (~1.28x).
-    let speech_scale = 1.0 + anim.voice_active.clamp(0.0, 1.0) * (-0.08 + anim.voice_pulse.clamp(0.0, 1.0) * 0.36);
+    // Subtle contraction during quiet pauses (~0.96x) and moderate expansion on vocal peaks (~1.14x).
+    let speech_scale = 1.0 + anim.voice_active.clamp(0.0, 1.0) * (-0.04 + anim.voice_pulse.clamp(0.0, 1.0) * 0.18);
     let presence_scale = orb_presence_radius_factor(presence, appearing);
     let radius = (base_radius * presence_scale * speech_scale).clamp(1.0, max_radius);
     let (primary, secondary, hot_core) = anim.palette_colors();
@@ -575,7 +575,7 @@ fn draw_matrix(
     let rot_z = (spin_phase * 0.17).cos() * 0.15;
     let fov = 3.2;
 
-    let speech_expand = voice_active * voice_pulse * 0.24;
+    let speech_expand = voice_active * voice_pulse * 0.12;
     let scan_y = (spin_phase * 1.15).sin() * 0.95;
 
     let outer_len = topo.outer_verts.len().min(MAX_OUTER_VERTS);
@@ -651,7 +651,7 @@ fn draw_matrix(
 
     // Layer 3: Three tilted 3D orbital HUD gyro rings (full LOD).
     if is_full {
-        let gyro_scale = 1.0 + speech_expand * 0.80;
+        let gyro_scale = 1.0 + speech_expand * 0.55;
         draw_gyro_ring(
             frame,
             center,
@@ -700,7 +700,7 @@ fn draw_matrix(
     }
 
     // Layer 4: Inner molten plasma core, holographic star flare & counter-rotating icosahedron.
-    let core_pulse = 0.90 + 0.08 * (time * 3.8).sin() + e * 0.44;
+    let core_pulse = 0.92 + 0.08 * (time * 3.8).sin() + e * 0.22;
     frame.stroke(
         &Path::circle(center, radius * 0.34 * core_pulse),
         Stroke::default()
@@ -984,7 +984,7 @@ fn draw_matrix(
                 + (frac * TAU * 13.0 + time * 5.2).sin().abs() * 0.45;
             let harmonic_wave = (frac * TAU * 9.0 + time * 2.9).cos().abs();
             let wave = primary_wave * 0.72 + harmonic_wave * 0.28;
-            let bar_len = radius * (0.020 + wave * (0.032 + e * 0.175));
+            let bar_len = radius * (0.020 + wave * (0.028 + e * 0.11));
             let r_in = (inner_r - wave * e * radius * 0.022).max(radius * 0.98);
             let r_out = (inner_r + bar_len).min(max_bar_r);
             let (s, c) = angle.sin_cos();
