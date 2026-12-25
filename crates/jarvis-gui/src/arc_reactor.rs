@@ -33,12 +33,12 @@ impl ReactorPhase {
         }
     }
 
-    /// Primary holographic color for this phase (blue/green idle, yellow thinking, red error).
+    /// Primary holographic color for this phase (cyan idle, violet thinking, red error).
     pub fn accent_color(self) -> Color {
         match self {
             Self::Standby => Color::from_rgb(0.13, 0.83, 0.93),
             Self::Listening => Color::from_rgb(0.22, 0.88, 0.96),
-            Self::Thinking => Color::from_rgb(0.98, 0.80, 0.12),
+            Self::Thinking => Color::from_rgb(0.66, 0.33, 0.97),
             Self::Speaking => Color::from_rgb(0.18, 0.85, 0.98),
             Self::Error | Self::EmergencyStop => Color::from_rgb(0.95, 0.25, 0.25),
             Self::Muted => SLATE_MUTED,
@@ -50,7 +50,7 @@ impl ReactorPhase {
         match self {
             Self::Standby => Color::from_rgb(0.10, 0.82, 0.56),
             Self::Listening => Color::from_rgb(0.20, 0.92, 0.54),
-            Self::Thinking => Color::from_rgb(0.96, 0.62, 0.04),
+            Self::Thinking => Color::from_rgb(0.39, 0.40, 0.95),
             Self::Speaking => Color::from_rgb(0.16, 0.86, 0.68),
             Self::Error | Self::EmergencyStop => Color::from_rgb(1.00, 0.44, 0.36),
             Self::Muted => Color::from_rgb(0.32, 0.40, 0.50),

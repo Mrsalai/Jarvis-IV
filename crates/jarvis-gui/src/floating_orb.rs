@@ -191,9 +191,9 @@ fn palette_for_phase(phase: ReactorPhase) -> MatrixPalette {
             hot_core: rgb(0xE6, 0xFF, 0xFF),
         },
         ReactorPhase::Thinking => MatrixPalette {
-            primary: rgb(0xFF, 0xB7, 0x2B),
-            secondary: rgb(0xFF, 0x7A, 0x00),
-            hot_core: rgb(0xFF, 0xF8, 0xDC),
+            primary: rgb(0xA8, 0x55, 0xF7),
+            secondary: rgb(0x63, 0x66, 0xF1),
+            hot_core: rgb(0xF3, 0xE8, 0xFF),
         },
         ReactorPhase::Speaking => MatrixPalette {
             primary: rgb(0xFF, 0xC9, 0x40),

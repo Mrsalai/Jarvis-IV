@@ -121,14 +121,6 @@ Drop plain Markdown files (`*.md` or `<name>/SKILL.md`) into the `skills/` folde
    - On first run, the **Setup Wizard** downloads local voice models into `models/` and helps you connect your AI provider.
    - Afterwards, J.A.R.V.I.S. starts quietly in the **Windows system tray**. Say **"Hey Jarvis"** or **"Jarvis"** to begin — or right-click the cyan tray icon for Control Center, Settings, Floating Orb, Launch with Windows, or Quit.
 
-```powershell
-jarvis.exe                # Start quietly in system tray (or Setup Wizard on first run)
-jarvis.exe --gui          # Open the Control Center window
-jarvis.exe --setup        # Open the Setup Wizard
-jarvis.exe --hud          # Show the floating orb HUD immediately
-jarvis.exe --mcp-desktop  # Run the built-in Windows desktop MCP server over stdio
-```
-
 ---
 
 ## Under the Hood
