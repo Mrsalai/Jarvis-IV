@@ -194,13 +194,12 @@ pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec
     let step_num = src_rate as u64 / g;
     let step_den = (dst_rate as u64 / g).max(1);
 
-    // Precompute and cache one 24-tap kernel per fractional phase per (src_rate, dst_rate).
-    // Typical audio rates reduce to a few hundred phases; extremely odd rate pairs fall back
-    // to on-the-fly kernel evaluation.
+    // Precompute and cache one pre-normalized f32 24-tap kernel per fractional phase
+    // per (src_rate, dst_rate).
     static SINC_TABLE_CACHE: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<(u32, u32), Arc<Vec<f64>>>>,
+        Mutex<std::collections::HashMap<(u32, u32), Arc<Vec<f32>>>>,
     > = std::sync::OnceLock::new();
-    let cached_table: Option<Arc<Vec<f64>>> = if step_den <= MAX_TABLE_PHASES {
+    let cached_table: Option<Arc<Vec<f32>>> = if step_den <= MAX_TABLE_PHASES {
         let cache = SINC_TABLE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
         if let Ok(guard) = cache.lock()
             && let Some(existing) = guard.get(&(src_rate, dst_rate))
@@ -208,11 +207,19 @@ pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec
             Some(Arc::clone(existing))
         } else {
             let mut table = Vec::with_capacity((step_den as usize) * TAPS);
+            let mut row = [0.0f64; TAPS];
             for phase in 0..step_den {
                 let frac = phase as f64 / step_den as f64;
-                for tap in 0..TAPS {
+                let mut sum = 0.0f64;
+                for (tap, slot) in row.iter_mut().enumerate() {
                     let offset = FIRST_OFFSET + tap as isize;
-                    table.push(sinc_blackman_tap(frac - offset as f64, fc));
+                    let w = sinc_blackman_tap(frac - offset as f64, fc);
+                    *slot = w;
+                    sum += w;
+                }
+                let inv = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
+                for &w in &row {
+                    table.push((w * inv) as f32);
                 }
             }
             let arc = Arc::new(table);
@@ -224,7 +231,7 @@ pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec
     } else {
         None
     };
-    let phase_table: &[f64] = cached_table.as_deref().map_or(&[], Vec::as_slice);
+    let phase_table: &[f32] = cached_table.as_deref().map_or(&[], Vec::as_slice);
 
     let src_len = samples.len() as isize;
     let mut out = Vec::with_capacity(out_len);
@@ -232,43 +239,53 @@ pub fn resample_audio_sinc(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec
     for _ in 0..out_len {
         let center = (pos_num / step_den) as isize;
         let rem = (pos_num % step_den) as usize;
-        let fallback_frac = (rem as f64) / (step_den as f64);
-        let table_row = if phase_table.is_empty() {
-            &[][..]
-        } else {
-            &phase_table[rem * TAPS..(rem + 1) * TAPS]
-        };
+        let first_idx = center + FIRST_OFFSET;
 
-        let mut acc = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        for tap in 0..TAPS {
-            let offset = FIRST_OFFSET + tap as isize;
-            let w = if table_row.is_empty() {
-                sinc_blackman_tap(fallback_frac - offset as f64, fc)
-            } else {
-                table_row[tap]
-            };
-            if w == 0.0 {
-                continue;
+        let y = if !phase_table.is_empty() && first_idx >= 0 && first_idx + (TAPS as isize) <= src_len
+        {
+            let table_row = &phase_table[rem * TAPS..(rem + 1) * TAPS];
+            let src = &samples[first_idx as usize..first_idx as usize + TAPS];
+            let mut acc = 0.0f32;
+            for tap in 0..TAPS {
+                let s = src[tap];
+                if s.is_finite() {
+                    acc += s * table_row[tap];
+                }
             }
-            let k = center + offset;
-            let sample = if (0..src_len).contains(&k) {
-                let s = samples[k as usize];
-                if s.is_finite() { s as f64 } else { 0.0 }
+            acc
+        } else {
+            let fallback_frac = (rem as f64) / (step_den as f64);
+            let mut acc = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for tap in 0..TAPS {
+                let offset = FIRST_OFFSET + tap as isize;
+                let w = if phase_table.is_empty() {
+                    sinc_blackman_tap(fallback_frac - offset as f64, fc)
+                } else {
+                    phase_table[rem * TAPS + tap] as f64
+                };
+                if w == 0.0 {
+                    continue;
+                }
+                let k = center + offset;
+                let sample = if (0..src_len).contains(&k) {
+                    let s = samples[k as usize];
+                    if s.is_finite() { s as f64 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                acc += sample * w;
+                weight_sum += w;
+            }
+            if weight_sum.abs() > 1e-12 {
+                (acc / weight_sum) as f32
             } else {
                 0.0
-            };
-            acc += sample * w;
-            weight_sum += w;
-        }
-
-        let y = if weight_sum.abs() > 1e-12 {
-            acc / weight_sum
-        } else {
-            0.0
+            }
         };
+
         out.push(if y.is_finite() {
-            (y as f32).clamp(-1.0, 1.0)
+            y.clamp(-1.0, 1.0)
         } else {
             0.0
         });

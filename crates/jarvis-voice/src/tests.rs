@@ -151,6 +151,16 @@ fn wake_prompt_controller_suppresses_greeting_when_speech_starts() {
 }
 
 #[test]
+fn wake_prompt_controller_awaiting_transcript_triggers_on_wake_only() {
+    let mut ctrl = worker::WakePromptController::new();
+    let start = std::time::Instant::now();
+    ctrl.arm_awaiting_transcript();
+    assert!(!ctrl.poll_grace_expired(start + std::time::Duration::from_secs(5), false));
+    assert!(ctrl.take_awaiting_transcript());
+    assert!(!ctrl.take_awaiting_transcript());
+}
+
+#[test]
 fn sentence_chunker_splits_streamed_text() {
     let mut chunker = SentenceChunker::new(10);
     let mut emitted = Vec::new();

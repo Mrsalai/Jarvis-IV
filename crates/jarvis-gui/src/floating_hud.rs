@@ -86,7 +86,7 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     on_drag: M,
     on_double_click: M,
 ) -> Element<'a, M> {
-    let alpha = orb_canvas.presence.clamp(0.0, 1.0);
+    let alpha = orb_reveal_alpha(orb_canvas.presence);
     let orb = canvas::Canvas::new(orb_canvas)
         .width(ORB_VIEWPORT_WIDTH)
         .height(ORB_VIEWPORT_HEIGHT);
@@ -327,16 +327,17 @@ pub fn orb_open_ease_back(p: f32) -> f32 {
 /// Opacity envelope for orb presence: brightens quickly on open and lingers on close.
 pub fn orb_reveal_alpha(presence: f32) -> f32 {
     let p = presence.clamp(0.0, 1.0);
-    1.0 - (1.0 - p).powf(2.4)
+    1.0 - (1.0 - p).powf(2.2)
 }
 
-/// Scale curve for the orb presence transition: elastic bloom on open, smooth shrink on close.
+/// Scale curve for the orb presence transition: smooth ease-out on open and gentle shrink on close.
 pub fn orb_presence_radius_factor(presence: f32, appearing: bool) -> f32 {
     let p = presence.clamp(0.0, 1.0);
     if appearing {
-        0.50 + 0.50 * orb_open_ease_back(p)
+        let eased = 1.0 - (1.0 - p).powi(3);
+        0.68 + 0.32 * eased
     } else {
-        0.46 + 0.54 * p.powf(0.72)
+        0.72 + 0.28 * p.powf(1.4)
     }
 }
 
@@ -409,15 +410,15 @@ pub fn hud_window_settings(position: Position, visible: bool) -> window::Setting
     settings
 }
 
-/// Hides the HUD from the Windows taskbar and Alt+Tab switcher.
+/// Hides the HUD from the Windows taskbar and Alt+Tab switcher and keeps it topmost.
 pub(crate) fn configure_hud_window_native(raw_id: u64) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::{GetLastError, HWND, SetLastError};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         };
         let hwnd = raw_id as HWND;
         if hwnd == 0 {
@@ -436,17 +437,51 @@ pub(crate) fn configure_hud_window_native(raw_id: u64) {
             }
             let new_style = (ex_style & !(WS_EX_APPWINDOW as isize))
                 | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
+                | (WS_EX_NOACTIVATE as isize)
+                | (WS_EX_TOPMOST as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
             SetWindowPos(
                 hwnd,
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw_id;
+    }
+}
+
+/// Reasserts `HWND_TOPMOST` z-order for the floating HUD without stealing keyboard focus.
+pub(crate) fn raise_hud_topmost(raw_id: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        };
+        let hwnd = raw_id as HWND;
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: `IsWindow` verifies `hwnd` is still valid before calling `SetWindowPos`.
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]

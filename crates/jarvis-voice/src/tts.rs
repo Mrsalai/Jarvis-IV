@@ -562,6 +562,17 @@ impl SentenceChunker {
                 return Some(check_idx);
             }
         }
+        if self.buf.len() >= 56 {
+            for (i, ch) in self.buf.char_indices() {
+                let end_idx = i + ch.len_utf8();
+                if end_idx < 36 {
+                    continue;
+                }
+                if matches!(ch, ',' | ';' | ':') && bytes.get(end_idx) == Some(&b' ') {
+                    return Some(end_idx + 1);
+                }
+            }
+        }
         None
     }
 }
@@ -646,7 +657,10 @@ impl KokoroTts {
                     tokenizer_path.display()
                 )
             })?;
-            let session = crate::ort_env::build_cpu_session(onnx_path, Some(2)).map_err(|e| {
+            let tts_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
+            let session = crate::ort_env::build_cpu_session(onnx_path, Some(tts_threads)).map_err(|e| {
                 anyhow::anyhow!("failed to load Piper TTS {}: {e}", onnx_path.display())
             })?;
             tracing::info!(
@@ -671,7 +685,10 @@ impl KokoroTts {
             });
         }
 
-        let session = crate::ort_env::build_cpu_session(onnx_path, Some(2))
+        let tts_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        let session = crate::ort_env::build_cpu_session(onnx_path, Some(tts_threads))
             .map_err(|e| anyhow::anyhow!("failed to load Kokoro TTS {}: {e}", onnx_path.display()))?;
 
         let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
@@ -735,6 +752,136 @@ impl KokoroTts {
         match &self.backend {
             TtsBackend::Kokoro { .. } => KOKORO_SAMPLE_RATE,
             TtsBackend::Piper { sample_rate, .. } => *sample_rate,
+        }
+    }
+
+    /// Runs a tiny 1-word synthesis so ONNX Runtime's CPU arena and graph kernels
+    /// are warm before the first real spoken reply.
+    pub fn warm_up(&mut self) {
+        let _ = self.synthesize("Yes.", 1.0);
+    }
+
+    /// Synthesizes `text` sentence-by-sentence, invoking `on_chunk(pcm, sample_rate, is_first)`
+    /// as soon as each chunk finishes so audio playback begins before the rest of the text is
+    /// synthesized. Return `false` from `on_chunk` to abort remaining chunks (e.g. on barge-in).
+    pub fn synthesize_streaming<F>(&mut self, text: &str, speed: f32, mut on_chunk: F) -> Result<()>
+    where
+        F: FnMut(Vec<f32>, u32, bool) -> bool,
+    {
+        let clean = sanitize_for_speech(text);
+        if clean.is_empty() {
+            return Ok(());
+        }
+
+        let speed_val = speed.clamp(0.6, 1.8);
+
+        match &mut self.backend {
+            TtsBackend::Piper {
+                session,
+                id_map,
+                sample_rate,
+                noise_scale,
+                length_scale,
+                noise_w,
+            } => {
+                let analysed = self.phonemizer.analyze(&clean, &self.options);
+                let sentences = piper_sentences(&analysed);
+                if sentences.is_empty() {
+                    return Ok(());
+                }
+
+                let scales =
+                    piper_inference_scales(*noise_scale, *length_scale, *noise_w, speed_val);
+                let mut emitted = 0usize;
+
+                for line in &sentences {
+                    let (ids, missing) = id_map.ids(line);
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            ?missing,
+                            line,
+                            "Piper TTS skipped unmapped IPA symbols"
+                        );
+                    }
+                    if ids.len() <= 3 {
+                        continue;
+                    }
+                    let seq_len = ids.len();
+                    let input_t = Tensor::from_array(([1usize, seq_len], ids))?;
+                    let lengths_t = Tensor::from_array(([1usize], vec![seq_len as i64]))?;
+                    let scales_t = Tensor::from_array((
+                        [3usize],
+                        vec![scales.noise_scale, scales.length_scale, scales.noise_w],
+                    ))?;
+
+                    let outputs = session.run(ort::inputs![
+                        "input" => input_t,
+                        "input_lengths" => lengths_t,
+                        "scales" => scales_t
+                    ])?;
+                    let (_shape, wav) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .context("failed to extract Piper audio waveform")?;
+                    let mut wav_vec = wav.to_vec();
+                    if wav_vec.is_empty() {
+                        continue;
+                    }
+                    apply_edge_fades(&mut wav_vec, *sample_rate, 4.0, 8.0);
+                    apply_jarvis_voice_dsp(&mut wav_vec, *sample_rate);
+                    let is_first = emitted == 0;
+                    emitted += 1;
+                    if !on_chunk(wav_vec, *sample_rate, is_first) {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
+            TtsBackend::Kokoro {
+                session,
+                input_ids_name,
+                style_name,
+                speed_name,
+                vocab,
+                voice_styles,
+                voice_rows,
+            } => {
+                let ipa = self.phonemizer.phonemize(&clean, &self.options);
+                let chunks = tokenize_ipa_chunks(&ipa, vocab);
+                if chunks.is_empty() {
+                    return Ok(());
+                }
+
+                for (idx, token_ids) in chunks.into_iter().enumerate() {
+                    let seq_len = token_ids.len();
+                    let raw_len = seq_len.saturating_sub(2).max(1);
+                    let style_row = (raw_len - 1).min(voice_rows.saturating_sub(1));
+                    let style_start = style_row * STYLE_DIM;
+                    let style_vec = voice_styles[style_start..style_start + STYLE_DIM].to_vec();
+
+                    let ids_t = Tensor::from_array(([1usize, seq_len], token_ids))?;
+                    let style_t = Tensor::from_array(([1usize, STYLE_DIM], style_vec))?;
+                    let speed_t = Tensor::from_array(([1usize], vec![speed_val]))?;
+
+                    let outputs = session.run(ort::inputs![
+                        input_ids_name.as_str() => ids_t,
+                        style_name.as_str() => style_t,
+                        speed_name.as_str() => speed_t
+                    ])?;
+
+                    let (_shape, wav) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .context("failed to extract Kokoro audio waveform")?;
+                    let mut chunk_audio = wav.to_vec();
+                    if chunk_audio.is_empty() {
+                        continue;
+                    }
+                    apply_edge_fades(&mut chunk_audio, KOKORO_SAMPLE_RATE, 4.0, 8.0);
+                    if !on_chunk(chunk_audio, KOKORO_SAMPLE_RATE, idx == 0) {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
