@@ -56,7 +56,7 @@ jobs:
           prompt_delay_ms = 550
 
           [jarvis_voice.stt]
-          repo_id = "Immortalizer/moonshine-streaming-medium-onnx"
+          repo_id = "istupakov/parakeet-tdt-0.6b-v2-onnx"
           language = "en"
           compute_device = "auto"
           low_latency = false

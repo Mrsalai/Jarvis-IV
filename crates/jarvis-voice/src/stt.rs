@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 enum SttArch {
     Whisper,
     Moonshine,
+    ParakeetTdt,
 }
 
 const MOONSHINE_FRAME_SAMPLES: usize = 80; // 5 ms @ 16 kHz
@@ -32,6 +33,7 @@ pub(crate) fn pad_moonshine_audio(pcm_16k: &[f32]) -> Vec<f32> {
 struct Config {
     #[serde(default)]
     num_mel_bins: usize,
+    #[serde(default)]
     vocab_size: usize,
     #[serde(default)]
     decoder_attention_heads: usize,
@@ -55,6 +57,14 @@ struct Config {
     hidden_size: usize,
     #[serde(default)]
     head_dim: usize,
+    #[serde(default)]
+    encoder_hidden_size: usize,
+    #[serde(default)]
+    decoder_layers: usize,
+    #[serde(default)]
+    decoder_hidden_size: usize,
+    #[serde(default)]
+    max_tokens_per_step: usize,
 }
 
 const SOT_TOKEN: &str = "<|startoftranscript|>";
@@ -282,6 +292,123 @@ pub fn clean_transcript(raw: &str) -> String {
     }
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     normalize_jarvis_transcript(&collapsed)
+}
+
+/// Lightly conditions audio for NVIDIA Parakeet TDT's mel preprocessor (`nemo128.onnx`):
+/// DC-blocks and caps at `MAX_AUDIO_SAMPLES`, avoiding aggressive silence trimming so soft
+/// leading/trailing consonants are preserved for the bidirectional Conformer encoder.
+pub(crate) fn condition_audio_for_parakeet(pcm_16k: &[f32]) -> Option<Vec<f32>> {
+    if pcm_16k.len() < 1600 {
+        return None;
+    }
+    let take = pcm_16k.len().min(MAX_AUDIO_SAMPLES);
+    let slice = pcm_16k.get(..take).unwrap_or(pcm_16k);
+    const ALPHA: f32 = 0.995;
+    let mut prev_x = slice
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let mut prev_y = 0.0f32;
+    let mut out = Vec::with_capacity(slice.len());
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+
+    for &x in slice {
+        let xf = if x.is_finite() { x } else { 0.0 };
+        let y = ALPHA * (prev_y + xf - prev_x);
+        prev_x = xf;
+        prev_y = y;
+        out.push(y);
+        sum_sq += (y as f64) * (y as f64);
+        let a = y.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+
+    let rms = (sum_sq / slice.len() as f64).sqrt() as f32;
+    if rms < 0.0012 && peak < 0.006 {
+        return None;
+    }
+    if peak > 0.98 {
+        let gain = 0.98 / peak;
+        for s in out.iter_mut() {
+            *s *= gain;
+        }
+    }
+    Some(out)
+}
+
+/// Parses a NeMo/Parakeet `vocab.txt` (`<piece> <id>` per line) into an ID-indexed
+/// vocabulary table plus the `<blk>` blank token ID.
+pub(crate) fn parse_parakeet_vocab(text: &str) -> Result<(Vec<String>, usize)> {
+    let mut entries: Vec<(usize, String)> = Vec::new();
+    let mut max_id = 0usize;
+    let mut blank_idx: Option<usize> = None;
+
+    for line in text.lines() {
+        let trimmed_end = line.trim_end_matches(['\r', '\n']);
+        if trimmed_end.is_empty() {
+            continue;
+        }
+        let Some((piece, id_str)) = trimmed_end.rsplit_once(' ') else {
+            continue;
+        };
+        let Ok(id) = id_str.trim().parse::<usize>() else {
+            continue;
+        };
+        if piece == "<blk>" {
+            blank_idx = Some(id);
+        }
+        if id > max_id {
+            max_id = id;
+        }
+        entries.push((id, piece.to_owned()));
+    }
+    if entries.is_empty() {
+        anyhow::bail!("Parakeet vocab.txt contained no valid entries");
+    }
+    let mut vocab = vec![String::new(); max_id + 1];
+    for (id, piece) in entries {
+        if let Some(slot) = vocab.get_mut(id) {
+            *slot = piece;
+        }
+    }
+    let resolved_blank = blank_idx.unwrap_or_else(|| vocab.len().saturating_sub(1));
+    Ok((vocab, resolved_blank))
+}
+
+/// Converts Parakeet SentencePiece token IDs into cleaned English text.
+pub(crate) fn detokenize_parakeet(tokens: &[usize], vocab: &[String], blank_idx: usize) -> String {
+    let mut raw = String::new();
+    for &id in tokens {
+        if id == blank_idx {
+            continue;
+        }
+        let Some(piece) = vocab.get(id) else {
+            continue;
+        };
+        if piece == "<blk>" || piece == "<unk>" || piece.is_empty() {
+            continue;
+        }
+        for ch in piece.chars() {
+            if ch == '\u{2581}' {
+                raw.push(' ');
+            } else {
+                raw.push(ch);
+            }
+        }
+    }
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        if matches!(ch, '.' | ',' | '?' | '!' | ';' | ':') && out.ends_with(' ') {
+            out.pop();
+        }
+        out.push(ch);
+    }
+    clean_transcript(&out)
 }
 
 /// DC-blocks, trims excess leading/trailing silence (keeping ~100 ms pre / ~120 ms post
@@ -1680,6 +1807,20 @@ enum WhisperBackend {
         decoder_device: ExecutionDevice,
         suppress_mask: Vec<bool>,
     },
+    ParakeetTdt {
+        preprocessor: Session,
+        encoder: Session,
+        decoder_joint: Session,
+        targets_are_i64: bool,
+        target_len_is_i64: bool,
+        vocab: Vec<String>,
+        blank_idx: usize,
+        encoder_hidden_size: usize,
+        decoder_layers: usize,
+        decoder_hidden_size: usize,
+        max_tokens_per_step: usize,
+        device: ExecutionDevice,
+    },
 }
 
 /// Returns the CPU intra-op thread count for Whisper ONNX sessions. Whisper's
@@ -1749,10 +1890,43 @@ pub fn resolve_whisper_onnx_paths(
     (encoder, decoder, decoder_past)
 }
 
+/// Resolves NVIDIA Parakeet TDT ONNX files (`nemo128.onnx`, encoder, decoder_joint)
+/// in `onnx_dir`, preferring INT8 quantized weights to keep RAM usage low.
+pub fn resolve_parakeet_onnx_paths(
+    onnx_dir: &Path,
+) -> (
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+) {
+    let pick = |candidates: &[&str]| -> Option<std::path::PathBuf> {
+        candidates
+            .iter()
+            .map(|name| onnx_dir.join(name))
+            .find(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0))
+    };
+    let preprocessor = pick(&["nemo128.onnx", "nemo80.onnx"]);
+    let encoder = pick(&[
+        "encoder-model.int8.onnx",
+        "encoder-model.fp16.onnx",
+        "encoder-model.onnx",
+        "encoder_model_quantized.onnx",
+        "encoder_model.onnx",
+    ]);
+    let decoder_joint = pick(&[
+        "decoder_joint-model.int8.onnx",
+        "decoder_joint-model.fp16.onnx",
+        "decoder_joint-model.onnx",
+        "decoder_joint_model_quantized.onnx",
+        "decoder_joint_model.onnx",
+    ]);
+    (preprocessor, encoder, decoder_joint)
+}
+
 pub struct WhisperStt {
     arch: SttArch,
     backend: WhisperBackend,
-    tokenizer: Tokenizer,
+    tokenizer: Option<Tokenizer>,
     config: Config,
     mel_filters: Vec<f32>,
     sot_token: u32,
@@ -1766,27 +1940,138 @@ pub struct WhisperStt {
 }
 
 impl WhisperStt {
-    /// Loads Whisper or Moonshine v2 using automatic hardware selection: INT8 quantized
-    /// models run on CPU, while non-quantized FP32/FP16 models try DirectML GPU with CPU fallback.
+    /// Loads Parakeet TDT, Moonshine v2, or Whisper using automatic hardware selection:
+    /// INT8 quantized models run on CPU, while non-quantized FP32/FP16 models try DirectML
+    /// GPU with CPU fallback.
     pub fn load(model_dir: &Path, language: &str) -> Result<Self> {
         let config_path = model_dir.join("config.json");
-        let tokenizer_path = model_dir.join("tokenizer.json");
-
         let config_str = std::fs::read_to_string(&config_path)
             .with_context(|| format!("failed to read {}", config_path.display()))?;
         let config: Config = serde_json::from_str(&config_str)
             .with_context(|| format!("failed to parse {}", config_path.display()))?;
 
-        let arch = if config
-            .model_type
-            .to_ascii_lowercase()
-            .starts_with("moonshine")
-        {
+        let model_type_lower = config.model_type.to_ascii_lowercase();
+        let arch = if model_type_lower.starts_with("nemo-conformer-tdt") {
+            SttArch::ParakeetTdt
+        } else if model_type_lower.starts_with("moonshine") {
             SttArch::Moonshine
         } else {
             SttArch::Whisper
         };
 
+        if arch == SttArch::ParakeetTdt {
+            let vocab_path = model_dir.join("vocab.txt");
+            let vocab_text = std::fs::read_to_string(&vocab_path)
+                .with_context(|| format!("failed to read {}", vocab_path.display()))?;
+            let (vocab, blank_idx) = parse_parakeet_vocab(&vocab_text)?;
+            let onnx_dir = model_dir.join("onnx");
+            let (Some(pre_path), Some(enc_path), Some(dec_path)) =
+                resolve_parakeet_onnx_paths(&onnx_dir)
+            else {
+                anyhow::bail!(
+                    "Parakeet TDT ONNX files not found in {}",
+                    onnx_dir.display()
+                );
+            };
+            let preprocessor = crate::ort_env::build_cpu_session(&pre_path, Some(2))
+                .with_context(|| {
+                    format!("failed to load Parakeet preprocessor {}", pre_path.display())
+                })?;
+            let encoder = build_whisper_encoder_cpu_session(&enc_path, Some(optimal_cpu_threads()))
+                .with_context(|| {
+                    format!("failed to load Parakeet encoder {}", enc_path.display())
+                })?;
+            let decoder_joint = crate::ort_env::build_cpu_session(&dec_path, Some(2))
+                .with_context(|| {
+                    format!(
+                        "failed to load Parakeet decoder_joint {}",
+                        dec_path.display()
+                    )
+                })?;
+            let targets_are_i64 = decoder_joint
+                .inputs()
+                .iter()
+                .find(|i| i.name() == "targets")
+                .is_some_and(|i| {
+                    matches!(
+                        i.dtype(),
+                        ort::value::ValueType::Tensor {
+                            ty: ort::value::TensorElementType::Int64,
+                            ..
+                        }
+                    )
+                });
+            let target_len_is_i64 = decoder_joint
+                .inputs()
+                .iter()
+                .find(|i| i.name() == "target_length")
+                .is_some_and(|i| {
+                    matches!(
+                        i.dtype(),
+                        ort::value::ValueType::Tensor {
+                            ty: ort::value::TensorElementType::Int64,
+                            ..
+                        }
+                    )
+                });
+            let encoder_hidden_size = if config.encoder_hidden_size > 0 {
+                config.encoder_hidden_size
+            } else {
+                1024
+            };
+            let decoder_layers = if config.decoder_layers > 0 {
+                config.decoder_layers
+            } else {
+                2
+            };
+            let decoder_hidden_size = if config.decoder_hidden_size > 0 {
+                config.decoder_hidden_size
+            } else {
+                640
+            };
+            let max_tokens_per_step = if config.max_tokens_per_step > 0 {
+                config.max_tokens_per_step
+            } else {
+                10
+            };
+            let stt = Self {
+                arch,
+                backend: WhisperBackend::ParakeetTdt {
+                    preprocessor,
+                    encoder,
+                    decoder_joint,
+                    targets_are_i64,
+                    target_len_is_i64,
+                    vocab,
+                    blank_idx,
+                    encoder_hidden_size,
+                    decoder_layers,
+                    decoder_hidden_size,
+                    max_tokens_per_step,
+                    device: ExecutionDevice::Cpu,
+                },
+                tokenizer: None,
+                config,
+                mel_filters: Vec::new(),
+                sot_token: 0,
+                eot_token: 0,
+                transcribe_token: 0,
+                no_timestamps_token: 0,
+                no_speech_token: None,
+                language_token: None,
+                prompt_enabled: false,
+                prompt_tokens: Vec::new(),
+            };
+            tracing::info!(
+                dir = %model_dir.display(),
+                arch = ?stt.arch,
+                device = %stt.active_device_summary(),
+                "loaded Parakeet TDT ONNX STT model"
+            );
+            return Ok(stt);
+        }
+
+        let tokenizer_path = model_dir.join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load STT tokenizer: {e}"))?;
 
@@ -1889,7 +2174,7 @@ impl WhisperStt {
         let stt = Self {
             arch,
             backend,
-            tokenizer,
+            tokenizer: Some(tokenizer),
             config,
             mel_filters,
             sot_token,
@@ -2094,7 +2379,11 @@ impl WhisperStt {
             self.prompt_tokens.clear();
             return;
         }
-        let mut tokens = build_decoder_prompt_tokens(&self.tokenizer, &text);
+        let Some(tokenizer) = self.tokenizer.as_ref() else {
+            self.prompt_tokens.clear();
+            return;
+        };
+        let mut tokens = build_decoder_prompt_tokens(tokenizer, &text);
         tokens.truncate(MAX_PROMPT_TOKENS);
         self.prompt_tokens = tokens;
     }
@@ -2102,6 +2391,7 @@ impl WhisperStt {
     /// Returns a human-readable description of the active execution provider(s).
     pub fn active_device_summary(&self) -> String {
         let prefix = match self.arch {
+            SttArch::ParakeetTdt => "Parakeet TDT ONNX",
             SttArch::Moonshine => "Moonshine ONNX",
             SttArch::Whisper => "ONNX",
         };
@@ -2124,6 +2414,9 @@ impl WhisperStt {
                     ""
                 }
             ),
+            WhisperBackend::ParakeetTdt { device, .. } => {
+                format!("{prefix} [{}]", device.label())
+            }
         }
     }
 
@@ -2355,15 +2648,240 @@ impl WhisperStt {
         pcm_16k: &[f32],
         cancel: Option<&AtomicBool>,
     ) -> Result<String> {
-        let conditioned_opt = if self.arch == SttArch::Moonshine {
-            condition_audio_for_moonshine(pcm_16k)
-        } else {
-            condition_audio_for_whisper(pcm_16k)
+        let conditioned_opt = match self.arch {
+            SttArch::ParakeetTdt => condition_audio_for_parakeet(pcm_16k),
+            SttArch::Moonshine => condition_audio_for_moonshine(pcm_16k),
+            SttArch::Whisper => condition_audio_for_whisper(pcm_16k),
         };
         let Some(conditioned) = conditioned_opt else {
             return Ok(String::new());
         };
         let pcm_16k = conditioned.as_slice();
+
+        if let WhisperBackend::ParakeetTdt {
+            preprocessor,
+            encoder,
+            decoder_joint,
+            targets_are_i64,
+            target_len_is_i64,
+            vocab,
+            blank_idx,
+            encoder_hidden_size,
+            decoder_layers,
+            decoder_hidden_size,
+            max_tokens_per_step,
+            ..
+        } = &mut self.backend
+        {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(String::new());
+            }
+            let total_started = std::time::Instant::now();
+            let wav_len = pcm_16k.len();
+            let wav_tensor = ort::value::Tensor::from_array(([1usize, wav_len], conditioned))
+                .map_err(|e| anyhow::anyhow!("failed to build Parakeet waveforms tensor: {e}"))?;
+            let wav_len_tensor =
+                ort::value::Tensor::from_array(([1usize], vec![wav_len as i64]))
+                    .map_err(|e| anyhow::anyhow!("failed to build Parakeet waveforms_lens: {e}"))?;
+            let pre_outputs = preprocessor
+                .run(ort::inputs![
+                    "waveforms" => wav_tensor,
+                    "waveforms_lens" => wav_len_tensor
+                ])
+                .map_err(|e| anyhow::anyhow!("Parakeet preprocessor failed: {e}"))?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(String::new());
+            }
+            let (feat_shape, feat_slice) = pre_outputs
+                .get("features")
+                .ok_or_else(|| anyhow::anyhow!("Parakeet preprocessor missing `features` output"))?
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("failed to extract Parakeet features: {e}"))?;
+            let (_, feat_len_slice) = pre_outputs
+                .get("features_lens")
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Parakeet preprocessor missing `features_lens` output")
+                })?
+                .try_extract_tensor::<i64>()
+                .map_err(|e| anyhow::anyhow!("failed to extract Parakeet features_lens: {e}"))?;
+            let feat_dims: Vec<usize> = feat_shape.iter().map(|&d| d.max(0) as usize).collect();
+            let feat_vec = feat_slice.to_vec();
+            let feat_len = feat_len_slice.first().copied().unwrap_or(0);
+            drop(pre_outputs);
+
+            let feat_tensor = ort::value::Tensor::from_array((feat_dims, feat_vec))
+                .map_err(|e| anyhow::anyhow!("failed to build Parakeet audio_signal: {e}"))?;
+            let len_tensor = ort::value::Tensor::from_array(([1usize], vec![feat_len]))
+                .map_err(|e| anyhow::anyhow!("failed to build Parakeet length: {e}"))?;
+            let enc_started = std::time::Instant::now();
+            let enc_outputs = encoder
+                .run(ort::inputs![
+                    "audio_signal" => feat_tensor,
+                    "length" => len_tensor
+                ])
+                .map_err(|e| anyhow::anyhow!("Parakeet ONNX encoder failed: {e}"))?;
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Ok(String::new());
+            }
+            let (enc_shape, enc_slice) = enc_outputs
+                .get("outputs")
+                .ok_or_else(|| anyhow::anyhow!("Parakeet encoder missing `outputs`"))?
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("failed to extract Parakeet encoder outputs: {e}"))?;
+            let (_, enc_len_slice) = enc_outputs
+                .get("encoded_lengths")
+                .ok_or_else(|| anyhow::anyhow!("Parakeet encoder missing `encoded_lengths`"))?
+                .try_extract_tensor::<i64>()
+                .map_err(|e| anyhow::anyhow!("failed to extract Parakeet encoded_lengths: {e}"))?;
+            let hidden = enc_shape
+                .get(1)
+                .copied()
+                .map(|d| d.max(0) as usize)
+                .unwrap_or(*encoder_hidden_size);
+            let total_frames = enc_shape
+                .get(2)
+                .copied()
+                .map(|d| d.max(0) as usize)
+                .unwrap_or(0);
+            let enc_len = (enc_len_slice.first().copied().unwrap_or(0).max(0) as usize)
+                .min(total_frames);
+            // Layout from encoder is [1, hidden, total_frames]; keep it contiguous.
+            let enc_vec = enc_slice.to_vec();
+            drop(enc_outputs);
+            let encoder_ms = enc_started.elapsed().as_millis();
+
+            let dec_started = std::time::Instant::now();
+            let state_elems = (*decoder_layers) * (*decoder_hidden_size);
+            let state_shape = [*decoder_layers, 1usize, *decoder_hidden_size];
+            let mut state_1 = vec![0.0f32; state_elems];
+            let mut state_2 = vec![0.0f32; state_elems];
+            let mut frame_buf = vec![0.0f32; hidden];
+            let mut tokens: Vec<usize> = Vec::new();
+            let mut prev_token = *blank_idx;
+            let vocab_size = *blank_idx + 1;
+            let mut pos = 0usize;
+            let mut emitted = 0usize;
+
+            while pos < enc_len {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Ok(String::new());
+                }
+                for (h, dst) in frame_buf.iter_mut().enumerate() {
+                    *dst = enc_vec.get(h * total_frames + pos).copied().unwrap_or(0.0);
+                }
+                let enc_frame_tensor =
+                    ort::value::Tensor::from_array(([1usize, hidden, 1usize], frame_buf.clone()))
+                        .map_err(|e| {
+                            anyhow::anyhow!("failed to build Parakeet encoder_outputs: {e}")
+                        })?;
+                let targets_val: SessionInputValue = if *targets_are_i64 {
+                    SessionInputValue::from(
+                        ort::value::Tensor::from_array(([1usize, 1usize], vec![prev_token as i64]))
+                            .map_err(|e| anyhow::anyhow!("failed to build targets i64: {e}"))?,
+                    )
+                } else {
+                    SessionInputValue::from(
+                        ort::value::Tensor::from_array(([1usize, 1usize], vec![prev_token as i32]))
+                            .map_err(|e| anyhow::anyhow!("failed to build targets i32: {e}"))?,
+                    )
+                };
+                let target_len_val: SessionInputValue = if *target_len_is_i64 {
+                    SessionInputValue::from(
+                        ort::value::Tensor::from_array(([1usize], vec![1i64]))
+                            .map_err(|e| anyhow::anyhow!("failed to build target_length i64: {e}"))?,
+                    )
+                } else {
+                    SessionInputValue::from(
+                        ort::value::Tensor::from_array(([1usize], vec![1i32]))
+                            .map_err(|e| anyhow::anyhow!("failed to build target_length i32: {e}"))?,
+                    )
+                };
+                let s1_tensor = ort::value::Tensor::from_array((state_shape, state_1.clone()))
+                    .map_err(|e| anyhow::anyhow!("failed to build input_states_1: {e}"))?;
+                let s2_tensor = ort::value::Tensor::from_array((state_shape, state_2.clone()))
+                    .map_err(|e| anyhow::anyhow!("failed to build input_states_2: {e}"))?;
+
+                let dec_inputs: Vec<(String, SessionInputValue)> = vec![
+                    (
+                        "encoder_outputs".to_owned(),
+                        SessionInputValue::from(enc_frame_tensor),
+                    ),
+                    ("targets".to_owned(), targets_val),
+                    ("target_length".to_owned(), target_len_val),
+                    (
+                        "input_states_1".to_owned(),
+                        SessionInputValue::from(s1_tensor),
+                    ),
+                    (
+                        "input_states_2".to_owned(),
+                        SessionInputValue::from(s2_tensor),
+                    ),
+                ];
+                let dec_outputs = decoder_joint
+                    .run(dec_inputs)
+                    .map_err(|e| anyhow::anyhow!("Parakeet decoder_joint failed: {e}"))?;
+                let (_, logits) = dec_outputs
+                    .get("outputs")
+                    .ok_or_else(|| anyhow::anyhow!("Parakeet decoder_joint missing `outputs`"))?
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("failed to extract Parakeet logits: {e}"))?;
+
+                let token_logits = logits.get(..vocab_size).unwrap_or(logits);
+                let dur_logits = logits.get(vocab_size..).unwrap_or(&[]);
+                let best_token = token_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(*blank_idx);
+                let step = dur_logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+
+                if best_token != *blank_idx {
+                    if let Some(ns1) = dec_outputs.get("output_states_1")
+                        && let Ok((_, ns1_slice)) = ns1.try_extract_tensor::<f32>()
+                        && ns1_slice.len() == state_1.len()
+                    {
+                        state_1.copy_from_slice(ns1_slice);
+                    }
+                    if let Some(ns2) = dec_outputs.get("output_states_2")
+                        && let Ok((_, ns2_slice)) = ns2.try_extract_tensor::<f32>()
+                        && ns2_slice.len() == state_2.len()
+                    {
+                        state_2.copy_from_slice(ns2_slice);
+                    }
+                    tokens.push(best_token);
+                    prev_token = best_token;
+                    emitted += 1;
+                }
+
+                if step > 0 || best_token == *blank_idx || emitted >= *max_tokens_per_step {
+                    pos += if step > 0 { step } else { 1 };
+                    emitted = 0;
+                }
+            }
+
+            let text = detokenize_parakeet(&tokens, vocab, *blank_idx);
+            tracing::debug!(
+                audio_ms = wav_len / 16,
+                enc_frames = enc_len,
+                tokens = tokens.len(),
+                encoder_ms,
+                decoder_ms = dec_started.elapsed().as_millis(),
+                total_ms = total_started.elapsed().as_millis(),
+                "Parakeet TDT ONNX transcription complete"
+            );
+            return Ok(text);
+        }
+
+        let tokenizer = self
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("STT tokenizer not initialized"))?;
 
         let mut prompt_tokens = Vec::with_capacity(
             self.prompt_tokens.len() + if self.language_token.is_some() { 4 } else { 2 },
@@ -2466,7 +2984,7 @@ impl WhisperStt {
                         &[0.0],
                         None,
                         0,
-                        &self.tokenizer,
+                        tokenizer,
                         cancel,
                     )?;
                     tracing::debug!(
@@ -2527,7 +3045,7 @@ impl WhisperStt {
                         &FALLBACK_TEMPERATURES,
                         no_speech_token,
                         sot_index,
-                        &self.tokenizer,
+                        tokenizer,
                         cancel,
                     )?;
 
@@ -2547,10 +3065,12 @@ impl WhisperStt {
                     outcome.tokens
                 }
             }
+            WhisperBackend::ParakeetTdt { .. } => {
+                return Ok(String::new());
+            }
         };
 
-        let decoded = self
-            .tokenizer
+        let decoded = tokenizer
             .decode(&generated, true)
             .map_err(|e| anyhow::anyhow!("Whisper decode failed: {e}"))?;
         Ok(clean_transcript(&decoded))

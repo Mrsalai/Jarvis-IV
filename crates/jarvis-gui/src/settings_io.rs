@@ -712,6 +712,13 @@ impl ModelHealth {
         let oww_cls = non_empty_file(&paths.primary_wake_onnx);
         let vad_ok = non_empty_file(&paths.vad_onnx);
         let onnx_dir = paths.whisper_dir.join("onnx");
+        let (parakeet_pre, parakeet_enc, parakeet_dec) =
+            jarvis_voice::stt::resolve_parakeet_onnx_paths(&onnx_dir);
+        let parakeet_ok = non_empty_file(&paths.whisper_dir.join("config.json"))
+            && non_empty_file(&paths.whisper_dir.join("vocab.txt"))
+            && parakeet_pre.is_some()
+            && parakeet_enc.is_some()
+            && parakeet_dec.is_some();
         let (whisper_enc, whisper_dec, whisper_past) =
             jarvis_voice::stt::resolve_whisper_onnx_paths(&onnx_dir);
         let whisper_has_onnx = whisper_enc.is_some() && whisper_dec.is_some();
@@ -722,9 +729,10 @@ impl ModelHealth {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.contains("merged"));
-        let whisper_ok = non_empty_file(&paths.whisper_dir.join("config.json"))
-            && non_empty_file(&paths.whisper_dir.join("tokenizer.json"))
-            && (whisper_has_onnx || whisper_has_safetensors);
+        let whisper_ok = parakeet_ok
+            || (non_empty_file(&paths.whisper_dir.join("config.json"))
+                && non_empty_file(&paths.whisper_dir.join("tokenizer.json"))
+                && (whisper_has_onnx || whisper_has_safetensors));
         let piper_ok = non_empty_file(&paths.piper_onnx) && non_empty_file(&paths.piper_config);
         let kokoro_ok = non_empty_file(&paths.kokoro_onnx)
             && non_empty_file(&paths.kokoro_tokenizer)
@@ -741,7 +749,9 @@ impl ModelHealth {
             .unwrap_or_default();
 
         let whisper_detail = if whisper_ok {
-            if whisper_has_onnx && whisper_has_kv_cache {
+            if parakeet_ok {
+                format!("{} (Parakeet TDT ONNX)", paths.whisper_dir.display())
+            } else if whisper_has_onnx && whisper_has_kv_cache {
                 format!("{} (ONNX + KV-cache)", paths.whisper_dir.display())
             } else if whisper_has_onnx {
                 format!("{} (ONNX)", paths.whisper_dir.display())
@@ -750,7 +760,7 @@ impl ModelHealth {
             }
         } else {
             format!(
-                "Missing config/tokenizer/ONNX weights in {}",
+                "Missing config/vocab/ONNX weights in {}",
                 paths.whisper_dir.display()
             )
         };
@@ -914,8 +924,8 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
             .or_insert(active_key);
     }
     cfg.voice = file.jarvis_voice;
-    if cfg.voice.stt.repo_id != "Immortalizer/moonshine-streaming-medium-onnx" {
-        cfg.voice.stt.repo_id = "Immortalizer/moonshine-streaming-medium-onnx".to_owned();
+    if cfg.voice.stt.repo_id != "istupakov/parakeet-tdt-0.6b-v2-onnx" {
+        cfg.voice.stt.repo_id = "istupakov/parakeet-tdt-0.6b-v2-onnx".to_owned();
     }
     if matches!(
         cfg.voice.tts.voice.as_str(),

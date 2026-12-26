@@ -141,6 +141,7 @@ pub fn whisper_onnx_repo(repo_id: &str) -> Option<String> {
         || trimmed.starts_with("Workmind/moonshine-")
         || trimmed.starts_with("Immortalizer/moonshine-")
         || trimmed.starts_with("onnx-community/moonshine-")
+        || trimmed.starts_with("istupakov/parakeet-")
     {
         return Some(trimmed.to_owned());
     }
@@ -159,12 +160,14 @@ pub fn build_download_specs(
     let kokoro_dir = models_dir.join("kokoro");
     let repo = settings.stt.repo_id.trim();
     let whisper_repo = if repo.is_empty() {
-        "Immortalizer/moonshine-streaming-medium-onnx"
+        "istupakov/parakeet-tdt-0.6b-v2-onnx"
     } else {
         repo
     };
     let whisper_dir = models_dir.join("whisper").join(whisper_slug(whisper_repo));
-    let stt_name = if whisper_repo.to_ascii_lowercase().contains("moonshine") {
+    let stt_name = if whisper_repo.to_ascii_lowercase().contains("parakeet") {
+        "Parakeet TDT"
+    } else if whisper_repo.to_ascii_lowercase().contains("moonshine") {
         "Moonshine"
     } else {
         "Whisper"
@@ -203,7 +206,39 @@ pub fn build_download_specs(
         },
     ];
 
-    if whisper_repo == "Immortalizer/moonshine-streaming-medium-onnx" {
+    if whisper_repo == "istupakov/parakeet-tdt-0.6b-v2-onnx" {
+        let onnx_dir = whisper_dir.join("onnx");
+        specs.push(ModelSpec {
+            label: "Parakeet TDT Config".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json".to_owned(),
+            dest: whisper_dir.join("config.json"),
+        });
+        specs.push(ModelSpec {
+            label: "Parakeet TDT Vocab".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/vocab.txt".to_owned(),
+            dest: whisper_dir.join("vocab.txt"),
+        });
+        specs.push(ModelSpec {
+            label: "Parakeet TDT Preprocessor (nemo128.onnx)".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/nemo128.onnx".to_owned(),
+            dest: onnx_dir.join("nemo128.onnx"),
+        });
+        specs.push(ModelSpec {
+            label: "Parakeet TDT ONNX Encoder (INT8)".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.int8.onnx".to_owned(),
+            dest: onnx_dir.join("encoder-model.int8.onnx"),
+        });
+        specs.push(ModelSpec {
+            label: "Parakeet TDT ONNX Decoder/Joint (INT8)".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.int8.onnx".to_owned(),
+            dest: onnx_dir.join("decoder_joint-model.int8.onnx"),
+        });
+    } else if whisper_repo == "Immortalizer/moonshine-streaming-medium-onnx" {
         let onnx_dir = whisper_dir.join("onnx");
         specs.push(ModelSpec {
             label: "Moonshine Config".to_owned(),

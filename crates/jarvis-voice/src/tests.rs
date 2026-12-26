@@ -274,16 +274,17 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     let settings = JarvisVoiceSettings::default();
     let without_kokoro = build_download_specs(&dir, &settings, false);
     let with_kokoro = build_download_specs(&dir, &settings, true);
-    assert_eq!(without_kokoro.len(), 11);
-    assert_eq!(with_kokoro.len(), 15);
+    assert_eq!(without_kokoro.len(), 12);
+    assert_eq!(with_kokoro.len(), 16);
 
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("melspectrogram.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("embedding_model.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("hey_jarvis_v0.1.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("djar_vis.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("silero_vad.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("encoder_model_quantized.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_model_merged_quantized.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("nemo128.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("encoder-model.int8.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_joint-model.int8.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx.json")));
     assert!(with_kokoro.iter().any(|s| s.dest.ends_with("model_quantized.onnx")));
@@ -308,7 +309,7 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     let _ = std::fs::write(&mel_path, b"");
 
     let missing = missing_download_specs(&dir, &settings, false);
-    assert_eq!(missing.len(), 10);
+    assert_eq!(missing.len(), 11);
     assert!(!missing.iter().any(|s| s.dest == vad_path));
     assert!(missing.iter().any(|s| s.dest == mel_path));
 
@@ -363,12 +364,13 @@ fn select_compute_devices_keeps_quantized_models_on_cpu() {
     use crate::ort_env::ExecutionDevice;
 
     let q_path = std::path::Path::new("encoder_model_quantized.onnx");
+    let dot_q_path = std::path::Path::new("encoder-model.int8.onnx");
     let int8_path = std::path::Path::new("decoder_model_int8.onnx");
     let uint8_path = std::path::Path::new("encoder_model_uint8.onnx");
     let fp32_enc = std::path::Path::new("encoder_model.onnx");
     let fp32_dec = std::path::Path::new("decoder_model.onnx");
 
-    for quantized in [q_path, int8_path, uint8_path] {
+    for quantized in [q_path, dot_q_path, int8_path, uint8_path] {
         assert_eq!(
             stt::select_compute_devices(&[quantized]),
             vec![ExecutionDevice::Cpu]
@@ -903,6 +905,72 @@ fn model_paths_resolve_returns_configured_dir_when_none_exist() {
         "expected configured whisper dir when missing, got {}",
         paths.whisper_dir.display()
     );
+}
+
+#[test]
+fn parakeet_tdt_repo_mapping_and_download_specs() {
+    assert_eq!(
+        whisper_onnx_repo("istupakov/parakeet-tdt-0.6b-v2-onnx").as_deref(),
+        Some("istupakov/parakeet-tdt-0.6b-v2-onnx")
+    );
+    let settings = JarvisVoiceSettings::default();
+    assert_eq!(settings.stt.repo_id, "istupakov/parakeet-tdt-0.6b-v2-onnx");
+
+    let specs = build_download_specs(std::path::Path::new("models"), &settings, false);
+    let stt_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.group == "Speech Recognition (STT)")
+        .collect();
+    assert_eq!(stt_specs.len(), 5);
+    assert!(stt_specs.iter().all(|s| s.label.starts_with("Parakeet TDT")));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/config.json"
+            && s.dest.ends_with("config.json")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/vocab.txt"
+            && s.dest.ends_with("vocab.txt")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/nemo128.onnx"
+            && s.dest.ends_with("nemo128.onnx")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/encoder-model.int8.onnx"
+            && s.dest.ends_with("encoder-model.int8.onnx")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/main/decoder_joint-model.int8.onnx"
+            && s.dest.ends_with("decoder_joint-model.int8.onnx")
+    }));
+}
+
+#[test]
+fn parakeet_vocab_detokenize_and_resolve_paths() {
+    use crate::stt::{detokenize_parakeet, parse_parakeet_vocab, resolve_parakeet_onnx_paths};
+
+    let sample = "<unk> 0\n\u{2581}Hello 1\n, 2\n\u{2581}Jarvis 3\n. 4\n<blk> 5\n";
+    let parsed = parse_parakeet_vocab(sample);
+    assert!(parsed.is_ok());
+    if let Ok((vocab, blank_idx)) = parsed {
+        assert_eq!(blank_idx, 5);
+        let text = detokenize_parakeet(&[5, 1, 2, 0, 3, 4, 5], &vocab, blank_idx);
+        assert_eq!(text, "Hello, Jarvis.");
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("jarvis-parakeet-paths-{nanos}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("nemo128.onnx"), b"a");
+    let _ = std::fs::write(dir.join("encoder-model.int8.onnx"), b"b");
+    let _ = std::fs::write(dir.join("decoder_joint-model.int8.onnx"), b"c");
+    let (pre, enc, dec) = resolve_parakeet_onnx_paths(&dir);
+    assert!(pre.is_some());
+    assert!(enc.is_some());
+    assert!(dec.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

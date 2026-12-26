@@ -860,8 +860,8 @@ fn draw_matrix(
         }
     }
 
-    // Layer 5: Front-hemisphere synaptic web + scan wave flare + traveling neural data pulses.
-    for &(i, j, hash) in &topo.outer_edges {
+    // Layer 5: Front-hemisphere synaptic web + scan wave flare.
+    for &(i, j, _hash) in &topo.outer_edges {
         let (Some(a), Some(b)) = (projected_outer.get(i), projected_outer.get(j)) else {
             continue;
         };
@@ -884,30 +884,6 @@ fn draw_matrix(
                     .with_color(with_alpha(col, edge_alpha, alpha))
                     .with_width(width),
             );
-
-            // Traveling bright synaptic pulse packet along active edges.
-            let pulse_gate = if is_full { 0.35 + activity * 0.55 } else { 0.45 };
-            if hash < pulse_gate {
-                let t_pkt = (pulse_phase * (0.65 + hash * 0.9) + hash * 7.13).fract();
-                let tail_t = (t_pkt - 0.16).max(0.0);
-                let head = lerp_pos(a.pos, b.pos, t_pkt);
-                let tail = lerp_pos(a.pos, b.pos, tail_t);
-                let fade = (t_pkt * PI).sin().clamp(0.0, 1.0);
-                frame.stroke(
-                    &Path::line(tail, head),
-                    Stroke::default()
-                        .with_color(with_alpha(
-                            pal.hot_core,
-                            fade * (165.0 + activity * 80.0),
-                            alpha,
-                        ))
-                        .with_width(if is_full { 1.8 } else { 1.2 }),
-                );
-                frame.fill(
-                    &Path::circle(head, if is_full { 1.8 } else { 1.2 }),
-                    with_alpha(pal.hot_core, fade * 235.0, alpha),
-                );
-            }
         }
     }
 

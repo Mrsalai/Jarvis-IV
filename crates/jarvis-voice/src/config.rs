@@ -180,7 +180,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
-            repo_id: "Immortalizer/moonshine-streaming-medium-onnx".to_owned(),
+            repo_id: "istupakov/parakeet-tdt-0.6b-v2-onnx".to_owned(),
             language: "en".to_owned(),
             low_latency: false,
             custom_vocabulary: Vec::new(),
@@ -255,13 +255,13 @@ impl ModelPaths {
             {
                 dir.clone()
             } else {
-                let moonshine = root
+                let parakeet = root
                     .join("whisper")
-                    .join("Immortalizer__moonshine-streaming-medium-onnx");
-                if moonshine.is_dir() {
-                    moonshine
+                    .join("istupakov__parakeet-tdt-0.6b-v2-onnx");
+                if parakeet.is_dir() {
+                    parakeet
                 } else {
-                    preferred.unwrap_or(moonshine)
+                    preferred.unwrap_or(parakeet)
                 }
             }
         };

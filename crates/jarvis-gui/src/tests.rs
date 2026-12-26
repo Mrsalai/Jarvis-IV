@@ -1074,12 +1074,12 @@ fn load_gui_config_recovers_from_bak_and_preserves_corrupt_file() {
 }
 
 #[test]
-fn moonshine_model_label_round_trip() {
+fn parakeet_model_label_round_trip() {
     use crate::wizard::{parse_whisper_model, whisper_model_label};
 
-    let repo = "Immortalizer/moonshine-streaming-medium-onnx";
+    let repo = "istupakov/parakeet-tdt-0.6b-v2-onnx";
     let label = whisper_model_label(repo);
-    assert_eq!(label, "Moonshine v2 Medium (ONNX — 367 MB)");
+    assert_eq!(label, "NVIDIA Parakeet TDT 0.6B v2 (ONNX — 646 MB)");
     assert_eq!(parse_whisper_model(label), repo);
 }
 

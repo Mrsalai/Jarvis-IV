@@ -166,8 +166,11 @@ pub(crate) fn is_quantized_int8_model(path: &Path) -> bool {
         .is_some_and(|name| {
             let lower = name.to_ascii_lowercase();
             lower.ends_with("_quantized.onnx")
+                || lower.ends_with(".quantized.onnx")
                 || lower.ends_with("_int8.onnx")
+                || lower.ends_with(".int8.onnx")
                 || lower.ends_with("_uint8.onnx")
+                || lower.ends_with(".uint8.onnx")
         })
 }
 
