@@ -351,6 +351,7 @@ pub enum Message {
     LlmBaseUrlChanged(String),
     ToggleShowApiKey,
     ConnectLlmProvider,
+    ReasoningStrengthSelected(crate::settings_io::ReasoningStrength),
     ConfirmCloudUploadsToggled(bool),
     ApplySafetyPreset(crate::settings_io::SafetyPreset),
     ConfirmCloudPrompt { allow: bool, remember_session: bool },
@@ -1198,6 +1199,16 @@ impl JarvisGuiApp {
             }
             Message::ToggleShowApiKey => {
                 self.show_api_key = !self.show_api_key;
+            }
+            Message::ReasoningStrengthSelected(strength) => {
+                self.config.llm.reasoning_strength = strength;
+                if let Some(agent) = &self.agent_bridge {
+                    agent.send(AgentCommand::UpdateReasoningStrength(strength));
+                }
+                if let Err(err) = save_gui_config(&self.home, &self.config) {
+                    self.push_log(&err);
+                    self.status_banner = Some((false, err));
+                }
             }
             Message::ConnectLlmProvider => {
                 let previous_llm = self.config.llm.clone();
@@ -3181,6 +3192,27 @@ impl JarvisGuiApp {
                 .width(Length::Fill),
             );
         }
+
+        let mut reasoning_buttons = row![].spacing(6).align_y(Alignment::Center);
+        for &strength in crate::settings_io::ReasoningStrength::ALL {
+            let active = self.config.llm.reasoning_strength == strength;
+            reasoning_buttons = reasoning_buttons.push(
+                button(text(strength.label()).size(12))
+                    .on_press(Message::ReasoningStrengthSelected(strength))
+                    .padding([6, 12])
+                    .style(if active { primary_button } else { ghost_button }),
+            );
+        }
+        card = card.push(
+            column![
+                text("Reasoning Strength").size(12).color(TEXT_MUTED),
+                reasoning_buttons,
+                text("Lower strength (Off / Minimal / Low) makes voice & desktop actions much faster on reasoning models.")
+                    .size(11)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(6),
+        );
 
         card = card.push(self.view_safety_presets());
         card = card.push(

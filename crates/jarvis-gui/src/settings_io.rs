@@ -470,6 +470,64 @@ pub fn describe_cloud_tool_call(
     }
 }
 
+/// Portable reasoning-effort preference sent to models that support thinking/reasoning controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningStrength {
+    /// Defer to the provider/model default.
+    #[default]
+    Auto,
+    /// Disable reasoning/thinking tokens for lowest latency.
+    Off,
+    /// Minimal reasoning effort.
+    Minimal,
+    /// Low reasoning effort.
+    Low,
+    /// Medium reasoning effort.
+    Medium,
+    /// High reasoning effort.
+    High,
+}
+
+impl ReasoningStrength {
+    /// Ordered list of all reasoning strength options shown in the UI.
+    pub const ALL: &[Self] = &[
+        Self::Auto,
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+    ];
+
+    /// Short display label for buttons and dropdowns.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    /// Converts this preference into `rig_core`'s portable [`rig_core::completion::Reasoning`] option.
+    pub fn to_rig_reasoning(self) -> Option<rig_core::completion::Reasoning> {
+        use rig_core::completion::Reasoning;
+        use rig_core::completion::options::Effort;
+
+        match self {
+            Self::Auto => None,
+            Self::Off => Some(Reasoning::Off),
+            Self::Minimal => Some(Reasoning::Effort(Effort::Minimal)),
+            Self::Low => Some(Reasoning::Effort(Effort::Low)),
+            Self::Medium => Some(Reasoning::Effort(Effort::Medium)),
+            Self::High => Some(Reasoning::Effort(Effort::High)),
+        }
+    }
+}
+
 /// Optional `[llm]` section storing provider connection settings in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -486,6 +544,9 @@ pub struct LlmProviderConfig {
     /// to a cloud LLM.
     #[serde(default = "default_true")]
     pub confirm_cloud_uploads: bool,
+    /// Reasoning effort sent to models that support thinking/reasoning controls.
+    #[serde(default)]
+    pub reasoning_strength: ReasoningStrength,
     /// API keys saved per normalized provider id after a successful connection.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_api_keys: BTreeMap<String, String>,
@@ -499,6 +560,7 @@ impl Default for LlmProviderConfig {
             api_key: String::new(),
             base_url: String::new(),
             confirm_cloud_uploads: true,
+            reasoning_strength: ReasoningStrength::Auto,
             provider_api_keys: BTreeMap::new(),
         }
     }

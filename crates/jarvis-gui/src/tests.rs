@@ -1258,3 +1258,87 @@ fn turn1_screenshot_detection_and_direct_image_pruning() {
     assert_eq!(history.get(1).map(|m| count_direct_images(m)), Some(1));
     assert_eq!(history.get(2).map(|m| count_direct_images(m)), Some(1));
 }
+
+#[test]
+fn reasoning_strength_mapping_and_serde_round_trip() {
+    use crate::settings_io::{LlmProviderConfig, ReasoningStrength};
+    use rig_core::completion::Reasoning;
+    use rig_core::completion::options::Effort;
+
+    assert_eq!(ReasoningStrength::Auto.to_rig_reasoning(), None);
+    assert_eq!(
+        ReasoningStrength::Off.to_rig_reasoning(),
+        Some(Reasoning::Off)
+    );
+    assert_eq!(
+        ReasoningStrength::Minimal.to_rig_reasoning(),
+        Some(Reasoning::Effort(Effort::Minimal))
+    );
+    assert_eq!(
+        ReasoningStrength::Low.to_rig_reasoning(),
+        Some(Reasoning::Effort(Effort::Low))
+    );
+    assert_eq!(
+        ReasoningStrength::Medium.to_rig_reasoning(),
+        Some(Reasoning::Effort(Effort::Medium))
+    );
+    assert_eq!(
+        ReasoningStrength::High.to_rig_reasoning(),
+        Some(Reasoning::Effort(Effort::High))
+    );
+
+    let cfg: LlmProviderConfig = toml::from_str("").unwrap_or_default();
+    assert_eq!(cfg.reasoning_strength, ReasoningStrength::Auto);
+
+    let cfg_low = LlmProviderConfig {
+        reasoning_strength: ReasoningStrength::Low,
+        ..LlmProviderConfig::default()
+    };
+    let serialized = toml::to_string(&cfg_low).unwrap_or_default();
+    assert!(serialized.contains("reasoning_strength = \"low\""));
+    let parsed: LlmProviderConfig = toml::from_str(&serialized).unwrap_or_default();
+    assert_eq!(parsed.reasoning_strength, ReasoningStrength::Low);
+}
+
+#[test]
+fn trim_old_chat_history_cuts_on_plain_user_boundary() {
+    use crate::agent_bridge::{prune_old_screenshots, trim_old_chat_history};
+    use rig_core::completion::Message;
+    use rig_core::message::{CallId, ImageMediaType, ToolName, ToolResult, ToolResultContent, UserContent};
+    use std::sync::Arc;
+
+    let Ok(tool_name) = ToolName::new("capture_screen") else {
+        return;
+    };
+    let make_tool_result = |idx: u32| -> Arc<Message> {
+        let tr = ToolResult {
+            call: CallId::from_wire(format!("c-{idx}")),
+            name: tool_name.clone(),
+            content: vec![ToolResultContent::image_base64(
+                format!("b64-{idx}"),
+                Some(ImageMediaType::JPEG),
+                None,
+            )],
+            is_error: false,
+        };
+        Arc::new(Message::User {
+            content: vec![UserContent::ToolResult(tr)],
+        })
+    };
+
+    let mut history = vec![
+        Arc::new(Message::user("old prompt 1")),
+        make_tool_result(1),
+        Arc::new(Message::user("old prompt 2")),
+        make_tool_result(2),
+        Arc::new(Message::user("keep prompt 3")),
+        make_tool_result(3),
+    ];
+
+    let trimmed = trim_old_chat_history(&mut history, 3);
+    assert_eq!(trimmed, 4);
+    assert_eq!(history.len(), 2);
+
+    let mut img_hist = vec![make_tool_result(1), make_tool_result(2), make_tool_result(3)];
+    assert_eq!(prune_old_screenshots(&mut img_hist, 1), 2);
+}

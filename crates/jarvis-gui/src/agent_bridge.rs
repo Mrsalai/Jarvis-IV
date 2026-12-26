@@ -28,8 +28,8 @@ use rig_memory::MemoryStore;
 use crate::agy_backend::{AgyBackend, resolve_agy_executable};
 use crate::memory::SharedMemory;
 use crate::settings_io::{
-    JarvisGuiConfig, LlmProviderConfig, MemoryConfig, PortableHome, auto_detect_model,
-    load_gui_config, load_skills_prompt, provider_preset,
+    JarvisGuiConfig, LlmProviderConfig, MemoryConfig, PortableHome, ReasoningStrength,
+    auto_detect_model, load_gui_config, load_skills_prompt, provider_preset,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,6 +73,8 @@ pub enum AgentCommand {
     SetEmergencyStop(bool),
     /// Apply LLM provider connection settings live without restarting.
     ConfigureProvider(LlmProviderConfig),
+    /// Update reasoning strength live without restarting or reconnecting.
+    UpdateReasoningStrength(ReasoningStrength),
     /// Update safety policy settings live without restarting.
     UpdatePolicy(JarvisPolicySettings),
     /// Update cloud-upload confirmation flag live without restarting `AgyBackend`.
@@ -190,13 +192,6 @@ struct BridgeState {
 }
 
 #[derive(Resource, Default)]
-struct CachedMemoryContext {
-    query: String,
-    generation: u64,
-    prompt_block: String,
-}
-
-#[derive(Resource, Default)]
 struct CloudBoundaryState {
     is_cloud: bool,
     confirm_cloud_uploads: bool,
@@ -208,6 +203,9 @@ struct PersonaPromptConfig {
     settings: JarvisPersonaSettings,
     voice_mode: VoiceMode,
 }
+
+#[derive(Resource, Default, Clone, Copy)]
+struct ReasoningStrengthResource(ReasoningStrength);
 
 #[derive(Resource)]
 struct PolicyConfig(JarvisPolicySettings);
@@ -355,6 +353,42 @@ pub fn prompt_benefits_from_turn1_screenshot(text: &str) -> bool {
     CUES.iter().any(|cue| lower.contains(cue))
 }
 
+/// Trims oldest entries from `history` down to roughly `max_messages`, always cutting on a
+/// plain `Message::User` boundary (without `ToolResult`) so tool-call/result pairs stay intact.
+pub fn trim_old_chat_history(
+    history: &mut Vec<Arc<rig_core::completion::Message>>,
+    max_messages: usize,
+) -> usize {
+    use rig_core::completion::Message;
+    use rig_core::message::UserContent;
+
+    if max_messages == 0 || history.len() <= max_messages {
+        return 0;
+    }
+    let start = history.len().saturating_sub(max_messages);
+    let cut = history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find_map(|(idx, msg)| match msg.as_ref() {
+            Message::User { content }
+                if !content
+                    .iter()
+                    .any(|item| matches!(item, UserContent::ToolResult(_))) =>
+            {
+                Some(idx)
+            }
+            _ => None,
+        });
+    if let Some(idx) = cut
+        && idx > 0
+    {
+        history.drain(..idx);
+        return idx;
+    }
+    0
+}
+
 /// Replaces older image entries (both tool-result screenshots and direct user image attachments)
 /// in `history` with a compact text placeholder, keeping only the newest `max_keep` images to
 /// reduce token usage and latency.
@@ -457,13 +491,13 @@ fn run_agent_loop(
             evt_tx: evt_tx.clone(),
         })
         .init_resource::<BridgeState>()
-        .init_resource::<CachedMemoryContext>()
         .init_resource::<CloudBoundaryState>()
         .insert_resource(PersonaPromptConfig {
             settings: cfg.persona.clone(),
             voice_mode: VoiceMode(true),
         })
         .insert_resource(PolicyConfig(cfg.policy.clone()))
+        .insert_resource(ReasoningStrengthResource(cfg.llm.reasoning_strength))
         .insert_resource(SkillsPrompt(skills_prompt))
         .insert_resource(SharedMemoryResource(shared_memory.clone()))
         .insert_resource(MemoryConfigResource(cfg.memory.clone()))
@@ -649,6 +683,9 @@ fn apply_llm_config(
     agy_backend: &mut Option<AgyBackend>,
     persona_prompt: &str,
 ) {
+    if let Some(mut res) = world.get_resource_mut::<ReasoningStrengthResource>() {
+        res.0 = llm.reasoning_strength;
+    }
     let target_model = llm
         .effective_model_ref()
         .or_else(|| fallback_default.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
@@ -798,9 +835,22 @@ fn apply_llm_config(
                     kind: ChoiceKind::ByUser,
                 });
             }
+            let model_changed = world
+                .get_resource::<BridgeState>()
+                .and_then(|s| s.last_model.as_deref())
+                .is_some_and(|prev| prev != reference);
             if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
                 state.last_model = Some(reference.clone());
                 state.active_backend = ActiveBackend::Rig;
+            }
+            if !is_startup && model_changed {
+                if let Some(mut conv) = world.get_mut::<Conversation>(agent) {
+                    *conv = Conversation::default();
+                }
+                if let Some(mut q) = world.get_resource_mut::<LatestUserQuery>() {
+                    q.0.clear();
+                }
+                desktop_control::reset_screenshot_cache();
             }
             if let Some(mut boundary) = world.get_resource_mut::<CloudBoundaryState>() {
                 boundary.is_cloud = llm.boundary(Some(&reference))
@@ -945,6 +995,23 @@ fn handle_command(
                     let desktop_cfg = world
                         .get_resource::<DesktopConfigResource>()
                         .and_then(|r| r.0.read().ok().map(|g| g.clone()));
+                    // Append dynamic per-turn context (active window & relevant memories) to the
+                    // outgoing user message so the system prompt prefix stays static for KV caching.
+                    let mut user_text = text.clone();
+                    let ctx = desktop_control::desktop_context_summary(10);
+                    if !ctx.is_empty() {
+                        user_text.push_str("\n\n");
+                        user_text.push_str(&ctx);
+                    }
+                    if mem_cfg.enabled
+                        && let Some(mem_res) = world.get_resource::<SharedMemoryResource>()
+                    {
+                        let mem_block = mem_res.0.format_prompt_context(&text, 1200);
+                        if !mem_block.is_empty() {
+                            user_text.push_str("\n\n");
+                            user_text.push_str(&mem_block);
+                        }
+                    }
                     let attach_screen = !confirm_cloud
                         && !emergency_stop.is_active()
                         && prompt_benefits_from_turn1_screenshot(&text)
@@ -961,12 +1028,10 @@ fn handle_command(
                         use rig_ecs::inbox::{Attachment, MessagePart};
 
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-                        let mut incoming = Incoming::new(
-                            format!(
-                                "{text}\n[Current primary screen attached ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); read coordinates from the top/left ruler and use full-screen coordinates.]"
-                            ),
-                            DeliveryMode::Steer,
-                        );
+                        user_text.push_str(&format!(
+                            "\n[Current primary screen attached ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); read coordinates from the top/left ruler and use full-screen coordinates.]"
+                        ));
+                        let mut incoming = Incoming::new(user_text, DeliveryMode::Steer);
                         incoming.parts.push(MessagePart::Attachment(Attachment {
                             label: format!("screen_{screen_w}x{screen_h}.jpg"),
                             content: UserContent::image_base64(
@@ -977,7 +1042,7 @@ fn handle_command(
                         }));
                         world.spawn((incoming, ForAgent(agent)));
                     } else {
-                        world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+                        world.spawn((Incoming::new(user_text, DeliveryMode::Steer), ForAgent(agent)));
                     }
                 }
                 ActiveBackend::Disconnected => {
@@ -1052,6 +1117,12 @@ fn handle_command(
                 agy_backend,
                 persona_prompt,
             );
+            true
+        }
+        AgentCommand::UpdateReasoningStrength(strength) => {
+            if let Some(mut res) = world.get_resource_mut::<ReasoningStrengthResource>() {
+                res.0 = strength;
+            }
             true
         }
         AgentCommand::UpdatePolicy(policy) => {
@@ -1213,14 +1284,14 @@ fn apply_jarvis_persona(
     mut calls: Query<&mut ModelRequest, (Added<Admitted>, Or<(With<TurnCall>, With<SideCall>)>)>,
     persona: Res<PersonaPromptConfig>,
     skills: Res<SkillsPrompt>,
-    memory: Res<SharedMemoryResource>,
     mem_cfg: Res<MemoryConfigResource>,
-    latest_query: Res<LatestUserQuery>,
-    mut cached_mem: ResMut<CachedMemoryContext>,
+    reasoning: Res<ReasoningStrengthResource>,
+    state: Res<BridgeState>,
 ) {
     if calls.is_empty() {
         return;
     }
+    // Keep the system prompt 100% static across turns so provider KV prompt caching hits.
     let base = select_prompt(&persona.settings, persona.voice_mode);
     let mut parts = vec![base.to_owned()];
     if mem_cfg.0.enabled && mem_cfg.0.auto_learn {
@@ -1232,31 +1303,30 @@ fn apply_jarvis_persona(
     if !skills.0.is_empty() {
         parts.push(skills.0.clone());
     }
-    if mem_cfg.0.enabled {
-        let generation = memory.0.generation();
-        if cached_mem.generation != generation || cached_mem.query != latest_query.0 {
-            cached_mem.prompt_block = memory.0.format_prompt_context(&latest_query.0, 1600);
-            cached_mem.query = latest_query.0.clone();
-            cached_mem.generation = generation;
-        }
-        if !cached_mem.prompt_block.is_empty() {
-            parts.push(cached_mem.prompt_block.clone());
-        }
-    }
-    let ctx = desktop_control::desktop_context_summary(10);
-    if !ctx.is_empty() {
-        parts.push(ctx);
-    }
     let combined = parts.join("\n\n");
+    let use_short_cache = state
+        .last_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("anthropic/") || m.starts_with("openrouter/"));
+    let desired_reasoning = reasoning.0.to_rig_reasoning();
     for mut call in &mut calls {
         if let Some(prompt) = &mut call.prompt
             && prompt.role.is_empty()
         {
             prompt.role = combined.clone();
         }
-        let has_old_images = call.request.chat_history.len() > 2;
-        if has_old_images {
-            let _ = prune_old_screenshots(&mut call.request_mut().chat_history, 2);
+        if call.request.options.reasoning != desired_reasoning {
+            call.request_mut().options.reasoning = desired_reasoning;
+        }
+        if use_short_cache && call.request.options.cache.is_none() {
+            call.request_mut().options.cache =
+                Some(rig_core::completion::options::CacheRetention::Short);
+        }
+        if call.request.chat_history.len() > 20 {
+            let _ = trim_old_chat_history(&mut call.request_mut().chat_history, 20);
+        }
+        if call.request.chat_history.len() > 1 {
+            let _ = prune_old_screenshots(&mut call.request_mut().chat_history, 1);
         }
     }
 }

@@ -32,8 +32,8 @@ pub use floating_hud::{
 };
 pub use settings_io::{
     HudConfig, JarvisGuiConfig, LLM_PROVIDERS, LlmProviderConfig, ModelCheck, ModelHealth,
-    PortableHome, ProviderPreset, auto_detect_model, default_home, is_jarvis_configured,
-    load_gui_config, load_skills_prompt, provider_preset, save_gui_config,
+    PortableHome, ProviderPreset, ReasoningStrength, auto_detect_model, default_home,
+    is_jarvis_configured, load_gui_config, load_skills_prompt, provider_preset, save_gui_config,
 };
 pub use tray::{TrayEvent, TrayHandle};
 pub use wake_reply::{ACTION_ACKNOWLEDGEMENTS, WAKE_ACKNOWLEDGEMENTS, WakeGreeter};
