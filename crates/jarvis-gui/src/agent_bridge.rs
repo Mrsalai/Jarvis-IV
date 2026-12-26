@@ -412,8 +412,15 @@ fn run_agent_loop(
         "Embedded J.A.R.V.I.S. agent online with {tool_count} Windows PC-control tools."
     )));
 
+    let mut fast_poll_ticks: u8 = 0;
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(
+                cmd,
+                AgentCommand::SendMessage { .. } | AgentCommand::AnswerAsk(_)
+            ) {
+                fast_poll_ticks = 4;
+            }
             if !handle_command(
                 cmd,
                 app.world_mut(),
@@ -443,16 +450,22 @@ fn run_agent_loop(
             .world()
             .get_resource::<BridgeState>()
             .is_some_and(|s| s.was_active);
-        // Poll active turns/tool futures at ~100 Hz so finished desktop tool work wakes
-        // the next model/tool step promptly without burning CPU at 250 Hz. Pending
-        // approvals wake immediately via `cmd_rx` when the user answers.
-        let wait = if turn_active {
-            Duration::from_millis(10)
+        // Poll active turns and freshly dispatched prompts at ~250 Hz so `Incoming` ->
+        // `ActiveTurn` -> HTTP request and streaming deltas experience minimal delay.
+        let wait = if turn_active || fast_poll_ticks > 0 {
+            fast_poll_ticks = fast_poll_ticks.saturating_sub(1);
+            Duration::from_millis(4)
         } else {
             Duration::from_millis(250)
         };
         match cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
+                if matches!(
+                    cmd,
+                    AgentCommand::SendMessage { .. } | AgentCommand::AnswerAsk(_)
+                ) {
+                    fast_poll_ticks = 4;
+                }
                 if !handle_command(
                     cmd,
                     app.world_mut(),

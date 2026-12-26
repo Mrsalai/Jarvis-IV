@@ -2272,11 +2272,9 @@ fn run_audio_loop(
                 None => {
                     if !recorder.is_recording() {
                         listen_peeks_done = 0;
-                    } else if listen_peeks_done < 4 && !stt_busy.load(Ordering::Acquire) {
-                        let target = listen_pre_roll_samples
-                            + 6_400
-                            + usize::from(listen_peeks_done) * 5_600;
-                        let max_len = listen_pre_roll_samples + 32_000;
+                    } else if listen_peeks_done < 1 && !stt_busy.load(Ordering::Acquire) {
+                        let target = listen_pre_roll_samples + 8_000;
+                        let max_len = listen_pre_roll_samples + 20_000;
                         let partial = recorder.current_audio();
                         if partial.len() >= target && partial.len() <= max_len {
                             listen_peeks_done = listen_peeks_done.saturating_add(1);

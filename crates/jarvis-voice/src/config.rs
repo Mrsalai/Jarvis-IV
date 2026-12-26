@@ -149,9 +149,9 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             speech_threshold: 0.5,
-            silence_ms: 800,
+            silence_ms: 550,
             max_utterance_secs: 20,
-            pre_roll_ms: 350,
+            pre_roll_ms: 250,
             min_speech_ms: 200,
             initial_wait_ms: 4500,
             follow_up_wait_ms: 5000,

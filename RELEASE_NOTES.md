@@ -1,25 +1,25 @@
-# J.A.R.V.I.S. IV v0.5.8
+# J.A.R.V.I.S. IV v0.5.9
 
-Major RAM-usage reduction across the local ONNX voice pipeline with zero quality or speed loss.
+End-to-end voice latency optimizations across wake/VAD, Whisper STT, AI request dispatch, and streaming TTS playback.
 
 ## Highlights
 
-- **Disabled ONNX Runtime CPU Memory Arenas & Memory-Pattern Hoarding**
-  - Disabled per-session CPU arena allocators (`with_arena_allocator(false)`) and `with_memory_pattern(false)` in `build_cpu_session()` and `build_gpu_session()` so activation buffers are returned to Windows after every inference instead of staying permanently retained across sessions.
-- **Single-File Merged Whisper KV-Cache Decoder**
-  - Added full support for `decoder_model_merged_quantized.onnx` (`use_cache_branch` prefill + cached step), eliminating duplicate decoder weights and the second decoder session in RAM.
-  - Updated Whisper ONNX model downloads to fetch the single merged decoder file while keeping full backward-compatible fallback for existing split `decoder_model_*` + `decoder_with_past_model_*` installs.
-- **Faster Idle TTS Unload**
-  - Reduced `TTS_IDLE_UNLOAD` from 30 minutes to 5 minutes.
-- **OpenCode Free Provider**
-  - Added `OpenCode Free` (`opencode-free`) routed via OpenCode's HTTP gateway with live free-model fetching (`*-free` and `big-pickle`) and optional API key.
-- **Per-Provider Saved API Keys**
-  - API keys are now remembered per provider in `settings.toml` when switching providers (with automatic migration of legacy single keys).
-- **STT Stability & Automatic Compute Selection**
-  - Fixed DirectML GPU crashes on INT8 Whisper models, removed the manual STT compute device toggle in favor of automatic safe selection, and gated standby wake-word fallback to prevent background-noise CPU spikes.
+- **Faster End-of-Speech & Less Whisper Contention**
+  - Tightened default VAD trailing silence (`800 ms` → `550 ms`) and pre-roll (`350 ms` → `250 ms`).
+  - Capped active-listening `ListenPeek` transcriptions to 1 early peek so Whisper is free when your command finishes.
+- **Faster Whisper STT**
+  - Precomputed sparse Slaney mel filter bounds so each STFT frame only sums non-zero bins (~15x less mel projection work, identical output).
+  - Added a `-20.0` log-cutoff in `choose_token` to skip negligible `exp()` calls across the vocabulary on every decoded token.
+  - Trimmed temperature fallback retries from 6 (`[0.0..1.0]`) to 3 (`[0.0, 0.2, 0.4]`).
+- **Lower Request & Streaming Latency**
+  - Eliminated the `250 ms` idle sleep on prompt dispatch in `agent_bridge` and tightened active-turn polling from `10 ms` to `4 ms`.
+  - Kept the UI event loop at `16 ms` during `Listening`, `Thinking`, and `Speaking` phases even when the floating HUD is hidden.
+- **Faster First Spoken Word**
+  - Added early first-clause splitting in `SentenceChunker` for long opening clauses while keeping normal prosody thresholds for subsequent chunks.
+  - Raised the ONNX TTS thread cap from 4 to 6 for both Piper and Kokoro.
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.5.8-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.5.9-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).
-3. *(Optional)* Click **Download Models** in **Settings → Voice & Audio** to switch from the older split decoder files to the single `decoder_model_merged_quantized.onnx` for extra RAM savings.
+3. *(Optional)* Enable **Low latency** in **Settings → Voice & Audio** to tighten VAD trailing silence further (`350 ms`) and use `distil-whisper/distil-small.en` or `google/gemma-4-26b-a4b-it:free` for the fastest end-to-end turns.

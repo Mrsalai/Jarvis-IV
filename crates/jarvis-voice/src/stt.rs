@@ -42,7 +42,7 @@ const MAX_CONSECUTIVE_REPEAT: usize = 6;
 const BEGIN_SUPPRESS_SPACE_TOKEN: u32 = 220;
 /// OpenAI Whisper's temperature fallback ladder: retries a low-confidence decode at a
 /// slightly higher sampling temperature instead of returning a hallucination or repetition loop.
-const FALLBACK_TEMPERATURES: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+const FALLBACK_TEMPERATURES: [f32; 3] = [0.0, 0.2, 0.4];
 const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
 const AVG_LOGPROB_THRESHOLD: f32 = -1.0;
 const NO_SPEECH_THRESHOLD: f32 = 0.6;
@@ -450,6 +450,18 @@ fn compute_whisper_log_mel_into(
     let mut power = [0.0f32; N_FREQS];
     let mut mmax = -10.0f32;
 
+    // Precompute non-zero frequency-bin ranges for each Slaney mel band (~3-12 bins vs 201).
+    let mut mel_bounds: Vec<(usize, usize)> = Vec::with_capacity(n_mels);
+    for m in 0..n_mels {
+        let Some(f_row) = mel_filters.get(m * N_FREQS..(m + 1) * N_FREQS) else {
+            mel_bounds.push((0, 0));
+            continue;
+        };
+        let first = f_row.iter().position(|&w| w != 0.0).unwrap_or(0);
+        let last = f_row.iter().rposition(|&w| w != 0.0).map_or(first, |i| i + 1);
+        mel_bounds.push((first, last));
+    }
+
     for frame_idx in 0..active_frames {
         let base = frame_idx * HOP_LENGTH;
         for (n, dst) in frame_buf.iter_mut().enumerate() {
@@ -472,13 +484,15 @@ fn compute_whisper_log_mel_into(
 
         whisper_rfft_power(&frame_buf, &mut power);
 
-        for m in 0..n_mels {
-            let Some(f_row) = mel_filters.get(m * N_FREQS..(m + 1) * N_FREQS) else {
-                continue;
-            };
+        for (m, &(start, end)) in mel_bounds.iter().enumerate() {
             let mut sum = 0.0f32;
-            for (&fw, &p) in f_row.iter().zip(power.iter()) {
-                if fw != 0.0 {
+            if start < end
+                && let (Some(f_slice), Some(p_slice)) = (
+                    mel_filters.get(m * N_FREQS + start..m * N_FREQS + end),
+                    power.get(start..end),
+                )
+            {
+                for (&fw, &p) in f_slice.iter().zip(p_slice.iter()) {
                     sum += fw * p;
                 }
             }
@@ -649,6 +663,7 @@ fn choose_token(
     }
     let use_sampling = temperature.is_finite() && temperature > 0.0;
     let temp = temperature as f64;
+    const LOG_CUTOFF: f64 = -20.0;
     let mut sum_exp_raw = 0.0f64;
     let mut sum_exp_temp = 0.0f64;
     for (idx, &val) in logits.iter().enumerate() {
@@ -656,10 +671,14 @@ fn choose_token(
             continue;
         }
         let shifted = (val - max_logit) as f64;
-        let weight = shifted.exp();
-        sum_exp_raw += weight;
+        if shifted >= LOG_CUTOFF {
+            sum_exp_raw += shifted.exp();
+        }
         if use_sampling {
-            sum_exp_temp += (shifted / temp).exp();
+            let scaled = shifted / temp;
+            if scaled >= LOG_CUTOFF {
+                sum_exp_temp += scaled.exp();
+            }
         }
     }
     if sum_exp_raw <= 0.0 {
@@ -684,7 +703,11 @@ fn choose_token(
         if !val.is_finite() || is_suppressed(idx, suppress_mask, suppress_blank, eot_token) {
             continue;
         }
-        acc += (((val - max_logit) as f64) / temp).exp();
+        let scaled = ((val - max_logit) as f64) / temp;
+        if scaled < LOG_CUTOFF {
+            continue;
+        }
+        acc += scaled.exp();
         if acc >= target {
             chosen = idx as u32;
             chosen_logit = val;

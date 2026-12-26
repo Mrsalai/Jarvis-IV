@@ -876,6 +876,22 @@ fn rms_level_handles_nan_and_chunker_handles_trailing_inline_backtick() {
 }
 
 #[test]
+fn sentence_chunker_emits_first_long_clause_early_for_low_latency() {
+    let mut chunker = SentenceChunker::new(10);
+    let first = chunker.push("Checking your active workspace now, and pulling up the latest logs");
+    assert_eq!(first, vec!["Checking your active workspace now,".to_owned()]);
+
+    // Subsequent chunks use the normal higher thresholds for smooth prosody.
+    let second = chunker.push(" before reporting back, and verifying all status checks");
+    assert!(
+        second.is_empty(),
+        "second clause should wait for normal threshold, got {second:?}"
+    );
+    let rest = chunker.flush().unwrap_or_default();
+    assert!(rest.contains("pulling up the latest logs"));
+}
+
+#[test]
 fn model_paths_resolve_returns_configured_dir_when_none_exist() {
     let mut settings = JarvisVoiceSettings::default();
     settings.stt.repo_id = "openai/whisper-medium.en".to_owned();

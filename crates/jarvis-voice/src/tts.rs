@@ -472,6 +472,7 @@ pub struct SentenceChunker {
     buf: String,
     min_chars: usize,
     in_code_block: bool,
+    first_chunk_emitted: bool,
 }
 
 impl SentenceChunker {
@@ -480,6 +481,7 @@ impl SentenceChunker {
             buf: String::new(),
             min_chars,
             in_code_block: false,
+            first_chunk_emitted: false,
         }
     }
 
@@ -530,6 +532,7 @@ impl SentenceChunker {
             let chunk = chunk_slice.trim().to_string();
             self.buf.drain(..split_idx);
             if !chunk.is_empty() {
+                self.first_chunk_emitted = true;
                 ready.push(chunk);
             }
         }
@@ -538,6 +541,7 @@ impl SentenceChunker {
     }
 
     pub fn flush(&mut self) -> Option<String> {
+        self.first_chunk_emitted = false;
         if self.in_code_block {
             self.buf.clear();
             self.in_code_block = false;
@@ -587,6 +591,17 @@ impl SentenceChunker {
                     continue;
                 }
                 return Some(check_idx);
+            }
+        }
+        if !self.first_chunk_emitted && self.buf.len() >= 48 {
+            for (i, ch) in self.buf.char_indices() {
+                let end_idx = i + ch.len_utf8();
+                if end_idx < 30 {
+                    continue;
+                }
+                if matches!(ch, ',' | ';' | ':') && bytes.get(end_idx) == Some(&b' ') {
+                    return Some(end_idx + 1);
+                }
             }
         }
         if self.buf.len() >= 72 {
@@ -696,7 +711,7 @@ impl KokoroTts {
                 )
             })?;
             let tts_threads = std::thread::available_parallelism()
-                .map(|n| n.get().clamp(2, 4))
+                .map(|n| n.get().clamp(2, 6))
                 .unwrap_or(2);
             let session = crate::ort_env::build_cpu_session(onnx_path, Some(tts_threads)).map_err(|e| {
                 anyhow::anyhow!("failed to load Piper TTS {}: {e}", onnx_path.display())
@@ -724,7 +739,7 @@ impl KokoroTts {
         }
 
         let tts_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
+            .map(|n| n.get().clamp(2, 6))
             .unwrap_or(2);
         let session = crate::ort_env::build_cpu_session(onnx_path, Some(tts_threads))
             .map_err(|e| anyhow::anyhow!("failed to load Kokoro TTS {}: {e}", onnx_path.display()))?;

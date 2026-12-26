@@ -782,6 +782,10 @@ impl JarvisGuiApp {
     /// Periodic tick driving animations, polling background events, and handling window events.
     pub fn subscription(&self) -> Subscription<Message> {
         let animating = self.hud_visible
+            || matches!(
+                self.reactor_phase,
+                ReactorPhase::Listening | ReactorPhase::Thinking | ReactorPhase::Speaking
+            )
             || (self.control_window.is_some() && self.active_tab == Tab::Dashboard);
         let interval = if animating {
             Duration::from_millis(16)
