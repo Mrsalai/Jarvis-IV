@@ -3207,7 +3207,7 @@ impl JarvisGuiApp {
             column![
                 text("Reasoning Strength").size(12).color(TEXT_MUTED),
                 reasoning_buttons,
-                text("Lower strength (Off / Minimal / Low) makes voice & desktop actions much faster on reasoning models.")
+                text("Smart Auto adjusts reasoning by task complexity (Off for quick actions, Low for multi-step desktop tasks, Medium/High for coding or analysis).")
                     .size(11)
                     .color(TEXT_MUTED),
             ]
@@ -4639,6 +4639,14 @@ impl JarvisGuiApp {
                             && self.reactor_phase == ReactorPhase::Standby
                         {
                             self.reactor_phase = ReactorPhase::Thinking;
+                        }
+                        if !self.emergency_stop
+                            && !self.paused
+                            && let Some(tail) = self.speech_chunker.flush()
+                            && let Some(worker) = &self.voice_worker
+                        {
+                            worker.send(VoiceCommand::Speak(tail));
+                            self.turn_action_acknowledged = true;
                         }
                         if !self.turn_action_acknowledged
                             && is_pc_tool(&name)

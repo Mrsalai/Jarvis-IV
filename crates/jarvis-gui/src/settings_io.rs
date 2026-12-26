@@ -474,6 +474,8 @@ pub fn describe_cloud_tool_call(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningStrength {
+    /// Dynamically pick Off/Low/Medium/High based on prompt complexity and tool-call state.
+    Adaptive,
     /// Defer to the provider/model default.
     #[default]
     Auto,
@@ -492,6 +494,7 @@ pub enum ReasoningStrength {
 impl ReasoningStrength {
     /// Ordered list of all reasoning strength options shown in the UI.
     pub const ALL: &[Self] = &[
+        Self::Adaptive,
         Self::Auto,
         Self::Off,
         Self::Minimal,
@@ -503,6 +506,7 @@ impl ReasoningStrength {
     /// Short display label for buttons and dropdowns.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Adaptive => "Smart Auto",
             Self::Auto => "Auto",
             Self::Off => "Off",
             Self::Minimal => "Minimal",
@@ -518,7 +522,7 @@ impl ReasoningStrength {
         use rig_core::completion::options::Effort;
 
         match self {
-            Self::Auto => None,
+            Self::Adaptive | Self::Auto => None,
             Self::Off => Some(Reasoning::Off),
             Self::Minimal => Some(Reasoning::Effort(Effort::Minimal)),
             Self::Low => Some(Reasoning::Effort(Effort::Low)),
@@ -526,6 +530,87 @@ impl ReasoningStrength {
             Self::High => Some(Reasoning::Effort(Effort::High)),
         }
     }
+
+    /// Resolves the reasoning effort for a specific turn, picking dynamically when set to [`Self::Adaptive`].
+    pub fn resolve_for_turn(
+        self,
+        query: &str,
+        history: &[std::sync::Arc<rig_core::completion::Message>],
+    ) -> Option<rig_core::completion::Reasoning> {
+        match self {
+            Self::Adaptive => Some(adaptive_reasoning_for_turn(query, history)),
+            other => other.to_rig_reasoning(),
+        }
+    }
+}
+
+/// Chooses reasoning effort dynamically from the user prompt complexity and latest tool outcome.
+pub fn adaptive_reasoning_for_turn(
+    query: &str,
+    history: &[std::sync::Arc<rig_core::completion::Message>],
+) -> rig_core::completion::Reasoning {
+    use rig_core::completion::Message;
+    use rig_core::completion::Reasoning;
+    use rig_core::completion::options::Effort;
+    use rig_core::message::UserContent;
+
+    if let Some(last) = history.last()
+        && let Message::User { content } = last.as_ref()
+    {
+        let mut saw_tool_result = false;
+        let mut saw_error = false;
+        for item in content {
+            if let UserContent::ToolResult(tr) = item {
+                saw_tool_result = true;
+                if tr.is_error {
+                    saw_error = true;
+                }
+            }
+        }
+        if saw_tool_result {
+            return if saw_error {
+                Reasoning::Effort(Effort::Medium)
+            } else {
+                Reasoning::Effort(Effort::Low)
+            };
+        }
+    }
+
+    let lower = query.trim().to_ascii_lowercase();
+    let word_count = lower.split_whitespace().count();
+
+    const DEEP_CUES: &[&str] = &[
+        "explain",
+        "analyze",
+        "compare",
+        "debug",
+        "refactor",
+        "architecture",
+        "implement",
+        "write code",
+        "step by step",
+        "pros and cons",
+        "why did",
+        "how does",
+        "calculate",
+        "prove",
+        "design",
+        "plan",
+    ];
+    if DEEP_CUES.iter().any(|cue| lower.contains(cue)) {
+        return if word_count >= 35 {
+            Reasoning::Effort(Effort::High)
+        } else {
+            Reasoning::Effort(Effort::Medium)
+        };
+    }
+
+    const MULTI_STEP_CUES: &[&str] = &[" and ", " then ", " after ", " before ", "also "];
+    if MULTI_STEP_CUES.iter().any(|cue| lower.contains(cue)) || word_count > 12 {
+        return Reasoning::Effort(Effort::Low);
+    }
+
+    Reasoning::Off
 }
 
 /// Optional `[llm]` section storing provider connection settings in `settings.toml`.

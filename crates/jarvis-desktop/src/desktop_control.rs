@@ -805,6 +805,58 @@ const EXPLICIT_SCREENSHOT_JPEG_QUALITY: u8 = 75;
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(Vec<u8>, Instant)>>> = OnceLock::new();
+static LAST_SCREENSHOT_GEOMETRY: OnceLock<Mutex<Option<ScreenshotGeometry>>> = OnceLock::new();
+
+/// Dimensions and screen region of the most recent screenshot sent to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenshotGeometry {
+    pub img_w: u32,
+    pub img_h: u32,
+    pub region: ScreenRect,
+}
+
+/// Maps screenshot image pixel coordinates `(x, y)` inside `0..=img_w, 0..=img_h`
+/// to absolute screen pixel coordinates inside `region`. Coordinates outside image
+/// bounds pass through unchanged so raw full-screen coordinates keep working.
+pub fn map_screenshot_point(x: i32, y: i32, geom: ScreenshotGeometry) -> (i32, i32) {
+    if geom.img_w == 0
+        || geom.img_h == 0
+        || geom.region.width <= 0
+        || geom.region.height <= 0
+    {
+        return (x, y);
+    }
+    if x >= 0 && y >= 0 && x <= geom.img_w as i32 && y <= geom.img_h as i32 {
+        let sx = geom.region.x
+            + ((i64::from(x) * i64::from(geom.region.width)) / i64::from(geom.img_w)) as i32;
+        let sy = geom.region.y
+            + ((i64::from(y) * i64::from(geom.region.height)) / i64::from(geom.img_h)) as i32;
+        (sx, sy)
+    } else {
+        (x, y)
+    }
+}
+
+fn update_screenshot_geometry(img_w: u32, img_h: u32, region: ScreenRect) {
+    let cell = LAST_SCREENSHOT_GEOMETRY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(ScreenshotGeometry {
+            img_w,
+            img_h,
+            region,
+        });
+    }
+}
+
+fn resolve_input_point(x: i32, y: i32) -> (i32, i32) {
+    let cell = LAST_SCREENSHOT_GEOMETRY.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock()
+        && let Some(geom) = *guard
+    {
+        return map_screenshot_point(x, y, geom);
+    }
+    (x, y)
+}
 
 /// Computes a lightweight `32x18` luma fingerprint from an RGB buffer for change detection.
 pub fn compute_screen_fingerprint(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -854,6 +906,10 @@ pub fn screens_differ(prev: &[u8], next: &[u8]) -> bool {
 pub fn reset_screenshot_cache() {
     let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
+        *guard = None;
+    }
+    let geom_cell = LAST_SCREENSHOT_GEOMETRY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = geom_cell.lock() {
         *guard = None;
     }
 }
@@ -1016,68 +1072,60 @@ fn draw_number_badge(
     }
 }
 
-/// Draws a subtle top/left pixel coordinate ruler in full-screen coordinates every 200 px
-/// so vision models can read exact screen `(x, y)` coordinates directly from the image edges.
-pub fn draw_coordinate_ruler(rgb: &mut [u8], img_w: u32, img_h: u32, region: ScreenRect) {
-    if img_w < 32 || img_h < 32 || region.width <= 0 || region.height <= 0 {
+/// Draws a subtle top/left pixel coordinate ruler in image pixel coordinates (`0..img_w, 0..img_h`)
+/// every 100 image pixels so vision models can read exact click coordinates directly off the edges.
+pub fn draw_coordinate_ruler(rgb: &mut [u8], img_w: u32, img_h: u32, _region: ScreenRect) {
+    if img_w < 32 || img_h < 32 {
         return;
     }
     let needed = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(3);
     if rgb.len() < needed {
         return;
     }
-    const STEP: i32 = 200;
+    const STEP: i32 = 100;
     let border_col = [0, 180, 210];
     let fill_col = [10, 16, 26];
     let text_col = [235, 250, 255];
 
-    let start_x = ((region.x + STEP - 1).div_euclid(STEP)) * STEP;
-    let mut sx = start_x;
-    while sx < region.x.saturating_add(region.width) {
-        let px = ((i64::from(sx - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
-        if px >= 16 && px < (img_w as i32).saturating_sub(16) {
-            for dy in 0..4 {
-                set_rgb_pixel(rgb, img_w, img_h, px, dy, border_col);
-            }
-            let label = sx.max(0).to_string();
-            let badge_w = (label.len() as i32) * 4 + 3;
-            draw_number_badge(
-                rgb,
-                img_w,
-                img_h,
-                &label,
-                px - badge_w / 2,
-                3,
-                border_col,
-                fill_col,
-                text_col,
-            );
+    let mut px = STEP;
+    while px < (img_w as i32).saturating_sub(16) {
+        for dy in 0..4 {
+            set_rgb_pixel(rgb, img_w, img_h, px, dy, border_col);
         }
-        sx = sx.saturating_add(STEP);
+        let label = px.to_string();
+        let badge_w = (label.len() as i32) * 4 + 3;
+        draw_number_badge(
+            rgb,
+            img_w,
+            img_h,
+            &label,
+            px - badge_w / 2,
+            3,
+            border_col,
+            fill_col,
+            text_col,
+        );
+        px = px.saturating_add(STEP);
     }
 
-    let start_y = ((region.y + STEP - 1).div_euclid(STEP)) * STEP;
-    let mut sy = start_y;
-    while sy < region.y.saturating_add(region.height) {
-        let py = ((i64::from(sy - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
-        if py >= 16 && py < (img_h as i32).saturating_sub(12) {
-            for dx in 0..4 {
-                set_rgb_pixel(rgb, img_w, img_h, dx, py, border_col);
-            }
-            let label = sy.max(0).to_string();
-            draw_number_badge(
-                rgb,
-                img_w,
-                img_h,
-                &label,
-                3,
-                py - 4,
-                border_col,
-                fill_col,
-                text_col,
-            );
+    let mut py = STEP;
+    while py < (img_h as i32).saturating_sub(12) {
+        for dx in 0..4 {
+            set_rgb_pixel(rgb, img_w, img_h, dx, py, border_col);
         }
-        sy = sy.saturating_add(STEP);
+        let label = py.to_string();
+        draw_number_badge(
+            rgb,
+            img_w,
+            img_h,
+            &label,
+            3,
+            py - 4,
+            border_col,
+            fill_col,
+            text_col,
+        );
+        py = py.saturating_add(STEP);
     }
 }
 
@@ -1280,6 +1328,7 @@ fn capture_screen_if_changed(
         draw_click_marker(&mut rgb, target_w, target_h, region, cx, cy);
     }
     let (jpeg, img_w, img_h) = encode_rgb_to_jpeg_with_quality(rgb, target_w, target_h, quality)?;
+    update_screenshot_geometry(img_w, img_h, region);
     Ok(AutoScreenshotResult::Changed {
         jpeg,
         img_w,
@@ -1527,6 +1576,7 @@ pub fn capture_screen_jpeg_annotated(
     };
     draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
     let (jpeg_bytes, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
+    update_screenshot_geometry(img_w, img_h, region);
     Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend))
 }
 
@@ -1603,6 +1653,7 @@ pub fn capture_region_jpeg(
     })?;
     draw_coordinate_ruler(&mut rgb, target_w, target_h, clamped);
     let (jpeg, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
+    update_screenshot_geometry(img_w, img_h, clamped);
     Ok((jpeg, img_w, img_h, clamped))
 }
 
@@ -4321,7 +4372,7 @@ fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "capture_screen",
-            description: "Capture a JPEG screenshot of the primary desktop monitor (or an optional x/y/width/height region) so you can see what is currently on screen. Returns the screenshot image plus exact full-screen dimensions. Always use the returned screen_w x screen_h coordinate space for mouse actions.",
+            description: "Capture a JPEG screenshot of the primary desktop monitor (or an optional x/y/width/height region) so you can see what is currently on screen. Pass image pixel coordinates (x: 0..img_w, y: 0..img_h) directly matching the top/left ruler to mouse tools — J.A.R.V.I.S. automatically scales them to your monitor.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -5102,7 +5153,7 @@ fn execute_tool_with_config_inner(
             };
             let click_marker = if name == "mouse_click" {
                 match (opt_i32(args, "x"), opt_i32(args, "y")) {
-                    (Some(x), Some(y)) => Some((x, y)),
+                    (Some(x), Some(y)) => Some(resolve_input_point(x, y)),
                     _ => None,
                 }
             } else if name == "desktop_actions" {
@@ -5112,7 +5163,7 @@ fn execute_tool_with_config_inner(
                         steps.iter().rev().find_map(|s| {
                             (s.get("action").and_then(Value::as_str) == Some("mouse_click"))
                                 .then(|| match (opt_i32(s, "x"), opt_i32(s, "y")) {
-                                    (Some(x), Some(y)) => Some((x, y)),
+                                    (Some(x), Some(y)) => Some(resolve_input_point(x, y)),
                                     _ => None,
                                 })
                                 .flatten()
@@ -5147,12 +5198,11 @@ fn execute_tool_with_config_inner(
                         && region.height as u32 == screen_h
                     {
                         out.text.push_str(&format!(
-                            "\n[Updated screen ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); use full-screen coordinates.]"
+                            "\n[Updated screen ({img_w}x{img_h}); use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly from the top/left ruler — auto-scaled to {screen_w}x{screen_h}.]"
                         ));
                     } else {
                         out.text.push_str(&format!(
-                            "\n[Updated active window crop ({},{} {}x{}, resized to {img_w}x{img_h}); full screen is {screen_w}x{screen_h}. Use full-screen coordinates.]",
-                            region.x, region.y, region.width, region.height
+                            "\n[Updated active window crop ({img_w}x{img_h}); use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly from the top/left ruler — auto-scaled to window region.]"
                         ));
                     }
                     if !som_legend.is_empty() {
@@ -5219,7 +5269,7 @@ fn execute_tool_inner(
                 capture_screen_jpeg_annotated(max_width, annotate)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             let mut text = format!(
-                "Captured primary screen ({screen_w}x{screen_h} pixels; image resized to {img_w}x{img_h}). Use full-screen coordinates (x: 0..{screen_w}, y: 0..{screen_h}) for mouse actions."
+                "Captured primary screen ({img_w}x{img_h}; real screen {screen_w}x{screen_h}). Use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly matching the top/left ruler — J.A.R.V.I.S. automatically scales them to your screen."
             );
             if !som_legend.is_empty() {
                 text.push_str(&format!("\n[Marks] {som_legend}"));
@@ -5231,8 +5281,7 @@ fn execute_tool_inner(
             })
         }
         "mouse_move" => {
-            let x = req_i32(args, "x")?;
-            let y = req_i32(args, "y")?;
+            let (x, y) = resolve_input_point(req_i32(args, "x")?, req_i32(args, "y")?);
             mouse_move(x, y)?;
             Ok(ToolExecutionOutput {
                 text: format!("Moved mouse to ({x}, {y})."),
@@ -5241,8 +5290,13 @@ fn execute_tool_inner(
             })
         }
         "mouse_click" => {
-            let x = opt_i32(args, "x");
-            let y = opt_i32(args, "y");
+            let (x, y) = match (opt_i32(args, "x"), opt_i32(args, "y")) {
+                (Some(px), Some(py)) => {
+                    let (sx, sy) = resolve_input_point(px, py);
+                    (Some(sx), Some(sy))
+                }
+                (px, py) => (px, py),
+            };
             let button = args
                 .get("button")
                 .and_then(|v| v.as_str())
@@ -5268,10 +5322,8 @@ fn execute_tool_inner(
             })
         }
         "mouse_drag" => {
-            let x1 = req_i32(args, "x1")?;
-            let y1 = req_i32(args, "y1")?;
-            let x2 = req_i32(args, "x2")?;
-            let y2 = req_i32(args, "y2")?;
+            let (x1, y1) = resolve_input_point(req_i32(args, "x1")?, req_i32(args, "y1")?);
+            let (x2, y2) = resolve_input_point(req_i32(args, "x2")?, req_i32(args, "y2")?);
             mouse_drag(x1, y1, x2, y2)?;
             Ok(ToolExecutionOutput {
                 text: format!("Dragged mouse from ({x1}, {y1}) to ({x2}, {y2})."),
@@ -5281,8 +5333,13 @@ fn execute_tool_inner(
         }
         "mouse_scroll" => {
             let delta = req_i32(args, "delta")?;
-            let x = opt_i32(args, "x");
-            let y = opt_i32(args, "y");
+            let (x, y) = match (opt_i32(args, "x"), opt_i32(args, "y")) {
+                (Some(px), Some(py)) => {
+                    let (sx, sy) = resolve_input_point(px, py);
+                    (Some(sx), Some(sy))
+                }
+                (px, py) => (px, py),
+            };
             mouse_scroll(delta, x, y)?;
             Ok(ToolExecutionOutput {
                 text: format!("Scrolled mouse wheel by {delta} notches."),

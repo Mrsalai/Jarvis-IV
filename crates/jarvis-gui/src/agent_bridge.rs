@@ -1029,7 +1029,7 @@ fn handle_command(
 
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
                         user_text.push_str(&format!(
-                            "\n[Current primary screen attached ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); read coordinates from the top/left ruler and use full-screen coordinates.]"
+                            "\n[Current screen attached ({img_w}x{img_h}); use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly from the top/left ruler.]"
                         ));
                         let mut incoming = Incoming::new(user_text, DeliveryMode::Steer);
                         incoming.parts.push(MessagePart::Attachment(Attachment {
@@ -1285,6 +1285,7 @@ fn apply_jarvis_persona(
     persona: Res<PersonaPromptConfig>,
     skills: Res<SkillsPrompt>,
     mem_cfg: Res<MemoryConfigResource>,
+    latest_query: Res<LatestUserQuery>,
     reasoning: Res<ReasoningStrengthResource>,
     state: Res<BridgeState>,
 ) {
@@ -1308,13 +1309,15 @@ fn apply_jarvis_persona(
         .last_model
         .as_deref()
         .is_some_and(|m| m.starts_with("anthropic/") || m.starts_with("openrouter/"));
-    let desired_reasoning = reasoning.0.to_rig_reasoning();
     for mut call in &mut calls {
         if let Some(prompt) = &mut call.prompt
             && prompt.role.is_empty()
         {
             prompt.role = combined.clone();
         }
+        let desired_reasoning = reasoning
+            .0
+            .resolve_for_turn(&latest_query.0, &call.request.chat_history);
         if call.request.options.reasoning != desired_reasoning {
             call.request_mut().options.reasoning = desired_reasoning;
         }

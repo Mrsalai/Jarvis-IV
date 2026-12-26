@@ -455,3 +455,34 @@ fn som_overlay_and_window_crop_and_context_work() {
 
     let _ctx = desktop_control::desktop_context_summary(5);
 }
+
+#[test]
+fn map_screenshot_point_scales_image_and_cropped_coords() {
+    let full = desktop_control::ScreenshotGeometry {
+        img_w: 1280,
+        img_h: 800,
+        region: desktop_control::ScreenRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+        },
+    };
+    assert_eq!(desktop_control::map_screenshot_point(140, 35, full), (280, 70));
+    assert_eq!(
+        desktop_control::map_screenshot_point(2000, 900, full),
+        (2000, 900)
+    );
+
+    let crop = desktop_control::ScreenshotGeometry {
+        img_w: 500,
+        img_h: 300,
+        region: desktop_control::ScreenRect {
+            x: 200,
+            y: 100,
+            width: 1000,
+            height: 600,
+        },
+    };
+    assert_eq!(desktop_control::map_screenshot_point(100, 50, crop), (400, 200));
+}

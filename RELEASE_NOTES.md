@@ -1,21 +1,20 @@
-# J.A.R.V.I.S. IV v0.7.1
+# J.A.R.V.I.S. IV v0.7.2
 
-Added a live **Reasoning Strength** selector, fixed KV prompt-cache invalidation for faster multi-turn desktop roundtrips, and improved desktop click accuracy and voice dismissal reliability.
+Added **Smart Auto** adaptive reasoning, eliminated manual screenshot-to-monitor coordinate scaling for mouse tools, and fixed mid-tool speech pauses.
 
 ## Highlights
 
-- **Reasoning Strength Selector (Settings → AI Model)**
-  - Choose `Auto`, `Off`, `Minimal`, `Low`, `Medium`, or `High` reasoning effort in **Settings → AI Model** (persisted under `[llm]` in `settings.toml` and applied live without reconnecting).
-  - Setting `Off`, `Minimal`, or `Low` removes multi-second hidden thinking delays on reasoning models such as `hy4.1-flash`.
-- **Faster LLM Roundtrips & Prompt Caching**
-  - Kept the system prompt prefix 100% static across turns by moving dynamic active-window context and per-query memory to the outgoing user message, and enabled `CacheRetention::Short` for Anthropic/OpenRouter.
-  - Pruned conversation screenshots down to the latest **1** image (across both tool results and Turn-1 attachments) to halve vision prefill tokens.
-  - Capped active history to ~20 messages at clean plain-user-message boundaries and automatically reset the conversation when switching models.
-- **Desktop Click Accuracy & Voice Stability**
-  - Upgraded auto-screenshots to `1280px` (`2×` scale on `2560×1600`) with a top/left pixel coordinate ruler and red last-click crosshair; removed slow UIA scans from auto-screenshots and attached a Turn-1 screenshot for visual/desktop prompts.
-  - Guarded short single words (`< 5` chars such as `"Good."`) from fuzzy-matching longer sleep phrases like `"goodby"`/`"goodbye"` at low `goodbye_threshold` values.
+- **Smart Auto (Adaptive) Reasoning Strength**
+  - Added **Smart Auto** (`reasoning_strength = "adaptive"`) as the first option in **Settings → AI Model → Reasoning Strength**.
+  - Dynamically picks `Off` for quick single-step commands, `Low` for multi-step desktop tasks and normal follow-up steps, `Medium` for analytical/coding prompts or tool-error recovery, and `High` for long architecture/design requests.
+- **Image-Pixel Coordinate Auto-Scaling**
+  - Mouse tools (`mouse_click`, `mouse_move`, `mouse_drag`, `mouse_scroll`) now accept image pixel coordinates (`0..img_w`, `0..img_h`) directly matching the 100 px top/left ruler, and automatically scale/offset them to the real monitor (including cropped windows).
+  - Resolves the post-click red crosshair before updating screenshot geometry so it marks the exact clicked spot.
+- **Smooth Mid-Tool Speech & Fewer Wasted Turns**
+  - Flushes buffered speech immediately on `ToolStarted` so partial clauses finish speaking smoothly instead of pausing until `TurnFinished`.
+  - Tightened voice and text system prompts to emit tool calls immediately with zero preamble, call `launch_app` directly when an app is not in `Open windows`, and fall back to `mouse_click` after a single failed `click_element`.
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.7.1-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.7.2-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).

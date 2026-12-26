@@ -1342,3 +1342,77 @@ fn trim_old_chat_history_cuts_on_plain_user_boundary() {
     let mut img_hist = vec![make_tool_result(1), make_tool_result(2), make_tool_result(3)];
     assert_eq!(prune_old_screenshots(&mut img_hist, 1), 2);
 }
+
+#[test]
+fn adaptive_reasoning_picks_effort_from_complexity_and_tool_state() {
+    use crate::settings_io::{LlmProviderConfig, ReasoningStrength};
+    use rig_core::completion::{Message, Reasoning};
+    use rig_core::completion::options::Effort;
+    use rig_core::message::{CallId, ToolName, ToolResult, ToolResultContent, UserContent};
+    use std::sync::Arc;
+
+    let cfg_adaptive = LlmProviderConfig {
+        reasoning_strength: ReasoningStrength::Adaptive,
+        ..LlmProviderConfig::default()
+    };
+    let serialized = toml::to_string(&cfg_adaptive).unwrap_or_default();
+    assert!(serialized.contains("reasoning_strength = \"adaptive\""));
+    let parsed: LlmProviderConfig = toml::from_str(&serialized).unwrap_or_default();
+    assert_eq!(parsed.reasoning_strength, ReasoningStrength::Adaptive);
+
+    assert_eq!(
+        ReasoningStrength::Adaptive.resolve_for_turn("Open Steam", &[]),
+        Some(Reasoning::Off)
+    );
+    assert_eq!(
+        ReasoningStrength::Adaptive.resolve_for_turn("What time is it?", &[]),
+        Some(Reasoning::Off)
+    );
+    assert_eq!(
+        ReasoningStrength::Adaptive
+            .resolve_for_turn("Open Steam, go to my library and pick me a game", &[]),
+        Some(Reasoning::Effort(Effort::Low))
+    );
+    assert_eq!(
+        ReasoningStrength::Adaptive
+            .resolve_for_turn("Explain how async Rust executors work", &[]),
+        Some(Reasoning::Effort(Effort::Medium))
+    );
+    let long_prompt = "Please design the overall architecture for a distributed event streaming \
+        service in Rust with durable write ahead logs, automatic partition rebalancing, \
+        backpressure propagation, zero copy serialization, graceful shutdown, and comprehensive \
+        integration testing across multiple availability zones.";
+    assert_eq!(
+        ReasoningStrength::Adaptive.resolve_for_turn(long_prompt, &[]),
+        Some(Reasoning::Effort(Effort::High))
+    );
+
+    let Ok(tool_name) = ToolName::new("click_element") else {
+        return;
+    };
+    let ok_hist = vec![Arc::new(Message::User {
+        content: vec![UserContent::ToolResult(ToolResult {
+            call: CallId::from_wire("ok-1"),
+            name: tool_name.clone(),
+            content: vec![ToolResultContent::text("ok")],
+            is_error: false,
+        })],
+    })];
+    assert_eq!(
+        ReasoningStrength::Adaptive.resolve_for_turn("Open Steam", &ok_hist),
+        Some(Reasoning::Effort(Effort::Low))
+    );
+
+    let err_hist = vec![Arc::new(Message::User {
+        content: vec![UserContent::ToolResult(ToolResult {
+            call: CallId::from_wire("err-1"),
+            name: tool_name,
+            content: vec![ToolResultContent::text("not found")],
+            is_error: true,
+        })],
+    })];
+    assert_eq!(
+        ReasoningStrength::Adaptive.resolve_for_turn("Open Steam", &err_hist),
+        Some(Reasoning::Effort(Effort::Medium))
+    );
+}
