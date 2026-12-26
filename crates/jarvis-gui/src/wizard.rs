@@ -93,38 +93,26 @@ pub const TTS_VOICES: &[&str] = &[
     "bm_george",
 ];
 
-/// Supported Whisper STT models downloadable from Hugging Face.
-pub const WHISPER_MODELS: &[&str] = &[
-    "distil-whisper/distil-medium.en",
-    "openai/whisper-small.en",
-    "distil-whisper/distil-small.en",
-    "openai/whisper-base.en",
-    "openai/whisper-tiny.en",
-];
+/// Supported STT models downloadable from Hugging Face (Moonshine v2 Small only).
+pub const WHISPER_MODELS: &[&str] = &["Workmind/moonshine-streaming-small-ONNX"];
 
-/// Display labels for [`WHISPER_MODELS`], highlighting the recommended default.
-pub const WHISPER_MODEL_LABELS: &[&str] = &[
-    "distil-whisper/distil-medium.en (Recommended)",
-    "openai/whisper-small.en",
-    "distil-whisper/distil-small.en",
-    "openai/whisper-base.en",
-    "openai/whisper-tiny.en",
-];
+/// Display labels for [`WHISPER_MODELS`].
+pub const WHISPER_MODEL_LABELS: &[&str] = &["Moonshine v2 Small (ONNX — 158 MB)"];
 
-/// Maps a Hugging Face Whisper repo ID to its UI display label.
+/// Maps a Hugging Face STT repo ID to its UI display label.
 pub fn whisper_model_label(repo_id: &str) -> &str {
     match repo_id {
-        "distil-whisper/distil-medium.en" => "distil-whisper/distil-medium.en (Recommended)",
+        "Workmind/moonshine-streaming-small-ONNX" => "Moonshine v2 Small (ONNX — 158 MB)",
         other => other,
     }
 }
 
-/// Maps a UI display label back to its canonical Hugging Face Whisper repo ID.
+/// Maps a UI display label back to its canonical Hugging Face STT repo ID.
 pub fn parse_whisper_model(label: &str) -> &str {
-    label
-        .strip_suffix(" (Recommended)")
-        .unwrap_or(label)
-        .trim()
+    match label.trim() {
+        "Moonshine v2 Small (ONNX — 158 MB)" => "Workmind/moonshine-streaming-small-ONNX",
+        other => other,
+    }
 }
 
 /// Cursor mode options shown in pick lists.

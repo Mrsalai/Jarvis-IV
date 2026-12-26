@@ -904,3 +904,50 @@ fn model_paths_resolve_returns_configured_dir_when_none_exist() {
         paths.whisper_dir.display()
     );
 }
+
+#[test]
+fn moonshine_v2_repo_mapping_and_download_specs() {
+    assert_eq!(
+        whisper_onnx_repo("Workmind/moonshine-streaming-small-ONNX").as_deref(),
+        Some("Workmind/moonshine-streaming-small-ONNX")
+    );
+    assert_eq!(
+        whisper_onnx_repo("onnx-community/moonshine-base-ONNX").as_deref(),
+        Some("onnx-community/moonshine-base-ONNX")
+    );
+
+    let mut settings = JarvisVoiceSettings::default();
+    settings.stt.repo_id = "Workmind/moonshine-streaming-small-ONNX".to_owned();
+    let dir = std::env::temp_dir().join("jarvis_moonshine_specs_test");
+    let specs = build_download_specs(&dir, &settings, false);
+    let stt_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.group == "Speech Recognition (STT)")
+        .collect();
+    assert_eq!(stt_specs.len(), 4);
+    assert!(stt_specs.iter().all(|s| s.label.starts_with("Moonshine")));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/Workmind/moonshine-streaming-small-ONNX/resolve/main/onnx/encoder_model_quantized.onnx"
+            && s.dest.ends_with("encoder_model_quantized.onnx")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/Workmind/moonshine-streaming-small-ONNX/resolve/main/onnx/decoder_model_merged_quantized.onnx"
+            && s.dest.ends_with("decoder_model_merged_quantized.onnx")
+    }));
+}
+
+#[test]
+fn pad_moonshine_audio_aligns_to_80_sample_frames() {
+    use crate::stt::pad_moonshine_audio;
+
+    let exact = vec![0.25f32; 160];
+    let exact_out = pad_moonshine_audio(&exact);
+    assert_eq!(exact_out.len(), 160);
+    assert_eq!(exact_out, exact);
+
+    let unaligned = vec![0.5f32; 100];
+    let padded = pad_moonshine_audio(&unaligned);
+    assert_eq!(padded.len(), 160);
+    assert_eq!(padded.get(..100), Some(unaligned.as_slice()));
+    assert!(padded.get(100..).is_some_and(|tail| tail.iter().all(|&s| s == 0.0)));
+}

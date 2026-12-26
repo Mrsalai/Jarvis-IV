@@ -127,7 +127,7 @@ pub fn whisper_slug(repo_id: &str) -> String {
     repo_id.trim().replace('/', "__")
 }
 
-/// Maps an OpenAI Whisper / Distil-Whisper repo ID to its corresponding `onnx-community` ONNX repo.
+/// Maps an OpenAI Whisper / Distil-Whisper / Moonshine repo ID to its corresponding ONNX repo.
 pub fn whisper_onnx_repo(repo_id: &str) -> Option<String> {
     let trimmed = repo_id.trim();
     if let Some(model_name) = trimmed.strip_prefix("openai/whisper-")
@@ -138,6 +138,8 @@ pub fn whisper_onnx_repo(repo_id: &str) -> Option<String> {
     if trimmed.starts_with("distil-whisper/distil-")
         || trimmed.starts_with("onnx-community/whisper-")
         || trimmed.starts_with("onnx-community/distil-")
+        || trimmed.starts_with("Workmind/moonshine-")
+        || trimmed.starts_with("onnx-community/moonshine-")
     {
         return Some(trimmed.to_owned());
     }
@@ -156,11 +158,16 @@ pub fn build_download_specs(
     let kokoro_dir = models_dir.join("kokoro");
     let repo = settings.stt.repo_id.trim();
     let whisper_repo = if repo.is_empty() {
-        "distil-whisper/distil-medium.en"
+        "Workmind/moonshine-streaming-small-ONNX"
     } else {
         repo
     };
     let whisper_dir = models_dir.join("whisper").join(whisper_slug(whisper_repo));
+    let stt_name = if whisper_repo.to_ascii_lowercase().contains("moonshine") {
+        "Moonshine"
+    } else {
+        "Whisper"
+    };
 
     let mut specs = vec![
         ModelSpec {
@@ -193,24 +200,24 @@ pub fn build_download_specs(
             url: SILERO_VAD_URL.to_owned(),
             dest: vad_dir.join("silero_vad.onnx"),
         },
-        ModelSpec {
-            label: "Whisper Config".to_owned(),
-            group: "Speech Recognition (STT)",
-            url: format!("https://huggingface.co/{whisper_repo}/resolve/main/config.json"),
-            dest: whisper_dir.join("config.json"),
-        },
-        ModelSpec {
-            label: "Whisper Tokenizer".to_owned(),
-            group: "Speech Recognition (STT)",
-            url: format!("https://huggingface.co/{whisper_repo}/resolve/main/tokenizer.json"),
-            dest: whisper_dir.join("tokenizer.json"),
-        },
     ];
 
+    specs.push(ModelSpec {
+        label: format!("{stt_name} Config"),
+        group: "Speech Recognition (STT)",
+        url: format!("https://huggingface.co/{whisper_repo}/resolve/main/config.json"),
+        dest: whisper_dir.join("config.json"),
+    });
+    specs.push(ModelSpec {
+        label: format!("{stt_name} Tokenizer"),
+        group: "Speech Recognition (STT)",
+        url: format!("https://huggingface.co/{whisper_repo}/resolve/main/tokenizer.json"),
+        dest: whisper_dir.join("tokenizer.json"),
+    });
     if let Some(onnx_repo) = whisper_onnx_repo(whisper_repo) {
         let onnx_dir = whisper_dir.join("onnx");
         specs.push(ModelSpec {
-            label: format!("Whisper ONNX Encoder ({onnx_repo})"),
+            label: format!("{stt_name} ONNX Encoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
             url: format!(
                 "https://huggingface.co/{onnx_repo}/resolve/main/onnx/encoder_model_quantized.onnx"
@@ -218,7 +225,7 @@ pub fn build_download_specs(
             dest: onnx_dir.join("encoder_model_quantized.onnx"),
         });
         specs.push(ModelSpec {
-            label: format!("Whisper ONNX Merged Decoder ({onnx_repo})"),
+            label: format!("{stt_name} ONNX Merged Decoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
             url: format!(
                 "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_merged_quantized.onnx"
@@ -227,7 +234,7 @@ pub fn build_download_specs(
         });
     } else {
         specs.push(ModelSpec {
-            label: format!("Whisper Weights ({whisper_repo})"),
+            label: format!("{stt_name} Weights ({whisper_repo})"),
             group: "Speech Recognition (STT)",
             url: format!("https://huggingface.co/{whisper_repo}/resolve/main/model.safetensors"),
             dest: whisper_dir.join("model.safetensors"),

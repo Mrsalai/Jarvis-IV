@@ -4,8 +4,33 @@ use crate::ort_env::{
 };
 use anyhow::{Context, Result};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SttArch {
+    Whisper,
+    Moonshine,
+}
+
+const MOONSHINE_FRAME_SAMPLES: usize = 80; // 5 ms @ 16 kHz
+
+/// Copies `pcm_16k` (capped at `MAX_AUDIO_SAMPLES`) and zero-pads to a multiple of
+/// 80 samples (5 ms @ 16 kHz), which Moonshine v2's causal-Conv frontend requires.
+pub(crate) fn pad_moonshine_audio(pcm_16k: &[f32]) -> Vec<f32> {
+    let take = pcm_16k.len().min(MAX_AUDIO_SAMPLES);
+    let rem = take % MOONSHINE_FRAME_SAMPLES;
+    let padded_len = if rem == 0 {
+        take
+    } else {
+        take + (MOONSHINE_FRAME_SAMPLES - rem)
+    };
+    let mut out = Vec::with_capacity(padded_len);
+    out.extend_from_slice(pcm_16k.get(..take).unwrap_or(pcm_16k));
+    out.resize(padded_len, 0.0);
+    out
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct Config {
+    #[serde(default)]
     num_mel_bins: usize,
     vocab_size: usize,
     #[serde(default)]
@@ -14,6 +39,22 @@ struct Config {
     d_model: usize,
     #[serde(default)]
     suppress_tokens: Vec<u32>,
+    #[serde(default)]
+    model_type: String,
+    #[serde(default)]
+    decoder_start_token_id: Option<u32>,
+    #[serde(default)]
+    bos_token_id: Option<u32>,
+    #[serde(default)]
+    eos_token_id: Option<u32>,
+    #[serde(default)]
+    num_attention_heads: usize,
+    #[serde(default)]
+    decoder_num_key_value_heads: usize,
+    #[serde(default)]
+    hidden_size: usize,
+    #[serde(default)]
+    head_dim: usize,
 }
 
 const SOT_TOKEN: &str = "<|startoftranscript|>";
@@ -1079,6 +1120,7 @@ fn prefill_merged_decoder_kv(
     head_dim: usize,
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
     no_speech_token: Option<u32>,
     sot_index: usize,
     temperature: f32,
@@ -1150,7 +1192,7 @@ fn prefill_merged_decoder_kv(
                 start_slice,
                 eot_token,
                 suppress_mask,
-                true,
+                suppress_blank,
                 temperature,
                 rng,
             ));
@@ -1259,6 +1301,8 @@ fn decode_merged_cached_attempt(
     head_dim: usize,
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
+    max_tokens: usize,
     no_speech_token: Option<u32>,
     sot_index: usize,
     temperature: f32,
@@ -1276,20 +1320,21 @@ fn decode_merged_cached_attempt(
         head_dim,
         eot_token,
         suppress_mask,
+        suppress_blank,
         no_speech_token,
         sot_index,
         temperature,
         rng,
     )?;
     let mut state = GenerationState::new();
-    for step in 0..MAX_DECODE_TOKENS {
+    for step in 0..max_tokens {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(None);
         }
         if state.record(pick, eot_token) {
             break;
         }
-        if step + 1 >= MAX_DECODE_TOKENS {
+        if step + 1 >= max_tokens {
             break;
         }
         pick = merged_decoder_step_with_past(
@@ -1373,6 +1418,9 @@ fn decode_with_fallback(
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
+    max_tokens: usize,
+    temperatures: &[f32],
     no_speech_token: Option<u32>,
     sot_index: usize,
     tokenizer: &Tokenizer,
@@ -1381,7 +1429,7 @@ fn decode_with_fallback(
     let mut use_cached = decoder_is_merged || decoder_past.is_some();
     let mut rng = decode_rng_from_prompt(prompt);
     let mut best_outcome: Option<(u8, f32, DecodeOutcome)> = None;
-    for &temperature in &FALLBACK_TEMPERATURES {
+    for &temperature in temperatures {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(DecodeOutcome::empty(temperature));
         }
@@ -1394,6 +1442,8 @@ fn decode_with_fallback(
                 head_dim,
                 eot_token,
                 suppress_mask,
+                suppress_blank,
+                max_tokens,
                 no_speech_token,
                 sot_index,
                 temperature,
@@ -1601,6 +1651,7 @@ pub fn resolve_whisper_onnx_paths(
 }
 
 pub struct WhisperStt {
+    arch: SttArch,
     backend: WhisperBackend,
     tokenizer: Tokenizer,
     config: Config,
@@ -1616,8 +1667,8 @@ pub struct WhisperStt {
 }
 
 impl WhisperStt {
-    /// Loads Whisper using automatic hardware selection: INT8 quantized models run on CPU,
-    /// while non-quantized FP32/FP16 models try DirectML GPU with CPU fallback.
+    /// Loads Whisper or Moonshine v2 using automatic hardware selection: INT8 quantized
+    /// models run on CPU, while non-quantized FP32/FP16 models try DirectML GPU with CPU fallback.
     pub fn load(model_dir: &Path, language: &str) -> Result<Self> {
         let config_path = model_dir.join("config.json");
         let tokenizer_path = model_dir.join("tokenizer.json");
@@ -1627,45 +1678,80 @@ impl WhisperStt {
         let config: Config = serde_json::from_str(&config_str)
             .with_context(|| format!("failed to parse {}", config_path.display()))?;
 
-        let tokenizer = Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("failed to load Whisper tokenizer: {e}"))?;
-
-        let mel_filters = build_mel_filters(config.num_mel_bins, N_FFT, SAMPLE_RATE);
-
-        let token_id = |tok: &str| -> Result<u32> {
-            tokenizer
-                .token_to_id(tok)
-                .with_context(|| format!("Whisper tokenizer missing token {tok}"))
-        };
-
-        let sot_token = token_id(SOT_TOKEN)?;
-        let eot_token = token_id(EOT_TOKEN)?;
-        let transcribe_token = token_id(TRANSCRIBE_TOKEN)?;
-        let no_timestamps_token = token_id(NO_TIMESTAMPS_TOKEN)?;
-        // Hugging Face's converted Whisper tokenizers label the no-speech token
-        // `<|nocaptions|>` for English-only models and `<|nospeech|>` for multilingual ones.
-        let no_speech_token = tokenizer
-            .token_to_id("<|nospeech|>")
-            .or_else(|| tokenizer.token_to_id("<|nocaptions|>"));
-
-        let norm_lang = {
-            let lowered = language.trim().to_ascii_lowercase();
-            let base = lowered.split(['-', '_']).next().unwrap_or("");
-            match base {
-                "english" => "en".to_owned(),
-                other => other.to_owned(),
-            }
-        };
-        let language_token = if config.vocab_size >= 51865 && !norm_lang.is_empty() {
-            tokenizer.token_to_id(&format!("<|{norm_lang}|>"))
+        let arch = if config
+            .model_type
+            .to_ascii_lowercase()
+            .starts_with("moonshine")
+        {
+            SttArch::Moonshine
         } else {
-            None
+            SttArch::Whisper
         };
-        let prompt_enabled = norm_lang.starts_with("en");
+
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("failed to load STT tokenizer: {e}"))?;
+
+        let (
+            mel_filters,
+            sot_token,
+            eot_token,
+            transcribe_token,
+            no_timestamps_token,
+            no_speech_token,
+            language_token,
+            prompt_enabled,
+        ) = if arch == SttArch::Moonshine {
+            let sot = config
+                .decoder_start_token_id
+                .or(config.bos_token_id)
+                .unwrap_or(1);
+            let eot = config.eos_token_id.unwrap_or(2);
+            (Vec::new(), sot, eot, sot, sot, None, None, false)
+        } else {
+            let mel_filters = build_mel_filters(config.num_mel_bins, N_FFT, SAMPLE_RATE);
+            let token_id = |tok: &str| -> Result<u32> {
+                tokenizer
+                    .token_to_id(tok)
+                    .with_context(|| format!("Whisper tokenizer missing token {tok}"))
+            };
+            let sot_token = token_id(SOT_TOKEN)?;
+            let eot_token = token_id(EOT_TOKEN)?;
+            let transcribe_token = token_id(TRANSCRIBE_TOKEN)?;
+            let no_timestamps_token = token_id(NO_TIMESTAMPS_TOKEN)?;
+            // Hugging Face's converted Whisper tokenizers label the no-speech token
+            // `<|nocaptions|>` for English-only models and `<|nospeech|>` for multilingual ones.
+            let no_speech_token = tokenizer
+                .token_to_id("<|nospeech|>")
+                .or_else(|| tokenizer.token_to_id("<|nocaptions|>"));
+
+            let norm_lang = {
+                let lowered = language.trim().to_ascii_lowercase();
+                let base = lowered.split(['-', '_']).next().unwrap_or("");
+                match base {
+                    "english" => "en".to_owned(),
+                    other => other.to_owned(),
+                }
+            };
+            let language_token = if config.vocab_size >= 51865 && !norm_lang.is_empty() {
+                tokenizer.token_to_id(&format!("<|{norm_lang}|>"))
+            } else {
+                None
+            };
+            let prompt_enabled = norm_lang.starts_with("en");
+            (
+                mel_filters,
+                sot_token,
+                eot_token,
+                transcribe_token,
+                no_timestamps_token,
+                no_speech_token,
+                language_token,
+                prompt_enabled,
+            )
+        };
         let prompt_tokens = Vec::new();
 
-        // Prefer ONNX Whisper (OpenVINO NPU encoder + DirectML GPU minimum-power decoder)
-        // to keep Whisper off the CPU; prefer quantized ONNX variants to cut RAM usage.
+        // Prefer quantized ONNX variants to keep RAM usage low while falling back to FP32.
         let onnx_dir = model_dir.join("onnx");
         let (encoder_path, decoder_path, decoder_past_path) =
             resolve_whisper_onnx_paths(&onnx_dir);
@@ -1674,6 +1760,7 @@ impl WhisperStt {
             (encoder_path.as_deref(), decoder_path.as_deref())
         {
             match Self::load_onnx_backend(
+                arch,
                 &config,
                 &tokenizer,
                 &onnx_dir,
@@ -1688,19 +1775,20 @@ impl WhisperStt {
                 Ok(onnx_backend) => onnx_backend,
                 Err(err) => {
                     return Err(err.context(format!(
-                        "ONNX Whisper load failed in {}",
+                        "ONNX STT load failed in {}",
                         model_dir.display()
                     )));
                 }
             }
         } else {
             anyhow::bail!(
-                "Whisper ONNX files not found in {}",
+                "STT ONNX files not found in {}",
                 model_dir.display()
             );
         };
 
         let stt = Self {
+            arch,
             backend,
             tokenizer,
             config,
@@ -1717,10 +1805,11 @@ impl WhisperStt {
 
         tracing::info!(
             dir = %model_dir.display(),
+            arch = ?stt.arch,
             device = %stt.active_device_summary(),
             mel_bins = stt.config.num_mel_bins,
             multilingual = stt.language_token.is_some(),
-            "loaded local Whisper STT model"
+            "loaded local ONNX STT model"
         );
 
         Ok(stt)
@@ -1728,6 +1817,7 @@ impl WhisperStt {
 
     #[allow(clippy::too_many_arguments)]
     fn load_onnx_backend(
+        arch: SttArch,
         config: &Config,
         tokenizer: &Tokenizer,
         _onnx_dir: &Path,
@@ -1740,40 +1830,42 @@ impl WhisperStt {
         no_timestamps_token: u32,
     ) -> Result<WhisperBackend> {
         let mut lib_suppress_mask = vec![false; config.vocab_size];
-        for &tok in &config.suppress_tokens {
-            if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
-                *slot = true;
+        if arch == SttArch::Whisper {
+            for &tok in &config.suppress_tokens {
+                if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
+                    *slot = true;
+                }
             }
-        }
-        // Fallback when config.json omits suppress_tokens (common for HuggingFace repos):
-        // suppress non-speech bracket/symbol tokens Whisper hallucinates on noise.
-        if config.suppress_tokens.is_empty() {
-            for sym in [
-                "[", "]", "(", ")", "\u{266a}", "\u{266b}", "*", "#", "~", "^", "|", "_", "\\",
-            ] {
-                if let Ok(enc) = tokenizer.encode(sym, false) {
-                    let ids = enc.get_ids();
-                    if let Some(&id0) = ids.first()
-                        && ids.len() == 1
-                        && let Some(slot) = lib_suppress_mask.get_mut(id0 as usize)
-                    {
-                        *slot = true;
+            // Fallback when config.json omits suppress_tokens (common for HuggingFace repos):
+            // suppress non-speech bracket/symbol tokens Whisper hallucinates on noise.
+            if config.suppress_tokens.is_empty() {
+                for sym in [
+                    "[", "]", "(", ")", "\u{266a}", "\u{266b}", "*", "#", "~", "^", "|", "_", "\\",
+                ] {
+                    if let Ok(enc) = tokenizer.encode(sym, false) {
+                        let ids = enc.get_ids();
+                        if let Some(&id0) = ids.first()
+                            && ids.len() == 1
+                            && let Some(slot) = lib_suppress_mask.get_mut(id0 as usize)
+                        {
+                            *slot = true;
+                        }
                     }
                 }
             }
-        }
-        for tok in [sot_token, transcribe_token, no_timestamps_token] {
-            if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
+            for tok in [sot_token, transcribe_token, no_timestamps_token] {
+                if let Some(slot) = lib_suppress_mask.get_mut(tok as usize) {
+                    *slot = true;
+                }
+            }
+            // Suppress all Whisper special/control/timestamp tokens after eot_token so they
+            // can never leak into decoded text even when config.json omits suppress_tokens.
+            for slot in lib_suppress_mask.iter_mut().skip(eot_token as usize + 1) {
                 *slot = true;
             }
-        }
-        // Suppress all Whisper special/control/timestamp tokens after eot_token so they
-        // can never leak into decoded text even when config.json omits suppress_tokens.
-        for slot in lib_suppress_mask.iter_mut().skip(eot_token as usize + 1) {
-            *slot = true;
-        }
-        if let Some(slot) = lib_suppress_mask.get_mut(eot_token as usize) {
-            *slot = false;
+            if let Some(slot) = lib_suppress_mask.get_mut(eot_token as usize) {
+                *slot = false;
+            }
         }
 
         let cpu_threads = optimal_cpu_threads();
@@ -1800,7 +1892,12 @@ impl WhisperStt {
                     }
                 }
                 ExecutionDevice::Cpu => {
-                    match build_whisper_encoder_cpu_session(encoder_path, Some(cpu_threads)) {
+                    let enc_res = if arch == SttArch::Moonshine {
+                        build_cpu_session(encoder_path, Some(cpu_threads))
+                    } else {
+                        build_whisper_encoder_cpu_session(encoder_path, Some(cpu_threads))
+                    };
+                    match enc_res {
                         Ok(encoder) => match build_cpu_session(decoder_path, Some(cpu_threads)) {
                             Ok(decoder) => Ok((
                                 encoder,
@@ -1809,10 +1906,10 @@ impl WhisperStt {
                                 ExecutionDevice::Cpu,
                             )),
                             Err(err) => {
-                                Err(err.context("failed to load ONNX Whisper decoder on CPU"))
+                                Err(err.context("failed to load ONNX STT decoder on CPU"))
                             }
                         },
-                        Err(err) => Err(err.context("failed to load ONNX Whisper encoder on CPU")),
+                        Err(err) => Err(err.context("failed to load ONNX STT encoder on CPU")),
                     }
                 }
             };
@@ -1905,6 +2002,10 @@ impl WhisperStt {
 
     /// Returns a human-readable description of the active execution provider(s).
     pub fn active_device_summary(&self) -> String {
+        let prefix = match self.arch {
+            SttArch::Moonshine => "Moonshine ONNX",
+            SttArch::Whisper => "ONNX",
+        };
         match &self.backend {
             WhisperBackend::Onnx {
                 encoder_device,
@@ -1913,7 +2014,7 @@ impl WhisperStt {
                 decoder_is_merged,
                 ..
             } => format!(
-                "ONNX [encoder: {}, decoder: {}{}]",
+                "{prefix} [encoder: {}, decoder: {}{}]",
                 encoder_device.label(),
                 decoder_device.label(),
                 if *decoder_is_merged {
@@ -1930,9 +2031,23 @@ impl WhisperStt {
     /// Precompiles/warms the ONNX encoder and decoder shapes so the first real
     /// transcription does not pay compile/allocation latency on the NPU/GPU.
     pub fn warm_up(&mut self) {
+        let arch = self.arch;
         let n_mels = self.config.num_mel_bins;
-        let num_heads = self.config.decoder_attention_heads.max(1);
-        let head_dim = (self.config.d_model / num_heads).max(1);
+        let num_heads = if arch == SttArch::Moonshine {
+            self.config
+                .decoder_num_key_value_heads
+                .max(self.config.decoder_attention_heads)
+                .max(self.config.num_attention_heads)
+                .max(1)
+        } else {
+            self.config.decoder_attention_heads.max(1)
+        };
+        let head_dim = if arch == SttArch::Moonshine && self.config.head_dim > 0 {
+            self.config.head_dim
+        } else {
+            (self.config.hidden_size.max(self.config.d_model) / num_heads).max(1)
+        };
+        let sot = self.sot_token;
         let eot = self.eot_token;
         let prefill_len =
             self.prompt_tokens.len() + 2 + if self.language_token.is_some() { 2 } else { 0 };
@@ -1950,6 +2065,74 @@ impl WhisperStt {
             return;
         };
         let started = std::time::Instant::now();
+        if arch == SttArch::Moonshine {
+            let pcm = vec![0.0f32; 16_000];
+            let Ok(audio_tensor) = ort::value::Tensor::from_array(([1usize, 16_000usize], pcm))
+            else {
+                return;
+            };
+            let needs_mask = encoder
+                .inputs()
+                .iter()
+                .any(|i| i.name() == "attention_mask");
+            let mut enc_inputs: Vec<(String, SessionInputValue)> = Vec::with_capacity(2);
+            enc_inputs.push((
+                "input_values".to_owned(),
+                SessionInputValue::from(audio_tensor),
+            ));
+            if needs_mask {
+                let mask = vec![1i64; 16_000];
+                let Ok(mask_tensor) =
+                    ort::value::Tensor::from_array(([1usize, 16_000usize], mask))
+                else {
+                    return;
+                };
+                enc_inputs.push((
+                    "attention_mask".to_owned(),
+                    SessionInputValue::from(mask_tensor),
+                ));
+            }
+            let Ok(enc_outputs) = encoder.run(enc_inputs) else {
+                return;
+            };
+            let Some(enc_tensor) = enc_outputs.into_iter().next().map(|(_, v)| v) else {
+                return;
+            };
+            if *decoder_is_merged {
+                let ids = vec![sot as i64];
+                let mut rng = DecodeRng::new(1);
+                if let Ok((_pick, _ns, mut kv)) = prefill_merged_decoder_kv(
+                    decoder,
+                    &enc_tensor,
+                    &ids,
+                    num_heads,
+                    head_dim,
+                    eot,
+                    suppress_mask,
+                    false,
+                    None,
+                    0,
+                    0.0,
+                    &mut rng,
+                ) {
+                    let _ = merged_decoder_step_with_past(
+                        decoder,
+                        &enc_tensor,
+                        &mut kv,
+                        sot,
+                        eot,
+                        suppress_mask,
+                        0.0,
+                        &mut rng,
+                    );
+                    tracing::info!(
+                        warm_up_ms = started.elapsed().as_millis(),
+                        "warmed up Moonshine v2 ONNX encoder/merged KV-cache decoder"
+                    );
+                }
+            }
+            return;
+        }
         let mel = vec![0.0f32; n_mels * ENCODER_FRAMES];
         let Ok(mel_tensor) =
             ort::value::Tensor::from_array(([1usize, n_mels, ENCODER_FRAMES], mel))
@@ -1973,6 +2156,7 @@ impl WhisperStt {
                 head_dim,
                 eot,
                 suppress_mask,
+                true,
                 None,
                 0,
                 0.0,
@@ -2106,66 +2290,158 @@ impl WhisperStt {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Ok(String::new());
                 }
-                let n_mels = self.config.num_mel_bins;
-                let num_heads = self.config.decoder_attention_heads.max(1);
-                let head_dim = (self.config.d_model / num_heads).max(1);
-                let mel = compute_whisper_log_mel(n_mels, pcm_16k, &self.mel_filters);
-                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Ok(String::new());
+                if self.arch == SttArch::Moonshine {
+                    let padded = pad_moonshine_audio(pcm_16k);
+                    let padded_len = padded.len();
+                    let audio_tensor =
+                        ort::value::Tensor::from_array(([1usize, padded_len], padded)).map_err(
+                            |e| anyhow::anyhow!("failed to build Moonshine input_values: {e}"),
+                        )?;
+                    let needs_mask = encoder
+                        .inputs()
+                        .iter()
+                        .any(|i| i.name() == "attention_mask");
+                    let mut enc_inputs: Vec<(String, SessionInputValue)> = Vec::with_capacity(2);
+                    enc_inputs.push((
+                        "input_values".to_owned(),
+                        SessionInputValue::from(audio_tensor),
+                    ));
+                    if needs_mask {
+                        let mask = vec![1i64; padded_len];
+                        let mask_tensor =
+                            ort::value::Tensor::from_array(([1usize, padded_len], mask)).map_err(
+                                |e| anyhow::anyhow!("failed to build Moonshine attention_mask: {e}"),
+                            )?;
+                        enc_inputs.push((
+                            "attention_mask".to_owned(),
+                            SessionInputValue::from(mask_tensor),
+                        ));
+                    }
+                    let enc_started = std::time::Instant::now();
+                    let enc_outputs = encoder
+                        .run(enc_inputs)
+                        .map_err(|e| anyhow::anyhow!("Moonshine ONNX encoder failed: {e}"))?;
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Ok(String::new());
+                    }
+                    let enc_tensor = enc_outputs
+                        .into_iter()
+                        .next()
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Moonshine ONNX encoder returned no hidden states")
+                        })?;
+                    let encoder_ms = enc_started.elapsed().as_millis();
+                    let dec_started = std::time::Instant::now();
+                    let num_heads = self
+                        .config
+                        .decoder_num_key_value_heads
+                        .max(self.config.decoder_attention_heads)
+                        .max(self.config.num_attention_heads)
+                        .max(1);
+                    let head_dim = if self.config.head_dim > 0 {
+                        self.config.head_dim
+                    } else {
+                        (self.config.hidden_size.max(self.config.d_model) / num_heads).max(1)
+                    };
+                    let prompt_i64 = [self.sot_token as i64];
+                    let max_tokens =
+                        ((padded_len / 16_000).max(1) * 16).clamp(32, MAX_DECODE_TOKENS);
+                    let outcome = decode_with_fallback(
+                        decoder,
+                        decoder_past.as_mut(),
+                        *decoder_is_merged,
+                        num_heads,
+                        head_dim,
+                        &enc_tensor,
+                        &prompt_i64,
+                        eot_token,
+                        suppress_mask,
+                        false,
+                        max_tokens,
+                        &[0.0],
+                        None,
+                        0,
+                        &self.tokenizer,
+                        cancel,
+                    )?;
+                    tracing::debug!(
+                        audio_ms = padded_len / 16,
+                        generated = outcome.tokens.len(),
+                        encoder_ms,
+                        decoder_ms = dec_started.elapsed().as_millis(),
+                        "moonshine ONNX transcription complete"
+                    );
+                    outcome.tokens
+                } else {
+                    let n_mels = self.config.num_mel_bins;
+                    let num_heads = self.config.decoder_attention_heads.max(1);
+                    let head_dim = (self.config.d_model / num_heads).max(1);
+                    let mel = compute_whisper_log_mel(n_mels, pcm_16k, &self.mel_filters);
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Ok(String::new());
+                    }
+                    let mel_tensor =
+                        ort::value::Tensor::from_array(([1usize, n_mels, ENCODER_FRAMES], mel))
+                            .map_err(|e| {
+                                anyhow::anyhow!("failed to build encoder input tensor: {e}")
+                            })?;
+
+                    let enc_started = std::time::Instant::now();
+                    let enc_outputs = encoder
+                        .run(ort::inputs!["input_features" => mel_tensor])
+                        .map_err(|e| anyhow::anyhow!("Whisper ONNX encoder inference failed: {e}"))?;
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                        return Ok(String::new());
+                    }
+                    let enc_tensor = enc_outputs
+                        .into_iter()
+                        .next()
+                        .map(|(_, v)| v)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Whisper ONNX encoder returned no hidden states")
+                        })?;
+
+                    let encoder_ms = enc_started.elapsed().as_millis();
+                    let dec_started = std::time::Instant::now();
+
+                    let prompt_tokens_len = prompt_tokens.len();
+                    let prompt_i64: Vec<i64> = prompt_tokens.iter().map(|&t| t as i64).collect();
+                    let kv_cache = *decoder_is_merged || decoder_past.is_some();
+                    let outcome = decode_with_fallback(
+                        decoder,
+                        decoder_past.as_mut(),
+                        *decoder_is_merged,
+                        num_heads,
+                        head_dim,
+                        &enc_tensor,
+                        &prompt_i64,
+                        eot_token,
+                        suppress_mask,
+                        true,
+                        MAX_DECODE_TOKENS,
+                        &FALLBACK_TEMPERATURES,
+                        no_speech_token,
+                        sot_index,
+                        &self.tokenizer,
+                        cancel,
+                    )?;
+
+                    tracing::debug!(
+                        prompt_tokens = self.prompt_tokens.len(),
+                        prompt_len = prompt_tokens_len,
+                        generated = outcome.tokens.len(),
+                        kv_cache,
+                        temperature = outcome.temperature,
+                        avg_logprob = outcome.avg_logprob,
+                        compression_ratio = outcome.compression_ratio,
+                        no_speech_prob = outcome.no_speech_prob,
+                        encoder_ms,
+                        decoder_ms = dec_started.elapsed().as_millis(),
+                        "whisper ONNX transcription complete"
+                    );
+                    outcome.tokens
                 }
-                let mel_tensor =
-                    ort::value::Tensor::from_array(([1usize, n_mels, ENCODER_FRAMES], mel))
-                        .map_err(|e| anyhow::anyhow!("failed to build encoder input tensor: {e}"))?;
-
-                let enc_started = std::time::Instant::now();
-                let enc_outputs = encoder
-                    .run(ort::inputs!["input_features" => mel_tensor])
-                    .map_err(|e| anyhow::anyhow!("Whisper ONNX encoder inference failed: {e}"))?;
-                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return Ok(String::new());
-                }
-                let enc_tensor = enc_outputs
-                    .into_iter()
-                    .next()
-                    .map(|(_, v)| v)
-                    .ok_or_else(|| anyhow::anyhow!("Whisper ONNX encoder returned no hidden states"))?;
-
-                let encoder_ms = enc_started.elapsed().as_millis();
-                let dec_started = std::time::Instant::now();
-
-                let prompt_tokens_len = prompt_tokens.len();
-                let prompt_i64: Vec<i64> = prompt_tokens.iter().map(|&t| t as i64).collect();
-                let kv_cache = *decoder_is_merged || decoder_past.is_some();
-                let outcome = decode_with_fallback(
-                    decoder,
-                    decoder_past.as_mut(),
-                    *decoder_is_merged,
-                    num_heads,
-                    head_dim,
-                    &enc_tensor,
-                    &prompt_i64,
-                    eot_token,
-                    suppress_mask,
-                    no_speech_token,
-                    sot_index,
-                    &self.tokenizer,
-                    cancel,
-                )?;
-
-                tracing::debug!(
-                    prompt_tokens = self.prompt_tokens.len(),
-                    prompt_len = prompt_tokens_len,
-                    generated = outcome.tokens.len(),
-                    kv_cache,
-                    temperature = outcome.temperature,
-                    avg_logprob = outcome.avg_logprob,
-                    compression_ratio = outcome.compression_ratio,
-                    no_speech_prob = outcome.no_speech_prob,
-                    encoder_ms,
-                    decoder_ms = dec_started.elapsed().as_millis(),
-                    "whisper ONNX transcription complete"
-                );
-                outcome.tokens
             }
         };
 

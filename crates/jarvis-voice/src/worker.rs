@@ -44,6 +44,9 @@ pub enum VoiceCommand {
     GoToStandby,
     /// Sensitivity threshold for goodbye / sleep phrase matching (`goodbye_threshold`).
     SetGoodbyeThreshold(f32),
+    /// Tells the voice worker whether the HUD or an active turn is visible so
+    /// natural goodbye/dismissal phrases are transcribed without requiring "Jarvis" first.
+    SetHudActive(bool),
     /// Update follow-up listening live without restarting the voice worker.
     SetFollowUp(bool),
     /// Mute or unmute microphone processing.
@@ -151,7 +154,8 @@ impl VoiceHandle {
             | VoiceCommand::ListenNow { .. }
             | VoiceCommand::CancelListening
             | VoiceCommand::SetFollowUp(_)
-            | VoiceCommand::SetGoodbyeThreshold(_) => {
+            | VoiceCommand::SetGoodbyeThreshold(_)
+            | VoiceCommand::SetHudActive(_) => {
                 let _ = self.cmd_tx.send(cmd);
             }
         }
@@ -1059,6 +1063,7 @@ fn run_audio_loop(
     let mut soft_candidate_absent_since: Option<Instant> = None;
     let wake_cooldown = Duration::from_millis(settings.wake_word.cooldown_ms);
     let mut goodbye_threshold = settings.wake_word.goodbye_threshold;
+    let mut hud_active = false;
     let min_speech_samples = ((vad_cfg.min_speech_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
 
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(
@@ -1217,7 +1222,9 @@ fn run_audio_loop(
                         continue;
                     }
                     let text = text.trim();
-                    if is_standby_sleep_phrase_with_threshold(text, goodbye_threshold) {
+                    let sleep_hit = is_standby_sleep_phrase_with_threshold(text, goodbye_threshold)
+                        || (hud_active && is_sleep_phrase_with_threshold(text, goodbye_threshold));
+                    if sleep_hit {
                         peek_cancel.store(true, Ordering::Release);
                         wake_epoch.fetch_add(1, Ordering::AcqRel);
                         if let Some(det) = wake_detector.as_mut() {
@@ -1303,6 +1310,7 @@ fn run_audio_loop(
                     let text = text.trim();
                     let wake_match = match_wake_phrase(text);
                     let sleep_hit = is_standby_sleep_phrase_with_threshold(text, goodbye_threshold)
+                        || (hud_active && is_sleep_phrase_with_threshold(text, goodbye_threshold))
                         || matches!(
                             &wake_match,
                             Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
@@ -1712,6 +1720,9 @@ fn run_audio_loop(
                 VoiceCommand::SetGoodbyeThreshold(threshold) => {
                     goodbye_threshold = threshold;
                 }
+                VoiceCommand::SetHudActive(active) => {
+                    hud_active = active;
+                }
                 VoiceCommand::TurnFinished { expect_reply } => {
                     wake_prompt.cancel();
                     standby_recorder.reset();
@@ -2106,7 +2117,7 @@ fn run_audio_loop(
                             {
                                 barge_in_peeks_done = 1;
                                 let partial = barge_in_recorder.current_audio();
-                                if crate::audio::rms_level(partial) >= 0.010 {
+                                if crate::audio::rms_level(partial) >= 0.004 {
                                     let _ = stt_lo_tx.send(SttJob::BargeInPeek {
                                         clip: partial.to_vec(),
                                         epoch: wake_epoch.load(Ordering::Acquire),
@@ -2121,7 +2132,7 @@ fn run_audio_loop(
                         Some(UtteranceEvent::Completed(audio)) => {
                             barge_in_peeks_done = 0;
                             vad.reset_state();
-                            if crate::audio::rms_level(&audio) < 0.010 {
+                            if crate::audio::rms_level(&audio) < 0.004 {
                                 continue;
                             }
                             peek_cancel.store(true, Ordering::Release);
@@ -2204,7 +2215,7 @@ fn run_audio_loop(
                                 if soft_candidate_present {
                                     standby_recorder.mark_candidate();
                                 }
-                                if standby_recorder.candidate_seen()
+                                if (standby_recorder.candidate_seen() || hud_active)
                                     && !standby_visual_wake_emitted
                                     && standby_peeks_done < 1
                                     && !stt_busy.load(Ordering::Acquire)
@@ -2238,8 +2249,10 @@ fn run_audio_loop(
                             standby_visual_wake_emitted = false;
                             vad.reset_state();
                             // Background speech/TV with no openWakeWord candidate must
-                            // never invoke Whisper; only candidate utterances fall back.
-                            if !candidate_heard || crate::audio::rms_level(&audio) < 0.001 {
+                            // never invoke STT when idle; allow it while the HUD/turn is active.
+                            if (!candidate_heard && !hud_active)
+                                || crate::audio::rms_level(&audio) < 0.001
+                            {
                                 continue;
                             }
                             peek_cancel.store(true, Ordering::Release);

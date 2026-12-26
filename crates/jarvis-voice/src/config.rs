@@ -180,7 +180,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
-            repo_id: "distil-whisper/distil-medium.en".to_owned(),
+            repo_id: "Workmind/moonshine-streaming-small-ONNX".to_owned(),
             language: "en".to_owned(),
             low_latency: false,
             custom_vocabulary: Vec::new(),
@@ -255,14 +255,13 @@ impl ModelPaths {
             {
                 dir.clone()
             } else {
-                let small = root.join("whisper").join("openai__whisper-small.en");
-                let base = root.join("whisper").join("openai__whisper-base.en");
-                if small.is_dir() {
-                    small
-                } else if base.is_dir() {
-                    base
+                let moonshine = root
+                    .join("whisper")
+                    .join("Workmind__moonshine-streaming-small-ONNX");
+                if moonshine.is_dir() {
+                    moonshine
                 } else {
-                    preferred.unwrap_or(small)
+                    preferred.unwrap_or(moonshine)
                 }
             }
         };

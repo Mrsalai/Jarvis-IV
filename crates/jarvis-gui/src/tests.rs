@@ -1072,3 +1072,13 @@ fn load_gui_config_recovers_from_bak_and_preserves_corrupt_file() {
     assert!(!fallback.configured);
     assert!(settings_path.with_file_name("settings.toml.corrupt").is_file());
 }
+
+#[test]
+fn moonshine_model_label_round_trip() {
+    use crate::wizard::{parse_whisper_model, whisper_model_label};
+
+    let repo = "Workmind/moonshine-streaming-small-ONNX";
+    let label = whisper_model_label(repo);
+    assert_eq!(label, "Moonshine v2 Small (ONNX — 158 MB)");
+    assert_eq!(parse_whisper_model(label), repo);
+}

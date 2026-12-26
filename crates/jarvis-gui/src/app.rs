@@ -481,6 +481,7 @@ pub struct JarvisGuiApp {
     hud_window: Option<window::Id>,
     hud_raw_id: Option<u64>,
     hud_visible: bool,
+    last_voice_hud_active: bool,
     hud_closing: bool,
     hud_hide_after_clear_frame: bool,
     hud_position: Option<Point>,
@@ -686,6 +687,7 @@ impl JarvisGuiApp {
             hud_window,
             hud_raw_id: None,
             hud_visible: hud_visible_init,
+            last_voice_hud_active: false,
             hud_closing: false,
             hud_hide_after_clear_frame: false,
             hud_position,
@@ -818,6 +820,14 @@ impl JarvisGuiApp {
                     .clamp(0.001, 0.1);
                 self.last_frame = now;
                 let mut tasks: Vec<Task<Message>> = Vec::new();
+                let voice_hud_active =
+                    self.hud_visible || self.reactor_phase == ReactorPhase::Thinking;
+                if voice_hud_active != self.last_voice_hud_active
+                    && let Some(worker) = &self.voice_worker
+                {
+                    worker.send(VoiceCommand::SetHudActive(voice_hud_active));
+                    self.last_voice_hud_active = voice_hud_active;
+                }
                 if self.hud_visible {
                     if self.hud_closing {
                         if self.hud_hide_after_clear_frame {
@@ -4135,6 +4145,7 @@ impl JarvisGuiApp {
         match spawn_voice_worker(voice_cfg.clone(), models_root, None) {
             Ok(handle) => {
                 self.voice_worker = Some(handle);
+                self.last_voice_hud_active = false;
                 self.spawned_voice_config = Some(voice_cfg);
                 if !self.paused && !self.emergency_stop {
                     self.reactor_phase = ReactorPhase::Standby;
