@@ -908,6 +908,10 @@ fn model_paths_resolve_returns_configured_dir_when_none_exist() {
 #[test]
 fn moonshine_v2_repo_mapping_and_download_specs() {
     assert_eq!(
+        whisper_onnx_repo("Immortalizer/moonshine-streaming-medium-onnx").as_deref(),
+        Some("Immortalizer/moonshine-streaming-medium-onnx")
+    );
+    assert_eq!(
         whisper_onnx_repo("Workmind/moonshine-streaming-small-ONNX").as_deref(),
         Some("Workmind/moonshine-streaming-small-ONNX")
     );
@@ -917,7 +921,7 @@ fn moonshine_v2_repo_mapping_and_download_specs() {
     );
 
     let mut settings = JarvisVoiceSettings::default();
-    settings.stt.repo_id = "Workmind/moonshine-streaming-small-ONNX".to_owned();
+    settings.stt.repo_id = "Immortalizer/moonshine-streaming-medium-onnx".to_owned();
     let dir = std::env::temp_dir().join("jarvis_moonshine_specs_test");
     let specs = build_download_specs(&dir, &settings, false);
     let stt_specs: Vec<_> = specs
@@ -927,13 +931,51 @@ fn moonshine_v2_repo_mapping_and_download_specs() {
     assert_eq!(stt_specs.len(), 4);
     assert!(stt_specs.iter().all(|s| s.label.starts_with("Moonshine")));
     assert!(stt_specs.iter().any(|s| {
-        s.url == "https://huggingface.co/Workmind/moonshine-streaming-small-ONNX/resolve/main/onnx/encoder_model_quantized.onnx"
+        s.url == "https://huggingface.co/Mazino0/moonshine-streaming-medium-onnx/resolve/main/config.json"
+            && s.dest.ends_with("config.json")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/tokenizer.json"
+            && s.dest.ends_with("tokenizer.json")
+    }));
+    assert!(stt_specs.iter().any(|s| {
+        s.url == "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/encoder_model_quantized.onnx"
             && s.dest.ends_with("encoder_model_quantized.onnx")
     }));
     assert!(stt_specs.iter().any(|s| {
-        s.url == "https://huggingface.co/Workmind/moonshine-streaming-small-ONNX/resolve/main/onnx/decoder_model_merged_quantized.onnx"
+        s.url == "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/decoder_model_merged_quantized.onnx"
             && s.dest.ends_with("decoder_model_merged_quantized.onnx")
     }));
+}
+
+#[test]
+fn condition_audio_for_moonshine_trims_trailing_silence_without_overboosting() {
+    use crate::stt::condition_audio_for_moonshine;
+
+    let dead_air = vec![0.0f32; 8_000];
+    assert!(condition_audio_for_moonshine(&dead_air).is_none());
+
+    let mut pcm = vec![0.0f32; 4_800]; // 300 ms leading silence
+    for i in 0..8_000 {
+        pcm.push((i as f32 * 0.08).sin() * 0.12); // 500 ms normal speech
+    }
+    pcm.resize(pcm.len() + 12_800, 0.0); // 800 ms trailing silence
+    let orig_len = pcm.len();
+
+    let out = condition_audio_for_moonshine(&pcm);
+    assert!(out.is_some());
+    if let Some(trimmed) = out {
+        assert!(
+            trimmed.len() < orig_len - 8_000,
+            "expected excess silence to be trimmed, got {} vs {orig_len}",
+            trimmed.len()
+        );
+        let peak = trimmed.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak < 0.25,
+            "normal speech must not be boosted aggressively, peak={peak}"
+        );
+    }
 }
 
 #[test]

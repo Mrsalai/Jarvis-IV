@@ -93,16 +93,16 @@ pub const TTS_VOICES: &[&str] = &[
     "bm_george",
 ];
 
-/// Supported STT models downloadable from Hugging Face (Moonshine v2 Small only).
-pub const WHISPER_MODELS: &[&str] = &["Workmind/moonshine-streaming-small-ONNX"];
+/// Supported STT models downloadable from Hugging Face (Moonshine v2 Medium only).
+pub const WHISPER_MODELS: &[&str] = &["Immortalizer/moonshine-streaming-medium-onnx"];
 
 /// Display labels for [`WHISPER_MODELS`].
-pub const WHISPER_MODEL_LABELS: &[&str] = &["Moonshine v2 Small (ONNX — 158 MB)"];
+pub const WHISPER_MODEL_LABELS: &[&str] = &["Moonshine v2 Medium (ONNX — 367 MB)"];
 
 /// Maps a Hugging Face STT repo ID to its UI display label.
 pub fn whisper_model_label(repo_id: &str) -> &str {
     match repo_id {
-        "Workmind/moonshine-streaming-small-ONNX" => "Moonshine v2 Small (ONNX — 158 MB)",
+        "Immortalizer/moonshine-streaming-medium-onnx" => "Moonshine v2 Medium (ONNX — 367 MB)",
         other => other,
     }
 }
@@ -110,7 +110,7 @@ pub fn whisper_model_label(repo_id: &str) -> &str {
 /// Maps a UI display label back to its canonical Hugging Face STT repo ID.
 pub fn parse_whisper_model(label: &str) -> &str {
     match label.trim() {
-        "Moonshine v2 Small (ONNX — 158 MB)" => "Workmind/moonshine-streaming-small-ONNX",
+        "Moonshine v2 Medium (ONNX — 367 MB)" => "Immortalizer/moonshine-streaming-medium-onnx",
         other => other,
     }
 }

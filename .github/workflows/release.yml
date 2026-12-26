@@ -56,7 +56,7 @@ jobs:
           prompt_delay_ms = 550
 
           [jarvis_voice.stt]
-          repo_id = "Workmind/moonshine-streaming-small-ONNX"
+          repo_id = "Immortalizer/moonshine-streaming-medium-onnx"
           language = "en"
           compute_device = "auto"
           low_latency = false

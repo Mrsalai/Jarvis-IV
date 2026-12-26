@@ -284,6 +284,105 @@ pub fn clean_transcript(raw: &str) -> String {
     normalize_jarvis_transcript(&collapsed)
 }
 
+/// DC-blocks, trims excess leading/trailing silence (keeping ~100 ms pre / ~120 ms post
+/// margin), and avoids aggressive gain amplification so Moonshine v2's raw-audio frontend
+/// (`do_normalize = false`) never gets blown-up room noise or long trailing dead air.
+pub(crate) fn condition_audio_for_moonshine(pcm_16k: &[f32]) -> Option<Vec<f32>> {
+    if pcm_16k.len() < 1600 {
+        return None;
+    }
+    const ALPHA: f32 = 0.995;
+    let mut prev_x = pcm_16k
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let mut prev_y = 0.0f32;
+    let mut out = Vec::with_capacity(pcm_16k.len());
+    let mut sum_sq = 0.0f64;
+    let mut active_sq = 0.0f64;
+    let mut active_count = 0usize;
+    let mut peak = 0.0f32;
+
+    for &x in pcm_16k {
+        let xf = if x.is_finite() { x } else { 0.0 };
+        let y = ALPHA * (prev_y + xf - prev_x);
+        prev_x = xf;
+        prev_y = y;
+        out.push(y);
+        let sq = (y as f64) * (y as f64);
+        sum_sq += sq;
+        let a = y.abs();
+        if a >= 0.004 {
+            active_sq += sq;
+            active_count += 1;
+        }
+        if a > peak {
+            peak = a;
+        }
+    }
+
+    let rms = (sum_sq / pcm_16k.len() as f64).sqrt() as f32;
+    if rms < 0.0012 && peak < 0.006 {
+        return None;
+    }
+    let active_rms = if active_count >= 160 {
+        (active_sq / active_count as f64).sqrt() as f32
+    } else {
+        rms
+    };
+
+    // Trim excess leading/trailing silence using 20 ms (320-sample) frames.
+    const FRAME: usize = 320;
+    const PRE_MARGIN: usize = 1_600; // 100 ms
+    const POST_MARGIN: usize = 1_920; // 120 ms
+    let frame_thresh = 0.003_f32.max(active_rms * 0.08);
+    let mut first_active: Option<usize> = None;
+    let mut last_active: usize = 0;
+    for (idx, chunk) in out.chunks(FRAME).enumerate() {
+        let f_rms = (chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
+            / chunk.len().max(1) as f64)
+            .sqrt() as f32;
+        if f_rms >= frame_thresh {
+            let start = idx * FRAME;
+            if first_active.is_none() {
+                first_active = Some(start);
+            }
+            last_active = (start + chunk.len()).min(out.len());
+        }
+    }
+
+    let mut trimmed = if let Some(first) = first_active {
+        let start = first.saturating_sub(PRE_MARGIN);
+        let end = last_active.saturating_add(POST_MARGIN).min(out.len());
+        if end > start && end - start >= 1600 {
+            out.get(start..end).unwrap_or(&out).to_vec()
+        } else {
+            out
+        }
+    } else {
+        out
+    };
+
+    // Leave normal microphone levels untouched; only gently lift ultra-quiet speech
+    // (never 8x) or scale down clipping peaks.
+    let mut gain = 1.0f32;
+    if active_rms < 0.02 && active_rms > 1e-4 {
+        gain = (0.04 / active_rms).min(2.5);
+        if peak > 0.0 && peak * gain > 0.85 {
+            gain = 0.85 / peak;
+        }
+    } else if peak > 0.98 {
+        gain = 0.98 / peak;
+    }
+    if gain.is_finite() && (gain - 1.0).abs() > 0.01 {
+        for s in trimmed.iter_mut() {
+            *s *= gain;
+        }
+    }
+    Some(trimmed)
+}
+
 /// Removes DC offset, gates pure silence (returning `None` so Whisper never hallucinates
 /// `"you"` on dead air), linearly normalizes active-speech RMS toward Whisper's training
 /// loudness with a peak-safe headroom cap (no waveshaping/limiter distortion), and prepends
@@ -2256,7 +2355,12 @@ impl WhisperStt {
         pcm_16k: &[f32],
         cancel: Option<&AtomicBool>,
     ) -> Result<String> {
-        let Some(conditioned) = condition_audio_for_whisper(pcm_16k) else {
+        let conditioned_opt = if self.arch == SttArch::Moonshine {
+            condition_audio_for_moonshine(pcm_16k)
+        } else {
+            condition_audio_for_whisper(pcm_16k)
+        };
+        let Some(conditioned) = conditioned_opt else {
             return Ok(String::new());
         };
         let pcm_16k = conditioned.as_slice();

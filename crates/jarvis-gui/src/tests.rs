@@ -1077,8 +1077,27 @@ fn load_gui_config_recovers_from_bak_and_preserves_corrupt_file() {
 fn moonshine_model_label_round_trip() {
     use crate::wizard::{parse_whisper_model, whisper_model_label};
 
-    let repo = "Workmind/moonshine-streaming-small-ONNX";
+    let repo = "Immortalizer/moonshine-streaming-medium-onnx";
     let label = whisper_model_label(repo);
-    assert_eq!(label, "Moonshine v2 Small (ONNX — 158 MB)");
+    assert_eq!(label, "Moonshine v2 Medium (ONNX — 367 MB)");
     assert_eq!(parse_whisper_model(label), repo);
+}
+
+#[test]
+fn ensure_catalog_model_registers_uncataloged_openrouter_model() {
+    use crate::agent_bridge::ensure_catalog_model;
+    use rig_ecs::model::Models;
+
+    let mut models = Models::default();
+    let reference = "openrouter/deepseek/deepseek-v4.1-flash-1214";
+    ensure_catalog_model(&mut models, reference);
+    let resolved = models.0.catalog().resolve(reference);
+    assert!(resolved.is_ok());
+    if let Ok(found) = resolved {
+        assert!(found.spec.tools);
+        assert!(found.spec.input.image);
+    }
+
+    ensure_catalog_model(&mut models, "unknownvendor/foo");
+    assert!(models.0.catalog().resolve("unknownvendor/foo").is_err());
 }

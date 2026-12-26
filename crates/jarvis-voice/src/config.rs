@@ -180,7 +180,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
-            repo_id: "Workmind/moonshine-streaming-small-ONNX".to_owned(),
+            repo_id: "Immortalizer/moonshine-streaming-medium-onnx".to_owned(),
             language: "en".to_owned(),
             low_latency: false,
             custom_vocabulary: Vec::new(),
@@ -257,7 +257,7 @@ impl ModelPaths {
             } else {
                 let moonshine = root
                     .join("whisper")
-                    .join("Workmind__moonshine-streaming-small-ONNX");
+                    .join("Immortalizer__moonshine-streaming-medium-onnx");
                 if moonshine.is_dir() {
                     moonshine
                 } else {

@@ -17,6 +17,7 @@ use jarvis_desktop::config::DesktopControlConfig;
 use jarvis_desktop::desktop_control;
 use jarvis_persona::{JarvisPersonaSettings, VoiceMode, select_prompt};
 use jarvis_policy::{ActionTier, EmergencyStop, JarvisPolicySettings, app_list_refusal, classify_tool_call};
+use rig_core::catalog::ModelSpec;
 use rig_core::providers::registry::{ConnectOptions, ProviderId};
 use rig_core::streaming::StreamEvent;
 use rig_ecs::model::Models;
@@ -486,6 +487,26 @@ fn run_agent_loop(
     }
 }
 
+pub(crate) fn ensure_catalog_model(models: &mut Models, reference: &str) {
+    if models.0.catalog().resolve(reference).is_ok() {
+        return;
+    }
+    let Some((vendor_part, raw_model)) = reference.split_once('/') else {
+        return;
+    };
+    let vendor = vendor_part.trim().to_ascii_lowercase();
+    let model = raw_model.trim();
+    if model.is_empty() {
+        return;
+    }
+    let Some(provider_id) = ProviderId::catalog(&vendor) else {
+        return;
+    };
+    let mut spec = ModelSpec::new(provider_id, model).with_tools(true);
+    spec.input.image = true;
+    models.0.catalog_mut().insert(spec);
+}
+
 fn apply_llm_config(
     world: &mut World,
     agent: Entity,
@@ -622,6 +643,10 @@ fn apply_llm_config(
         ));
         return;
     };
+
+    if let Some(mut models) = world.get_resource_mut::<Models>() {
+        ensure_catalog_model(&mut models, &model_id);
+    }
 
     let connect_result = world
         .get_resource::<Models>()

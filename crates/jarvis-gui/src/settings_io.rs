@@ -914,8 +914,8 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
             .or_insert(active_key);
     }
     cfg.voice = file.jarvis_voice;
-    if cfg.voice.stt.repo_id != "Workmind/moonshine-streaming-small-ONNX" {
-        cfg.voice.stt.repo_id = "Workmind/moonshine-streaming-small-ONNX".to_owned();
+    if cfg.voice.stt.repo_id != "Immortalizer/moonshine-streaming-medium-onnx" {
+        cfg.voice.stt.repo_id = "Immortalizer/moonshine-streaming-medium-onnx".to_owned();
     }
     if matches!(
         cfg.voice.tts.voice.as_str(),

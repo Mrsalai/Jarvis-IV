@@ -498,6 +498,7 @@ pub struct JarvisGuiApp {
     hud_caption_updated_at: Option<Instant>,
     hud_caption_alpha: f32,
     hud_active_tool: Option<String>,
+    agent_turn_active: bool,
     turn_desktop_action_outcome: Option<(String, bool, String)>,
     turn_action_acknowledged: bool,
     active_turn_id: u64,
@@ -704,6 +705,7 @@ impl JarvisGuiApp {
             hud_caption_updated_at: None,
             hud_caption_alpha: 1.0,
             hud_active_tool: None,
+            agent_turn_active: false,
             turn_desktop_action_outcome: None,
             turn_action_acknowledged: false,
             active_turn_id: 0,
@@ -820,8 +822,7 @@ impl JarvisGuiApp {
                     .clamp(0.001, 0.1);
                 self.last_frame = now;
                 let mut tasks: Vec<Task<Message>> = Vec::new();
-                let voice_hud_active =
-                    self.hud_visible || self.reactor_phase == ReactorPhase::Thinking;
+                let voice_hud_active = self.has_active_interaction();
                 if voice_hud_active != self.last_voice_hud_active
                     && let Some(worker) = &self.voice_worker
                 {
@@ -882,23 +883,13 @@ impl JarvisGuiApp {
                 self.poll_embedding_download();
                 if !self.dismiss_keybind_vks.is_empty() {
                     let down = desktop_control::is_key_combo_down(&self.dismiss_keybind_vks);
-                    if down && !self.dismiss_keybind_was_down {
-                        let anything_active = (self.hud_visible && !self.hud_closing)
-                            || self.hud_active_tool.is_some()
-                            || matches!(
-                                self.reactor_phase,
-                                ReactorPhase::Listening
-                                    | ReactorPhase::Thinking
-                                    | ReactorPhase::Speaking
-                            )
-                            || self
-                                .voice_worker
-                                .as_ref()
-                                .is_some_and(|w| w.is_speaking() || w.is_listening());
-                        if anything_active {
-                            let label = format!("dismiss keybind ({})", self.config.hud.dismiss_keybind);
-                            tasks.push(self.handle_sleep_phrase(&label));
-                        }
+                    if down
+                        && !self.dismiss_keybind_was_down
+                        && self.has_active_interaction()
+                    {
+                        let label =
+                            format!("dismiss keybind ({})", self.config.hud.dismiss_keybind);
+                        tasks.push(self.handle_sleep_phrase(&label));
                     }
                     self.dismiss_keybind_was_down = down;
                 } else {
@@ -966,6 +957,9 @@ impl JarvisGuiApp {
                             | ReactorPhase::Paused
                     ) || self.emergency_stop
                         || self.paused
+                        || self.agent_turn_active
+                        || self.hud_active_tool.is_some()
+                        || self.streaming_reply_idx.is_some()
                         || self.pending_ask.is_some()
                         || self.pending_cloud_prompt.is_some()
                         || self
@@ -1242,6 +1236,7 @@ impl JarvisGuiApp {
                 self.turn_reply_text.clear();
                 self.speech_chunker = SentenceChunker::new(10);
                 self.hud_active_tool = None;
+                self.agent_turn_active = false;
                 self.turn_desktop_action_outcome = None;
                 self.turn_action_acknowledged = false;
                 save_chat_history(&self.home, &self.transcript);
@@ -1771,6 +1766,7 @@ impl JarvisGuiApp {
                 self.streaming_reply_idx = None;
                 self.turn_reply_text.clear();
                 self.hud_active_tool = None;
+                self.agent_turn_active = false;
                 if let Some(agent) = &self.agent_bridge {
                     agent.send(AgentCommand::StopTurn);
                 }
@@ -1807,6 +1803,7 @@ impl JarvisGuiApp {
                         worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::EmergencyStop));
                     }
                     self.hud_active_tool = None;
+                    self.agent_turn_active = false;
                     self.turn_desktop_action_outcome = None;
                     self.turn_action_acknowledged = false;
                     self.pending_ask = None;
@@ -3834,18 +3831,42 @@ impl JarvisGuiApp {
         }
     }
 
+    fn has_active_interaction(&self) -> bool {
+        (self.hud_visible && !self.hud_closing)
+            || self.agent_turn_active
+            || self.hud_active_tool.is_some()
+            || self.streaming_reply_idx.is_some()
+            || self.pending_ask.is_some()
+            || self.pending_cloud_prompt.is_some()
+            || self.paused
+            || matches!(
+                self.reactor_phase,
+                ReactorPhase::Listening
+                    | ReactorPhase::Thinking
+                    | ReactorPhase::Speaking
+                    | ReactorPhase::Paused
+            )
+            || self
+                .voice_worker
+                .as_ref()
+                .is_some_and(|w| w.is_speaking() || w.is_listening())
+    }
+
     fn handle_sleep_phrase(&mut self, text: &str) -> Task<Message> {
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
         self.hud_last_activity = Instant::now();
         self.push_log(format!(
             "[INTERRUPT] Sleep phrase \"{text}\" — stopped active turn & speech."
         ));
+        desktop_control::cancel_paused_actions();
+        desktop_control::end_action_watch_session();
         self.speech_chunker = SentenceChunker::new(10);
         self.streaming_reply_idx = None;
         self.turn_reply_text.clear();
         self.hud_user_text.clear();
         self.hud_ai_text.clear();
         self.hud_active_tool = None;
+        self.agent_turn_active = false;
         self.turn_desktop_action_outcome = None;
         self.turn_action_acknowledged = false;
         self.pending_cloud_prompt = None;
@@ -4267,16 +4288,7 @@ impl JarvisGuiApp {
                     }
                 }
                 VoiceEvent::Sleep(text) => {
-                    let already_idle = !self.hud_visible
-                        && self.reactor_phase == ReactorPhase::Standby
-                        && self.streaming_reply_idx.is_none()
-                        && self.pending_ask.is_none()
-                        && self.pending_cloud_prompt.is_none()
-                        && !self
-                            .voice_worker
-                            .as_ref()
-                            .is_some_and(|w| w.is_speaking() || w.is_listening());
-                    if already_idle {
+                    if !self.has_active_interaction() {
                         continue;
                     }
                     tasks.push(self.handle_sleep_phrase(&text));
@@ -4288,6 +4300,7 @@ impl JarvisGuiApp {
                     }
                     self.hud_last_activity = Instant::now();
                     self.hud_active_tool = None;
+                    self.agent_turn_active = false;
                     self.speech_chunker = SentenceChunker::new(10);
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
@@ -4355,8 +4368,13 @@ impl JarvisGuiApp {
                             self.reactor_phase = ReactorPhase::Speaking;
                             self.hud_status_text = "Speaking...".to_owned();
                         } else if self.reactor_phase == ReactorPhase::Speaking {
-                            self.reactor_phase = self.idle_phase();
-                            self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                            if self.agent_turn_active || self.hud_active_tool.is_some() {
+                                self.reactor_phase = ReactorPhase::Thinking;
+                                self.hud_status_text = "Thinking…".to_owned();
+                            } else {
+                                self.reactor_phase = self.idle_phase();
+                                self.hud_status_text = "Say \"Hey Jarvis\"".to_owned();
+                            }
                         }
                     }
                 }
@@ -4453,6 +4471,7 @@ impl JarvisGuiApp {
         self.turn_reply_text.clear();
         self.speech_chunker = SentenceChunker::new(10);
         if let Some(agent) = &self.agent_bridge {
+            self.agent_turn_active = true;
             if !self.emergency_stop && !self.paused {
                 self.reactor_phase = ReactorPhase::Thinking;
             }
@@ -4578,7 +4597,17 @@ impl JarvisGuiApp {
                     turn_id,
                 } => {
                     if turn_id == self.active_turn_id {
+                        self.hud_last_activity = Instant::now();
                         self.hud_active_tool = Some(name.clone());
+                        if self.hud_visible && self.hud_closing {
+                            tasks.push(self.show_hud_window());
+                        }
+                        if !self.emergency_stop
+                            && !self.paused
+                            && self.reactor_phase == ReactorPhase::Standby
+                        {
+                            self.reactor_phase = ReactorPhase::Thinking;
+                        }
                         if !self.turn_action_acknowledged
                             && is_pc_tool(&name)
                             && self.turn_reply_text.trim().is_empty()
@@ -4624,6 +4653,7 @@ impl JarvisGuiApp {
                         continue;
                     }
                     self.hud_active_tool = None;
+                    self.agent_turn_active = false;
                     let desktop_outcome = self.turn_desktop_action_outcome.take();
                     self.turn_action_acknowledged = false;
                     let reply_trimmed = self.turn_reply_text.trim();
@@ -4729,6 +4759,7 @@ impl JarvisGuiApp {
                     self.push_log(format!("AGENT ERROR: {err}"));
                     self.llm_error = Some(err.clone());
                     self.hud_active_tool = None;
+                    self.agent_turn_active = false;
                     self.turn_desktop_action_outcome = None;
                     self.turn_action_acknowledged = false;
                     self.streaming_reply_idx = None;

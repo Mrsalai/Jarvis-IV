@@ -139,6 +139,7 @@ pub fn whisper_onnx_repo(repo_id: &str) -> Option<String> {
         || trimmed.starts_with("onnx-community/whisper-")
         || trimmed.starts_with("onnx-community/distil-")
         || trimmed.starts_with("Workmind/moonshine-")
+        || trimmed.starts_with("Immortalizer/moonshine-")
         || trimmed.starts_with("onnx-community/moonshine-")
     {
         return Some(trimmed.to_owned());
@@ -158,7 +159,7 @@ pub fn build_download_specs(
     let kokoro_dir = models_dir.join("kokoro");
     let repo = settings.stt.repo_id.trim();
     let whisper_repo = if repo.is_empty() {
-        "Workmind/moonshine-streaming-small-ONNX"
+        "Immortalizer/moonshine-streaming-medium-onnx"
     } else {
         repo
     };
@@ -202,43 +203,71 @@ pub fn build_download_specs(
         },
     ];
 
-    specs.push(ModelSpec {
-        label: format!("{stt_name} Config"),
-        group: "Speech Recognition (STT)",
-        url: format!("https://huggingface.co/{whisper_repo}/resolve/main/config.json"),
-        dest: whisper_dir.join("config.json"),
-    });
-    specs.push(ModelSpec {
-        label: format!("{stt_name} Tokenizer"),
-        group: "Speech Recognition (STT)",
-        url: format!("https://huggingface.co/{whisper_repo}/resolve/main/tokenizer.json"),
-        dest: whisper_dir.join("tokenizer.json"),
-    });
-    if let Some(onnx_repo) = whisper_onnx_repo(whisper_repo) {
+    if whisper_repo == "Immortalizer/moonshine-streaming-medium-onnx" {
         let onnx_dir = whisper_dir.join("onnx");
         specs.push(ModelSpec {
-            label: format!("{stt_name} ONNX Encoder ({onnx_repo})"),
+            label: "Moonshine Config".to_owned(),
             group: "Speech Recognition (STT)",
-            url: format!(
-                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/encoder_model_quantized.onnx"
-            ),
+            url: "https://huggingface.co/Mazino0/moonshine-streaming-medium-onnx/resolve/main/config.json".to_owned(),
+            dest: whisper_dir.join("config.json"),
+        });
+        specs.push(ModelSpec {
+            label: "Moonshine Tokenizer".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/tokenizer.json".to_owned(),
+            dest: whisper_dir.join("tokenizer.json"),
+        });
+        specs.push(ModelSpec {
+            label: "Moonshine ONNX Encoder (Immortalizer/moonshine-streaming-medium-onnx)".to_owned(),
+            group: "Speech Recognition (STT)",
+            url: "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/encoder_model_quantized.onnx".to_owned(),
             dest: onnx_dir.join("encoder_model_quantized.onnx"),
         });
         specs.push(ModelSpec {
-            label: format!("{stt_name} ONNX Merged Decoder ({onnx_repo})"),
+            label: "Moonshine ONNX Merged Decoder (Immortalizer/moonshine-streaming-medium-onnx)".to_owned(),
             group: "Speech Recognition (STT)",
-            url: format!(
-                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_merged_quantized.onnx"
-            ),
+            url: "https://huggingface.co/Immortalizer/moonshine-streaming-medium-onnx/resolve/main/decoder_model_merged_quantized.onnx".to_owned(),
             dest: onnx_dir.join("decoder_model_merged_quantized.onnx"),
         });
     } else {
         specs.push(ModelSpec {
-            label: format!("{stt_name} Weights ({whisper_repo})"),
+            label: format!("{stt_name} Config"),
             group: "Speech Recognition (STT)",
-            url: format!("https://huggingface.co/{whisper_repo}/resolve/main/model.safetensors"),
-            dest: whisper_dir.join("model.safetensors"),
+            url: format!("https://huggingface.co/{whisper_repo}/resolve/main/config.json"),
+            dest: whisper_dir.join("config.json"),
         });
+        specs.push(ModelSpec {
+            label: format!("{stt_name} Tokenizer"),
+            group: "Speech Recognition (STT)",
+            url: format!("https://huggingface.co/{whisper_repo}/resolve/main/tokenizer.json"),
+            dest: whisper_dir.join("tokenizer.json"),
+        });
+        if let Some(onnx_repo) = whisper_onnx_repo(whisper_repo) {
+            let onnx_dir = whisper_dir.join("onnx");
+            specs.push(ModelSpec {
+                label: format!("{stt_name} ONNX Encoder ({onnx_repo})"),
+                group: "Speech Recognition (STT)",
+                url: format!(
+                    "https://huggingface.co/{onnx_repo}/resolve/main/onnx/encoder_model_quantized.onnx"
+                ),
+                dest: onnx_dir.join("encoder_model_quantized.onnx"),
+            });
+            specs.push(ModelSpec {
+                label: format!("{stt_name} ONNX Merged Decoder ({onnx_repo})"),
+                group: "Speech Recognition (STT)",
+                url: format!(
+                    "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_merged_quantized.onnx"
+                ),
+                dest: onnx_dir.join("decoder_model_merged_quantized.onnx"),
+            });
+        } else {
+            specs.push(ModelSpec {
+                label: format!("{stt_name} Weights ({whisper_repo})"),
+                group: "Speech Recognition (STT)",
+                url: format!("https://huggingface.co/{whisper_repo}/resolve/main/model.safetensors"),
+                dest: whisper_dir.join("model.safetensors"),
+            });
+        }
     }
 
     specs.push(ModelSpec {
