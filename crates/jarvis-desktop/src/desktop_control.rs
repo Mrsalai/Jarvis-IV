@@ -68,7 +68,6 @@ static PAUSE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static PAUSE_CANCEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_ACTION_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static WATCH_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
-static WATCH_THREAD_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 pub fn request_emergency_stop() {
     EMERGENCY_STOP.store(true, Ordering::Release);
@@ -200,67 +199,53 @@ pub fn wait_if_paused() -> Result<()> {
     Ok(())
 }
 
-/// Sets the process-wide keybind that pauses active desktop actions when pressed.
-/// Pass an empty string to disable the keybind. Invalid combos leave the previous
-/// keybind unchanged.
-pub fn set_interrupt_keybind(combo: &str) {
-    let trimmed = combo.trim();
-    let next = if trimmed.is_empty() {
-        (String::new(), Vec::new())
-    } else if let Ok(vks) = parse_key_combo(trimmed) {
-        (trimmed.to_owned(), vks)
-    } else {
-        return;
-    };
-    let cell = interrupt_keybind_cell();
-    if let Ok(mut guard) = cell.lock() {
-        *guard = next;
-    }
-}
-
-/// Returns the currently configured desktop interrupt keybind string (empty if disabled).
-pub fn interrupt_keybind() -> String {
-    interrupt_keybind_cell()
-        .lock()
-        .map(|g| g.0.clone())
-        .unwrap_or_else(|_| "Escape".to_owned())
-}
-
-static INTERRUPT_KEYBIND: OnceLock<Mutex<(String, Vec<u16>)>> = OnceLock::new();
-
-fn interrupt_keybind_cell() -> &'static Mutex<(String, Vec<u16>)> {
-    INTERRUPT_KEYBIND.get_or_init(|| Mutex::new(("Escape".to_owned(), vec![0x1B])))
-}
-
-/// Temporarily suppresses interrupt-key polling during AI-initiated key presses so
-/// J.A.R.V.I.S. pressing the bound key (e.g. `Escape`) does not pause itself.
-pub fn suppress_interrupt_key_watch(ms: u64) {
+/// Temporarily suppresses key-combo polling during AI-initiated key presses so
+/// J.A.R.V.I.S. pressing a bound key (e.g. `Escape`) does not trigger itself.
+pub fn suppress_key_watch(ms: u64) {
     #[cfg(target_os = "windows")]
-    if let Ok(mut state) = interrupt_watch_state().lock() {
+    if let Ok(mut guard) = key_watch_suppressed_until().lock() {
         let until = Instant::now() + Duration::from_millis(ms.max(1));
-        state.suppressed_until = Some(
-            state
-                .suppressed_until
-                .map_or(until, |existing| existing.max(until)),
-        );
+        *guard = Some(guard.map_or(until, |existing| existing.max(until)));
     }
     #[cfg(not(target_os = "windows"))]
     let _ = ms;
 }
 
 #[cfg(target_os = "windows")]
-#[derive(Default)]
-struct InterruptWatchState {
-    was_down: bool,
-    suppressed_until: Option<Instant>,
+static KEY_WATCH_SUPPRESSED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn key_watch_suppressed_until() -> &'static Mutex<Option<Instant>> {
+    KEY_WATCH_SUPPRESSED_UNTIL.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(target_os = "windows")]
-static INTERRUPT_WATCH_STATE: OnceLock<Mutex<InterruptWatchState>> = OnceLock::new();
+fn is_key_watch_suppressed() -> bool {
+    let Ok(mut guard) = key_watch_suppressed_until().lock() else {
+        return false;
+    };
+    match *guard {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            *guard = None;
+            false
+        }
+        None => false,
+    }
+}
 
-#[cfg(target_os = "windows")]
-fn interrupt_watch_state() -> &'static Mutex<InterruptWatchState> {
-    INTERRUPT_WATCH_STATE.get_or_init(|| Mutex::new(InterruptWatchState::default()))
+/// Returns true when every virtual key in `vks` is currently held down
+/// (and not suppressed by an AI-initiated key press).
+pub fn is_key_combo_down(vks: &[u16]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        !is_key_watch_suppressed() && is_combo_down(vks)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = vks;
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -325,33 +310,8 @@ struct ActionActivityGuard;
 #[cfg(target_os = "windows")]
 impl ActionActivityGuard {
     fn enter() -> Self {
-        let already_active = WATCH_ACTION_DEPTH.load(Ordering::Acquire) > 0
-            || WATCH_SESSION_ACTIVE.load(Ordering::Acquire);
-        if !already_active {
-            // Snapshot current key state BEFORE flipping active flags so a key already
-            // held when the action starts does not immediately trigger a pause.
-            let vks = interrupt_keybind_cell()
-                .lock()
-                .map(|g| g.1.clone())
-                .unwrap_or_default();
-            let down = is_combo_down(&vks);
-            if let Ok(mut state) = interrupt_watch_state().lock() {
-                state.was_down = down;
-                state.suppressed_until = None;
-            }
-        }
         WATCH_ACTION_DEPTH.fetch_add(1, Ordering::AcqRel);
         WATCH_SESSION_ACTIVE.store(true, Ordering::Release);
-        if WATCH_THREAD_SPAWNED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-            && std::thread::Builder::new()
-                .name("jarvis-user-override-watch".to_owned())
-                .spawn(run_user_override_watch)
-                .is_err()
-        {
-            WATCH_THREAD_SPAWNED.store(false, Ordering::Release);
-        }
         Self
     }
 }
@@ -360,47 +320,6 @@ impl ActionActivityGuard {
 impl Drop for ActionActivityGuard {
     fn drop(&mut self) {
         WATCH_ACTION_DEPTH.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn run_user_override_watch() {
-    loop {
-        let active = WATCH_ACTION_DEPTH.load(Ordering::Acquire) > 0
-            || WATCH_SESSION_ACTIVE.load(Ordering::Acquire);
-        if !active || emergency_stop_requested() || is_paused() {
-            if let Ok(mut state) = interrupt_watch_state().lock() {
-                state.was_down = false;
-            }
-            std::thread::sleep(Duration::from_millis(if active { 120 } else { 250 }));
-            continue;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-        let (label, vks) = interrupt_keybind_cell()
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        if vks.is_empty() {
-            continue;
-        }
-        let now = Instant::now();
-        let all_down = is_combo_down(&vks);
-        let mut should_pause = false;
-        if let Ok(mut state) = interrupt_watch_state().lock() {
-            let suppressed = state.suppressed_until.is_some_and(|until| now < until);
-            if suppressed {
-                state.was_down = all_down;
-            } else {
-                if all_down && !state.was_down {
-                    should_pause = true;
-                }
-                state.was_down = all_down;
-                state.suppressed_until = None;
-            }
-        }
-        if should_pause {
-            request_pause(&format!("interrupt keybind pressed ({label})"));
-        }
     }
 }
 
@@ -2227,7 +2146,7 @@ pub fn keyboard_press(combo: &str) -> Result<()> {
 
     let keys = parse_key_combo(combo)?;
     let mut inputs: Vec<INPUT> = Vec::with_capacity(keys.len() * 2);
-    suppress_interrupt_key_watch(220);
+    suppress_key_watch(220);
 
     // Key down in order
     for &vk in &keys {

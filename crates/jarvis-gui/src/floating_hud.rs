@@ -25,7 +25,7 @@ pub const ORB_VIEWPORT_WIDTH: f32 = 144.0;
 pub const ORB_VIEWPORT_HEIGHT: f32 = 144.0;
 /// Full frameless transparent HUD window width (orb centered above floating caption).
 pub const HUD_WINDOW_WIDTH: f32 = 460.0;
-/// Full frameless transparent HUD window height (orb + tool pill + approvals + caption area).
+/// Full frameless transparent HUD window height (orb + approvals + caption area).
 pub const HUD_WINDOW_HEIGHT: f32 = 460.0;
 /// Fraction of the orb canvas used for the main holographic sphere radius.
 pub const ORB_RADIUS_FRACTION: f32 = 0.31;
@@ -73,15 +73,13 @@ pub fn format_hud_caption_tail(input: &str, max_chars: usize) -> String {
     out
 }
 
-/// Shared transparent floating orb + live tool pill + inline approval bar +
-/// live caption layout used by both the main Control Center HUD window and the
-/// standalone `--hud` mode.
+/// Shared transparent floating orb + inline approval bar + live caption layout
+/// used by both the main Control Center HUD window and the standalone `--hud` mode.
 pub fn view_hud_with_caption<'a, M: Clone + 'a>(
     orb_canvas: FloatingOrbCanvas,
     user_text: &'a str,
     ai_text: &'a str,
     caption_alpha: f32,
-    active_tool: Option<&'a str>,
     approval_label: Option<&str>,
     on_allow: Option<M>,
     on_deny: Option<M>,
@@ -101,37 +99,6 @@ pub fn view_hud_with_caption<'a, M: Clone + 'a>(
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
-
-    if let Some(tool) = active_tool.map(str::trim).filter(|s| !s.is_empty()) {
-        let tool_pill = container(
-            row![
-                text("ACTION")
-                    .size(9)
-                    .color(Color::from_rgba(0.18, 0.90, 1.0, 0.95 * alpha)),
-                text(format!("Running {tool}..."))
-                    .size(11)
-                    .color(Color::from_rgba(0.90, 0.97, 1.0, 0.96 * alpha)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 12])
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(Color::from_rgba(
-                0.02,
-                0.10,
-                0.18,
-                0.78 * alpha,
-            ))),
-            border: Border {
-                color: Color::from_rgba(0.18, 0.88, 1.0, 0.55 * alpha),
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..container::Style::default()
-        });
-        content = content.push(tool_pill);
-    }
 
     if let Some(label) = approval_label.map(str::trim).filter(|s| !s.is_empty())
         && let (Some(allow_msg), Some(deny_msg)) = (on_allow, on_deny)

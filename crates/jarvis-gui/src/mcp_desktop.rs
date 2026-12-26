@@ -19,7 +19,6 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
         .and_then(|m| m.modified().ok());
     let mut gui_cfg = crate::settings_io::load_gui_config(home);
     jarvis_desktop::set_cursor_mode(gui_cfg.desktop.cursor_mode);
-    jarvis_desktop::set_interrupt_keybind(&gui_cfg.desktop.interrupt_keybind);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -81,7 +80,6 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
             last_mtime = current_mtime;
             gui_cfg = crate::settings_io::load_gui_config(home);
             jarvis_desktop::set_cursor_mode(gui_cfg.desktop.cursor_mode);
-            jarvis_desktop::set_interrupt_keybind(&gui_cfg.desktop.interrupt_keybind);
         }
         let cfg = &gui_cfg.desktop;
         let policy = &gui_cfg.policy;

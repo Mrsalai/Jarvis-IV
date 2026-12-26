@@ -242,6 +242,21 @@ pub(crate) fn is_desktop_action_tool(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_pc_tool(name: &str) -> bool {
+    is_desktop_action_tool(name)
+        || matches!(
+            name,
+            "capture_screen"
+                | "list_windows"
+                | "find_element"
+                | "list_elements"
+                | "get_clipboard"
+                | "get_system_status"
+                | "find_files"
+                | "read_text_file"
+        )
+}
+
 pub(crate) fn format_desktop_confirmation(tool: &str, ok: bool, summary: &str) -> String {
     if !ok {
         return "I couldn't complete that desktop action, sir.".to_owned();
@@ -387,7 +402,6 @@ pub enum Message {
     TtsVolumeChanged(f32),
     DesktopEnabledToggled(bool),
     CursorModeSelected(CursorMode),
-    InterruptKeybindChanged(String),
     VoiceConciseToggled(bool),
     AllowRiskyToggled(bool),
     ScreenshotWidthChanged(f32),
@@ -396,6 +410,7 @@ pub enum Message {
     UrlDenylistChanged(String),
     CustomPromptChanged(String),
     HudAutoHideSecondsChanged(f32),
+    DismissKeybindChanged(String),
     LaunchOnStartupToggled(bool),
     SaveSettings,
     StartVoice,
@@ -487,6 +502,7 @@ pub struct JarvisGuiApp {
     hud_caption_alpha: f32,
     hud_active_tool: Option<String>,
     turn_desktop_action_outcome: Option<(String, bool, String)>,
+    turn_action_acknowledged: bool,
     active_turn_id: u64,
     last_embedder_idle_check: Instant,
     hud_position_dirty: Option<Instant>,
@@ -537,7 +553,9 @@ pub struct JarvisGuiApp {
     app_allowlist_text: String,
     app_denylist_text: String,
     url_denylist_text: String,
-    interrupt_keybind_text: String,
+    dismiss_keybind_text: String,
+    dismiss_keybind_vks: Vec<u16>,
+    dismiss_keybind_was_down: bool,
     custom_prompt_text: String,
     wake_greeter: WakeGreeter,
 }
@@ -549,7 +567,6 @@ impl JarvisGuiApp {
         jarvis_desktop::config::set_audit_logs_dir(home.logs_dir());
         let config = load_gui_config(&home);
         jarvis_desktop::set_cursor_mode(config.desktop.cursor_mode);
-        jarvis_desktop::set_interrupt_keybind(&config.desktop.interrupt_keybind);
         let configured = is_jarvis_configured(&home);
         let resolved_models = config.voice.resolve_models_dir(Some(home.root()));
         let model_health = ModelHealth::inspect(&resolved_models, &config.voice);
@@ -570,7 +587,15 @@ impl JarvisGuiApp {
         let app_allowlist_text = format_csv_list(&config.policy.app_allowlist);
         let app_denylist_text = format_csv_list(&config.policy.app_denylist);
         let url_denylist_text = format_csv_list(&config.desktop.url_denylist);
-        let interrupt_keybind_text = config.desktop.interrupt_keybind.clone();
+        let dismiss_keybind_text = config.hud.dismiss_keybind.clone();
+        let dismiss_keybind_vks = {
+            let trimmed = dismiss_keybind_text.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                desktop_control::parse_key_combo(trimmed).unwrap_or_default()
+            }
+        };
         let custom_prompt_text = config.persona.system_prompt.clone().unwrap_or_default();
         let llm_provider = config.llm.normalized_provider();
         let llm_model_text = config.llm.model.clone();
@@ -683,6 +708,7 @@ impl JarvisGuiApp {
             hud_caption_alpha: 1.0,
             hud_active_tool: None,
             turn_desktop_action_outcome: None,
+            turn_action_acknowledged: false,
             active_turn_id: 0,
             last_embedder_idle_check: Instant::now(),
             hud_position_dirty: None,
@@ -733,7 +759,9 @@ impl JarvisGuiApp {
             app_allowlist_text,
             app_denylist_text,
             url_denylist_text,
-            interrupt_keybind_text,
+            dismiss_keybind_text,
+            dismiss_keybind_vks,
+            dismiss_keybind_was_down: false,
             custom_prompt_text,
             wake_greeter: WakeGreeter::new(),
         };
@@ -847,6 +875,30 @@ impl JarvisGuiApp {
                 self.sync_pause_state();
                 self.poll_model_transfer_events();
                 self.poll_embedding_download();
+                if !self.dismiss_keybind_vks.is_empty() {
+                    let down = desktop_control::is_key_combo_down(&self.dismiss_keybind_vks);
+                    if down && !self.dismiss_keybind_was_down {
+                        let anything_active = (self.hud_visible && !self.hud_closing)
+                            || self.hud_active_tool.is_some()
+                            || matches!(
+                                self.reactor_phase,
+                                ReactorPhase::Listening
+                                    | ReactorPhase::Thinking
+                                    | ReactorPhase::Speaking
+                            )
+                            || self
+                                .voice_worker
+                                .as_ref()
+                                .is_some_and(|w| w.is_speaking() || w.is_listening());
+                        if anything_active {
+                            let label = format!("dismiss keybind ({})", self.config.hud.dismiss_keybind);
+                            tasks.push(self.handle_sleep_phrase(&label));
+                        }
+                    }
+                    self.dismiss_keybind_was_down = down;
+                } else {
+                    self.dismiss_keybind_was_down = false;
+                }
                 if now.duration_since(self.last_embedder_idle_check) >= Duration::from_secs(10) {
                     self.memory.unload_idle_embedder();
                     self.last_embedder_idle_check = now;
@@ -1185,6 +1237,7 @@ impl JarvisGuiApp {
                 self.speech_chunker = SentenceChunker::new(10);
                 self.hud_active_tool = None;
                 self.turn_desktop_action_outcome = None;
+                self.turn_action_acknowledged = false;
                 save_chat_history(&self.home, &self.transcript);
                 if let Some(agent) = &self.agent_bridge {
                     agent.send(AgentCommand::ResetConversation);
@@ -1545,17 +1598,6 @@ impl JarvisGuiApp {
                     cursor_mode_label(mode)
                 ));
             }
-            Message::InterruptKeybindChanged(val) => {
-                self.interrupt_keybind_text = val.clone();
-                let trimmed = val.trim();
-                if trimmed.is_empty() || desktop_control::parse_key_combo(trimmed).is_ok() {
-                    self.config.desktop.interrupt_keybind = trimmed.to_owned();
-                    desktop_control::set_interrupt_keybind(trimmed);
-                    if let Some(agent) = &self.agent_bridge {
-                        agent.send(AgentCommand::UpdateDesktop(self.config.desktop.clone()));
-                    }
-                }
-            }
             Message::VoiceConciseToggled(enabled) => {
                 self.config.persona.voice_concise = enabled;
             }
@@ -1588,11 +1630,6 @@ impl JarvisGuiApp {
             Message::UrlDenylistChanged(val) => {
                 self.url_denylist_text = val;
                 self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
-        let kb_trimmed = self.interrupt_keybind_text.trim();
-        if kb_trimmed.is_empty() || desktop_control::parse_key_combo(kb_trimmed).is_ok() {
-            self.config.desktop.interrupt_keybind = kb_trimmed.to_owned();
-            desktop_control::set_interrupt_keybind(kb_trimmed);
-        }
             }
             Message::CustomPromptChanged(val) => {
                 self.custom_prompt_text = val.clone();
@@ -1621,6 +1658,17 @@ impl JarvisGuiApp {
             Message::HudAutoHideSecondsChanged(seconds) => {
                 self.config.hud.auto_hide_seconds =
                     seconds.round().clamp(0.0, 3600.0) as u64;
+            }
+            Message::DismissKeybindChanged(val) => {
+                self.dismiss_keybind_text = val.clone();
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    self.config.hud.dismiss_keybind.clear();
+                    self.dismiss_keybind_vks.clear();
+                } else if let Ok(vks) = desktop_control::parse_key_combo(trimmed) {
+                    self.config.hud.dismiss_keybind = trimmed.to_owned();
+                    self.dismiss_keybind_vks = vks;
+                }
             }
             Message::SaveSettings => {
                 let previous_llm = self.config.llm.clone();
@@ -1756,6 +1804,8 @@ impl JarvisGuiApp {
                         worker.send(VoiceCommand::PlayChime(jarvis_voice::ChimeKind::EmergencyStop));
                     }
                     self.hud_active_tool = None;
+                    self.turn_desktop_action_outcome = None;
+                    self.turn_action_acknowledged = false;
                     self.pending_ask = None;
                     self.pending_cloud_prompt = None;
                     self.reactor_phase = ReactorPhase::EmergencyStop;
@@ -1868,7 +1918,6 @@ impl JarvisGuiApp {
             &self.hud_user_text,
             &self.hud_ai_text,
             self.hud_caption_alpha,
-            self.hud_active_tool.as_deref(),
             approval_label,
             on_allow,
             on_deny,
@@ -2932,53 +2981,6 @@ impl JarvisGuiApp {
                     .width(Length::Fill),
                 ]
                 .spacing(5),
-                {
-                    let trimmed_kb = self.interrupt_keybind_text.trim();
-                    let (hint_text, hint_color) = if trimmed_kb.is_empty() {
-                        (
-                            "Disabled — no keybind pauses desktop actions",
-                            TEXT_MUTED,
-                        )
-                    } else if desktop_control::parse_key_combo(trimmed_kb).is_err() {
-                        (
-                            "Invalid keybind (try Escape, F12, Pause, or Ctrl+Shift+Esc)",
-                            AMBER,
-                        )
-                    } else {
-                        (
-                            "Press this keybind anytime while J.A.R.V.I.S. is controlling your PC to pause.",
-                            TEXT_MUTED,
-                        )
-                    };
-                    let mut quick_row = row![].spacing(6).align_y(Alignment::Center);
-                    for &preset_kb in &["Escape", "F12", "Pause", "Ctrl+Shift+Esc"] {
-                        let is_active = trimmed_kb.eq_ignore_ascii_case(preset_kb);
-                        quick_row = quick_row.push(
-                            button(text(preset_kb).size(11))
-                                .on_press(Message::InterruptKeybindChanged(preset_kb.to_owned()))
-                                .padding([4, 10])
-                                .style(if is_active {
-                                    primary_button
-                                } else {
-                                    ghost_button
-                                }),
-                        );
-                    }
-                    column![
-                        text("Desktop Interrupt Keybind (pauses AI actions)")
-                            .size(12)
-                            .color(TEXT_MUTED),
-                        text_input(
-                            "Escape, F12, Pause, Ctrl+Shift+Esc...",
-                            &self.interrupt_keybind_text,
-                        )
-                        .on_input(Message::InterruptKeybindChanged)
-                        .padding(8),
-                        quick_row,
-                        text(hint_text).size(11).color(hint_color),
-                    ]
-                    .spacing(5)
-                },
                 checkbox(self.config.policy.allow_risky_actions)
                     .label("Skip confirmation for risky actions")
                     .on_toggle(Message::AllowRiskyToggled),
@@ -3578,6 +3580,56 @@ impl JarvisGuiApp {
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
+                container(Space::new().height(1))
+                    .width(Length::Fill)
+                    .style(divider_style),
+                {
+                    let trimmed_dkb = self.dismiss_keybind_text.trim();
+                    let (dkb_hint, dkb_color) = if trimmed_dkb.is_empty() {
+                        (
+                            "Disabled — no dismiss keybind active",
+                            TEXT_MUTED,
+                        )
+                    } else if desktop_control::parse_key_combo(trimmed_dkb).is_err() {
+                        (
+                            "Invalid keybind (try Escape, Alt+Q, F9, or Ctrl+Shift+X)",
+                            AMBER,
+                        )
+                    } else {
+                        (
+                            "Hides the HUD, stops ongoing speech, and returns to standby. Saying \"Jarvis\" still wakes it normally.",
+                            TEXT_MUTED,
+                        )
+                    };
+                    let mut quick_row = row![].spacing(6).align_y(Alignment::Center);
+                    for &preset_kb in &["Escape", "Alt+Q", "F9", "Ctrl+Shift+X"] {
+                        let is_active = trimmed_dkb.eq_ignore_ascii_case(preset_kb);
+                        quick_row = quick_row.push(
+                            button(text(preset_kb).size(11))
+                                .on_press(Message::DismissKeybindChanged(preset_kb.to_owned()))
+                                .padding([4, 10])
+                                .style(if is_active {
+                                    primary_button
+                                } else {
+                                    ghost_button
+                                }),
+                        );
+                    }
+                    column![
+                        text("Dismiss / Sleep Keybind (hide HUD, stop speech & listening)")
+                            .size(12)
+                            .color(TEXT_MUTED),
+                        text_input(
+                            "Escape, Alt+Q, F9, Ctrl+Shift+X...",
+                            &self.dismiss_keybind_text,
+                        )
+                        .on_input(Message::DismissKeybindChanged)
+                        .padding(8),
+                        quick_row,
+                        text(dkb_hint).size(11).color(dkb_color),
+                    ]
+                    .spacing(5)
+                },
             ]
             .spacing(8),
         )
@@ -3805,6 +3857,7 @@ impl JarvisGuiApp {
         self.hud_ai_text.clear();
         self.hud_active_tool = None;
         self.turn_desktop_action_outcome = None;
+        self.turn_action_acknowledged = false;
         self.pending_cloud_prompt = None;
         self.pending_ask = None;
         if let Some(agent) = &self.agent_bridge {
@@ -4025,10 +4078,13 @@ impl JarvisGuiApp {
         self.config.policy.app_denylist = deny.clone();
         self.config.desktop.app_denylist = deny;
         self.config.desktop.url_denylist = parse_csv_list(&self.url_denylist_text);
-        let kb_trimmed = self.interrupt_keybind_text.trim();
-        if kb_trimmed.is_empty() || desktop_control::parse_key_combo(kb_trimmed).is_ok() {
-            self.config.desktop.interrupt_keybind = kb_trimmed.to_owned();
-            desktop_control::set_interrupt_keybind(kb_trimmed);
+        let dkb_trimmed = self.dismiss_keybind_text.trim();
+        if dkb_trimmed.is_empty() {
+            self.config.hud.dismiss_keybind.clear();
+            self.dismiss_keybind_vks.clear();
+        } else if let Ok(vks) = desktop_control::parse_key_combo(dkb_trimmed) {
+            self.config.hud.dismiss_keybind = dkb_trimmed.to_owned();
+            self.dismiss_keybind_vks = vks;
         }
 
         let prompt_trimmed = self.custom_prompt_text.trim();
@@ -4246,6 +4302,7 @@ impl JarvisGuiApp {
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
                     self.turn_desktop_action_outcome = None;
+                    self.turn_action_acknowledged = false;
                     if let Some(agent) = &self.agent_bridge {
                         agent.send(AgentCommand::StopTurn);
                     }
@@ -4333,6 +4390,7 @@ impl JarvisGuiApp {
 
     fn submit_user_message(&mut self, text: String, source: &str) {
         self.turn_desktop_action_outcome = None;
+        self.turn_action_acknowledged = false;
         if desktop_control::is_paused() && jarvis_voice::is_resume_phrase(&text) {
             self.resume_paused_actions(&format!("voice/typed resume phrase \"{text}\""));
             return;
@@ -4490,6 +4548,9 @@ impl JarvisGuiApp {
                     if turn_id != self.active_turn_id {
                         continue;
                     }
+                    if self.turn_reply_text.is_empty() {
+                        self.hud_ai_text.clear();
+                    }
                     self.turn_reply_text.push_str(&delta);
                     self.hud_ai_text.push_str(&delta);
                     self.hud_caption_updated_at = Some(Instant::now());
@@ -4515,6 +4576,20 @@ impl JarvisGuiApp {
                 } => {
                     if turn_id == self.active_turn_id {
                         self.hud_active_tool = Some(name.clone());
+                        if !self.turn_action_acknowledged
+                            && is_pc_tool(&name)
+                            && self.turn_reply_text.trim().is_empty()
+                            && !self.emergency_stop
+                            && !self.paused
+                            && let Some(worker) = &self.voice_worker
+                        {
+                            self.turn_action_acknowledged = true;
+                            let ack = self.wake_greeter.next_action_ack();
+                            worker.send(VoiceCommand::Speak(ack.to_owned()));
+                            self.hud_ai_text = ack.to_owned();
+                            self.hud_caption_updated_at = Some(Instant::now());
+                            self.hud_caption_alpha = 1.0;
+                        }
                     }
                     if args.is_empty() {
                         self.push_log(format!("[TOOL CALL] {name}"));
@@ -4547,6 +4622,7 @@ impl JarvisGuiApp {
                     }
                     self.hud_active_tool = None;
                     let desktop_outcome = self.turn_desktop_action_outcome.take();
+                    self.turn_action_acknowledged = false;
                     let reply_trimmed = self.turn_reply_text.trim();
                     let had_reply = !reply_trimmed.is_empty();
                     if had_reply {
@@ -4651,6 +4727,7 @@ impl JarvisGuiApp {
                     self.llm_error = Some(err.clone());
                     self.hud_active_tool = None;
                     self.turn_desktop_action_outcome = None;
+                    self.turn_action_acknowledged = false;
                     self.streaming_reply_idx = None;
                     self.turn_reply_text.clear();
                     self.hud_ai_text = err.clone();

@@ -287,7 +287,6 @@ fn run_agent_loop(
     jarvis_desktop::config::set_pictures_dir(pictures_dir.clone());
 
     jarvis_desktop::set_cursor_mode(cfg.desktop.cursor_mode);
-    jarvis_desktop::set_interrupt_keybind(&cfg.desktop.interrupt_keybind);
     let provider_snapshot = crate::multitask::ProviderSnapshot::new(cfg.llm.clone());
     let desktop_cfg = Arc::new(RwLock::new(cfg.desktop.clone()));
     let skills_prompt = load_skills_prompt(&home.skills_dir());
@@ -789,7 +788,6 @@ fn handle_command(
                 *guard = desktop.clone();
             }
             jarvis_desktop::config::set_cursor_mode(desktop.cursor_mode);
-            desktop_control::set_interrupt_keybind(&desktop.interrupt_keybind);
             bg_manager.update_desktop_cfg(desktop.clone());
             let already_registered = world
                 .get_resource::<DesktopToolsState>()

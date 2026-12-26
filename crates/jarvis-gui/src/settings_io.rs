@@ -115,12 +115,16 @@ pub fn default_home() -> PortableHome {
 pub struct HudConfig {
     /// Seconds of inactivity before the floating HUD hides itself. `0` disables auto-hide.
     pub auto_hide_seconds: u64,
+    /// Global keybind that hides the HUD, stops speech/agent output, and exits listening mode
+    /// back to wake-word standby (e.g. `"Escape"`, `"Alt+Q"`, `"F9"`, `"Ctrl+Shift+X"`). Empty disables it.
+    pub dismiss_keybind: String,
 }
 
 impl Default for HudConfig {
     fn default() -> Self {
         Self {
             auto_hide_seconds: 10,
+            dismiss_keybind: "Escape".to_owned(),
         }
     }
 }

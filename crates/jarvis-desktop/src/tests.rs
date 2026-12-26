@@ -42,19 +42,6 @@ fn parse_key_combo_recognizes_standard_chords() {
     assert!(!desktop_control::is_destructive_key_combo("Ctrl+C"));
 }
 
-#[test]
-fn interrupt_keybind_defaults_to_escape_and_updates() {
-    assert_eq!(DesktopControlConfig::default().interrupt_keybind, "Escape");
-    desktop_control::set_interrupt_keybind("Ctrl+Shift+Esc");
-    assert_eq!(desktop_control::interrupt_keybind(), "Ctrl+Shift+Esc");
-    desktop_control::set_interrupt_keybind("");
-    assert_eq!(desktop_control::interrupt_keybind(), "");
-    desktop_control::set_interrupt_keybind("NotARealKey");
-    assert_eq!(desktop_control::interrupt_keybind(), "");
-    desktop_control::set_interrupt_keybind("Escape");
-    assert_eq!(desktop_control::interrupt_keybind(), "Escape");
-}
-
 #[cfg(target_os = "windows")]
 #[test]
 fn pause_gate_blocks_until_cleared_and_emergency_overrides_it() {

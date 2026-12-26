@@ -15,10 +15,34 @@ pub const WAKE_ACKNOWLEDGEMENTS: &[&str] = &[
     "Yes, sir. What do you need?",
 ];
 
-/// Picks a random wake-word acknowledgement without repeating the previous one.
+/// Spoken acknowledgements when J.A.R.V.I.S. starts executing a PC/desktop tool.
+pub const ACTION_ACKNOWLEDGEMENTS: &[&str] = &[
+    "On it, sir.",
+    "Right away, sir.",
+    "One moment, sir.",
+    "Certainly, sir.",
+    "Handling that now, sir.",
+    "Working on it, sir.",
+];
+
+/// Picks a random wake-word or action acknowledgement without repeating the previous one.
 #[derive(Debug, Default, Clone)]
 pub struct WakeGreeter {
     last_index: Option<usize>,
+    last_action_index: Option<usize>,
+}
+
+fn pick_non_repeating(len: usize, last: &mut Option<usize>) -> usize {
+    let index = if len <= 1 {
+        0
+    } else if let Some(prev) = *last {
+        let pick = fastrand::usize(..len - 1);
+        if pick >= prev { pick + 1 } else { pick }
+    } else {
+        fastrand::usize(..len)
+    };
+    *last = Some(index);
+    index
 }
 
 impl WakeGreeter {
@@ -34,18 +58,21 @@ impl WakeGreeter {
         if len == 0 {
             return "Yes, sir?";
         }
-
-        let index = if len == 1 {
-            0
-        } else if let Some(last) = self.last_index {
-            // Pick uniformly from every phrase except the previous one.
-            let pick = fastrand::usize(..len - 1);
-            if pick >= last { pick + 1 } else { pick }
-        } else {
-            fastrand::usize(..len)
-        };
-
-        self.last_index = Some(index);
+        let index = pick_non_repeating(len, &mut self.last_index);
         WAKE_ACKNOWLEDGEMENTS.get(index).copied().unwrap_or("Yes, sir?")
+    }
+
+    /// Returns the next spoken acknowledgement for starting a PC action,
+    /// guaranteed to differ from the immediately preceding one.
+    pub fn next_action_ack(&mut self) -> &'static str {
+        let len = ACTION_ACKNOWLEDGEMENTS.len();
+        if len == 0 {
+            return "On it, sir.";
+        }
+        let index = pick_non_repeating(len, &mut self.last_action_index);
+        ACTION_ACKNOWLEDGEMENTS
+            .get(index)
+            .copied()
+            .unwrap_or("On it, sir.")
     }
 }

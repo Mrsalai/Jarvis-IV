@@ -1,16 +1,19 @@
-# J.A.R.V.I.S. IV v0.5.5
+# J.A.R.V.I.S. IV v0.5.6
 
-Fixes the bug where saying `"Hey Jarvis"` caused the wake phrase itself to be transcribed and sent to the AI as a prompt.
+Unifies emergency dismiss into a single `Escape` shortcut, cleans up the floating HUD to show only spoken words, and adds immediate spoken acknowledgements for PC actions.
 
 ## Highlights
 
-- **Clean Wake-to-Listen Handoff**
-  - Stopped copying standby `prior_audio` / `recent_audio` into the active `recorder` when `openWakeWord` or `SoftVerify` triggers, so `"Hey Jarvis"` is never sent to Whisper and forwarded to the AI on wake.
-  - Always arms the normal `wake_prompt` grace timer (`prompt_delay_ms`) and resets `recorder` / VAD cleanly right after the wake phrase.
-- **Fused Wake Phrase Matching**
-  - Added `"heyjarvis"` to `TARGET_PHRASES` so fused Whisper variants like `"Hejaris"` are also recognized and stripped cleanly if they appear in a transcript.
+- **Unified Dismiss / Sleep Keybind (default `Escape`)**
+  - Configurable under **Settings → General → Floating Orb** (presets: `Escape`, `Alt+Q`, `F9`, `Ctrl+Shift+X`).
+  - Hides the HUD, stops ongoing speech/agent output and active desktop tools, and exits listening mode back to wake-word standby without disabling wake-word listening.
+  - Removed the separate **Desktop Interrupt Keybind** watcher thread and UI (existing `settings.toml` files containing `interrupt_keybind` still load cleanly).
+- **Cleaner Floating HUD**
+  - Removed the floating `ACTION / Running ...` pill below the orb so only spoken captions (`YOU` / `J.A.R.V.I.S.`) and safety approval prompts appear.
+- **Immediate Spoken Feedback for PC Actions**
+  - J.A.R.V.I.S. now immediately speaks a short, varied acknowledgement (e.g., `"On it, sir."`, `"Right away, sir."`, `"Working on it, sir."`) when beginning a PC/desktop tool call, while keeping completion confirmation.
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.5.5-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.5.6-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).

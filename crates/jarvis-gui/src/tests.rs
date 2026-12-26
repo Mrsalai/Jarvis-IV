@@ -59,9 +59,10 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     cfg.policy.app_denylist = vec!["regedit".to_owned()];
     cfg.desktop.screenshot_max_width = 1280;
     cfg.desktop.cursor_mode = jarvis_desktop::CursorMode::Separate;
-    cfg.desktop.interrupt_keybind = "F12".to_owned();
     cfg.persona.voice_concise = false;
     cfg.hud.auto_hide_seconds = 25;
+    assert_eq!(crate::settings_io::HudConfig::default().dismiss_keybind, "Escape");
+    cfg.hud.dismiss_keybind = "F9".to_owned();
 
     let saved = save_gui_config(&home, &cfg);
     assert!(saved.is_ok(), "save failed: {saved:?}");
@@ -77,9 +78,9 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     assert!(loaded.policy.allow_risky_actions);
     assert_eq!(loaded.desktop.screenshot_max_width, 1280);
     assert_eq!(loaded.desktop.cursor_mode, jarvis_desktop::CursorMode::Separate);
-    assert_eq!(loaded.desktop.interrupt_keybind, "F12");
     assert!(!loaded.persona.voice_concise);
     assert_eq!(loaded.hud.auto_hide_seconds, 25);
+    assert_eq!(loaded.hud.dismiss_keybind, "F9");
 }
 
 #[test]
@@ -199,6 +200,7 @@ fn hud_placement_round_trip() {
 #[test]
 fn wake_greeter_varies_replies_without_consecutive_repeats() {
     assert!(WAKE_ACKNOWLEDGEMENTS.len() >= 5);
+    assert!(ACTION_ACKNOWLEDGEMENTS.len() >= 5);
     let mut greeter = WakeGreeter::new();
     let mut previous: Option<&str> = None;
     let mut seen = std::collections::HashSet::new();
@@ -212,6 +214,19 @@ fn wake_greeter_varies_replies_without_consecutive_repeats() {
         previous = Some(reply);
     }
     assert!(seen.len() > 1, "wake greeter should rotate between replies");
+
+    let mut prev_ack: Option<&str> = None;
+    let mut seen_acks = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let ack = greeter.next_action_ack();
+        assert!(ACTION_ACKNOWLEDGEMENTS.contains(&ack));
+        if let Some(prev) = prev_ack {
+            assert_ne!(prev, ack, "action ack repeated consecutively: {ack}");
+        }
+        seen_acks.insert(ack);
+        prev_ack = Some(ack);
+    }
+    assert!(seen_acks.len() > 1, "wake greeter should rotate between action acks");
 }
 
 #[test]
@@ -853,13 +868,18 @@ fn hud_caption_alpha_holds_then_fades_out() {
 
 #[test]
 fn desktop_action_confirmation_helpers_work() {
-    use crate::app::{format_desktop_confirmation, is_desktop_action_tool};
+    use crate::app::{format_desktop_confirmation, is_desktop_action_tool, is_pc_tool};
 
     assert!(is_desktop_action_tool("launch_app"));
     assert!(is_desktop_action_tool("snap_window"));
     assert!(is_desktop_action_tool("click_element"));
     assert!(!is_desktop_action_tool("list_windows"));
     assert!(!is_desktop_action_tool("capture_screen"));
+
+    assert!(is_pc_tool("launch_app"));
+    assert!(is_pc_tool("capture_screen"));
+    assert!(is_pc_tool("list_windows"));
+    assert!(!is_pc_tool("remember_fact"));
 
     assert_eq!(
         format_desktop_confirmation("launch_app", true, "OK: Opened Notepad."),

@@ -35,7 +35,7 @@ pub use settings_io::{
     load_gui_config, load_skills_prompt, provider_preset, save_gui_config,
 };
 pub use tray::{TrayEvent, TrayHandle};
-pub use wake_reply::{WAKE_ACKNOWLEDGEMENTS, WakeGreeter};
+pub use wake_reply::{ACTION_ACKNOWLEDGEMENTS, WAKE_ACKNOWLEDGEMENTS, WakeGreeter};
 pub use wizard::WizardStep;
 
 #[cfg(test)]
