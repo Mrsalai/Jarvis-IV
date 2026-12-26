@@ -796,14 +796,17 @@ fn run_audio_loop(
                     if !stt_vocabulary.is_empty() {
                         engine.set_custom_vocabulary(&stt_vocabulary);
                     }
-                    emit(
-                        &stt_evt_tx,
-                        &stt_wake,
-                        VoiceEvent::Status(format!(
-                            "Loaded Whisper STT on {}.",
-                            engine.active_device_summary()
-                        )),
-                    );
+                    let summary = engine.active_device_summary();
+                    let status = if stt_compute_device == crate::config::SttComputeDevice::Gpu
+                        && !engine.uses_gpu()
+                    {
+                        format!(
+                            "Loaded Whisper STT on {summary}. DirectML GPU unavailable for this model; using CPU."
+                        )
+                    } else {
+                        format!("Loaded Whisper STT on {summary}.")
+                    };
+                    emit(&stt_evt_tx, &stt_wake, VoiceEvent::Status(status));
                     engine.warm_up();
                     stt_ready_t.store(true, Ordering::Release);
                     engine
@@ -1060,6 +1063,8 @@ fn run_audio_loop(
     let mut wake_prompt = WakePromptController::new();
     let mut last_wake_at: Option<Instant> = None;
     let mut last_soft_verify_at: Option<Instant> = None;
+    let mut soft_verify_armed = true;
+    let mut soft_candidate_absent_since: Option<Instant> = None;
     let wake_cooldown = Duration::from_millis(settings.wake_word.cooldown_ms);
     let mut goodbye_threshold = settings.wake_word.goodbye_threshold;
     let min_speech_samples = ((vad_cfg.min_speech_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
@@ -2140,25 +2145,48 @@ fn run_audio_loop(
             continue;
         }
 
+        let now_loop = Instant::now();
+        let soft_candidate = if state == ListenState::Standby {
+            wake_detector
+                .as_ref()
+                .and_then(|detector| detector.soft_candidate())
+        } else {
+            None
+        };
+        // Re-arm only after the candidate has stayed absent briefly so a latched or
+        // flickering wake score cannot queue Whisper verifications continuously.
+        if soft_candidate.is_some() {
+            soft_candidate_absent_since = None;
+        } else if state != ListenState::Standby {
+            soft_verify_armed = true;
+            soft_candidate_absent_since = None;
+        } else {
+            let since = *soft_candidate_absent_since.get_or_insert(now_loop);
+            if now_loop.duration_since(since) >= Duration::from_millis(800) {
+                soft_verify_armed = true;
+            }
+        }
+
         // Stage 2: Whisper-verify soft openWakeWord candidates off the audio thread.
+        // This only runs for genuine near-threshold wake scores, never for plain noise.
         if !woke_this_iteration
             && state == ListenState::Standby
             && stt_ready.load(Ordering::Acquire)
             && !stt_busy.load(Ordering::Acquire)
-            && let Some((cand_label, cand_score)) = wake_detector
-                .as_ref()
-                .and_then(WakeWordDetector::soft_candidate)
+            && soft_verify_armed
             && last_soft_verify_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
             && recent_audio.len() >= 6_400
+            && let Some((cand_label, cand_score)) = soft_candidate.as_ref()
         {
             last_soft_verify_at = Some(Instant::now());
             let skip = recent_audio.len().saturating_sub(22_400);
             let clip: Vec<f32> = recent_audio.iter().skip(skip).copied().collect();
             if crate::audio::rms_level(&clip) >= 0.002 {
+                soft_verify_armed = false;
                 let _ = stt_lo_tx.send(SttJob::SoftVerify {
                     clip,
-                    label: cand_label,
+                    label: cand_label.clone(),
                     score_pct: (cand_score.clamp(0.0, 1.0) * 100.0).round() as u8,
                     epoch: wake_epoch.load(Ordering::Acquire),
                 });
@@ -2167,34 +2195,41 @@ fn run_audio_loop(
 
         if state == ListenState::Standby {
             if settings.wake_word.enabled && stt_ready.load(Ordering::Acquire) {
+                let soft_candidate_present = soft_candidate.is_some();
                 vad_buf.extend(samples.iter().copied());
                 while vad_buf.len() >= VAD_CHUNK_SAMPLES {
                     for (dst, src) in vad_chunk.iter_mut().zip(vad_buf.drain(..VAD_CHUNK_SAMPLES)) {
                         *dst = src;
                     }
                     let prob = vad.process_chunk(&vad_chunk).unwrap_or(0.0);
+                    let candidate_before = standby_recorder.candidate_seen();
                     match standby_recorder.feed(&vad_chunk, prob) {
                         None => {
                             if !standby_recorder.is_recording() {
                                 standby_peeks_done = 0;
                                 standby_visual_wake_emitted = false;
-                            } else if !standby_visual_wake_emitted
-                                && standby_peeks_done < 8
-                                && !stt_busy.load(Ordering::Acquire)
-                            {
-                                let target = standby_pre_roll_samples
-                                    + 6_400
-                                    + usize::from(standby_peeks_done) * 5_600;
-                                let partial = standby_recorder.current_audio();
-                                if partial.len() >= target {
-                                    standby_peeks_done = standby_peeks_done.saturating_add(1);
-                                    let peek_start = partial.len().saturating_sub(40_000);
-                                    let peek_slice = partial.get(peek_start..).unwrap_or(partial);
-                                    if crate::audio::rms_level(peek_slice) >= 0.001 {
-                                        let _ = stt_lo_tx.send(SttJob::StandbyPeek {
-                                            clip: peek_slice.to_vec(),
-                                            epoch: wake_epoch.load(Ordering::Acquire),
-                                        });
+                            } else {
+                                if soft_candidate_present {
+                                    standby_recorder.mark_candidate();
+                                }
+                                if standby_recorder.candidate_seen()
+                                    && !standby_visual_wake_emitted
+                                    && standby_peeks_done < 1
+                                    && !stt_busy.load(Ordering::Acquire)
+                                {
+                                    let target = standby_pre_roll_samples + 6_400;
+                                    let partial = standby_recorder.current_audio();
+                                    if partial.len() >= target {
+                                        standby_peeks_done = standby_peeks_done.saturating_add(1);
+                                        let peek_start = partial.len().saturating_sub(40_000);
+                                        let peek_slice =
+                                            partial.get(peek_start..).unwrap_or(partial);
+                                        if crate::audio::rms_level(peek_slice) >= 0.001 {
+                                            let _ = stt_lo_tx.send(SttJob::StandbyPeek {
+                                                clip: peek_slice.to_vec(),
+                                                epoch: wake_epoch.load(Ordering::Acquire),
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -2205,11 +2240,14 @@ fn run_audio_loop(
                             vad.reset_state();
                         }
                         Some(UtteranceEvent::Completed(audio)) => {
+                            let candidate_heard = candidate_before || soft_candidate_present;
                             let already_woke_visually = standby_visual_wake_emitted;
                             standby_peeks_done = 0;
                             standby_visual_wake_emitted = false;
                             vad.reset_state();
-                            if crate::audio::rms_level(&audio) < 0.001 {
+                            // Background speech/TV with no openWakeWord candidate must
+                            // never invoke Whisper; only candidate utterances fall back.
+                            if !candidate_heard || crate::audio::rms_level(&audio) < 0.001 {
                                 continue;
                             }
                             peek_cancel.store(true, Ordering::Release);
@@ -2222,7 +2260,7 @@ fn run_audio_loop(
                     }
                 }
             }
-        let _ = recycle_tx.try_send(samples);
+            let _ = recycle_tx.try_send(samples);
             continue;
         }
 

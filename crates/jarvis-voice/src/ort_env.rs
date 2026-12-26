@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ort::environment::Environment;
 use ort::session::Session;
 use std::path::{Path, PathBuf};
@@ -159,16 +159,47 @@ pub fn get_ort_env() -> Result<&'static Environment> {
     }
 }
 
+/// Returns true when an ONNX filename denotes an INT8/quantized graph.
+pub(crate) fn is_quantized_int8_model(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with("_quantized.onnx")
+                || lower.ends_with("_int8.onnx")
+                || lower.ends_with("_uint8.onnx")
+        })
+}
+
 /// Creates a CPU-only ONNX Runtime session that explicitly selects `CPUExecutionProvider`
 /// with the per-session CPU arena allocator and memory-pattern hoarding disabled so
 /// activation buffers are returned to Windows after every inference.
 pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Result<Session> {
+    build_cpu_session_impl(model_path, intra_threads, false)
+}
+
+/// Creates a CPU session for Whisper's fixed-shape encoder with ONNX Runtime's memory
+/// pattern enabled. Memory patterns let ORT reuse intra-run scratch buffers (measured
+/// ~2x faster encoder inference) while keeping the persistent CPU arena disabled so
+/// activation memory still returns to Windows after each transcription.
+pub(crate) fn build_whisper_encoder_cpu_session(
+    model_path: &Path,
+    intra_threads: Option<usize>,
+) -> Result<Session> {
+    build_cpu_session_impl(model_path, intra_threads, true)
+}
+
+fn build_cpu_session_impl(
+    model_path: &Path,
+    intra_threads: Option<usize>,
+    memory_pattern: bool,
+) -> Result<Session> {
     let env = get_ort_env()?;
     let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
     let mut builder = Session::builder(env)
         .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?
-        .with_memory_pattern(false)
-        .map_err(|e| anyhow::anyhow!("failed to disable ORT memory pattern: {e}"))?
+        .with_memory_pattern(memory_pattern)
+        .map_err(|e| anyhow::anyhow!("failed to configure ORT memory pattern: {e}"))?
         .with_execution_providers([cpu_ep])
         .map_err(|e| anyhow::anyhow!("failed to configure ORT CPU execution provider: {e}"))?;
     if let Some(threads) = intra_threads {
@@ -186,51 +217,47 @@ pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Res
         .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", model_path.display()))
 }
 
-/// Creates an ONNX Runtime session preferring DirectML GPU with `MinimumPower`
-/// preference (FP32-accurate), falling back to CPU if DirectML is unavailable.
+/// Attempts to create a DirectML GPU ONNX Runtime session with `MinimumPower` preference.
+/// INT8 quantized graphs are rejected before session creation because ONNX Runtime 1.28's
+/// DirectML optimizer access-violates on quantized Whisper graphs; callers fall back to CPU.
 pub fn build_gpu_session(model_path: &Path) -> Result<(Session, ExecutionDevice)> {
-    let env = get_ort_env()?;
+    if is_quantized_int8_model(model_path) {
+        anyhow::bail!(
+            "DirectML GPU is disabled for INT8 quantized ONNX models ({})",
+            model_path.display()
+        );
+    }
 
     #[cfg(target_os = "windows")]
     {
+        let env = get_ort_env()?;
         let dml_ep = ort::ep::DirectML::default()
             .with_device_filter(ort::ep::directml::DeviceFilter::Gpu)
             .with_performance_preference(ort::ep::directml::PerformancePreference::MinimumPower)
             .build()
             .error_on_failure();
-
-        let dml_res: Result<Session> = (|| {
-            let sess = Session::builder(env)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_memory_pattern(false)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_inter_threads(1)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_parallel_execution(false)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_execution_providers([dml_ep])
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .commit_from_file(model_path)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(sess)
-        })();
-
-        match dml_res {
-            Ok(sess) => return Ok((sess, ExecutionDevice::DirectMlGpu)),
-            Err(err) => {
-                tracing::warn!(
-                    model = %model_path.display(),
-                    error = %err,
-                    "DirectML GPU session creation failed, falling back to CPU"
-                );
-            }
-        }
+        let sess = Session::builder(env)
+            .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("failed to configure ORT memory pattern: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow::anyhow!("failed to configure ORT inter threads: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow::anyhow!("failed to disable ORT parallel execution: {e}"))?
+            .with_execution_providers([dml_ep])
+            .map_err(|e| anyhow::anyhow!("failed to configure DirectML execution provider: {e}"))?
+            .commit_from_file(model_path)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to load {} on DirectML GPU: {e}",
+                    model_path.display()
+                )
+            })?;
+        Ok((sess, ExecutionDevice::DirectMlGpu))
     }
 
-    let fallback_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 4))
-        .unwrap_or(2);
-    let sess = build_cpu_session(model_path, Some(fallback_threads))
-        .with_context(|| format!("failed to load ONNX model {}", model_path.display()))?;
-    Ok((sess, ExecutionDevice::Cpu))
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("DirectML GPU execution is only available on Windows")
+    }
 }

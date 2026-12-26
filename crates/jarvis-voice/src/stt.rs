@@ -1,5 +1,8 @@
 use crate::config::SttComputeDevice;
-use crate::ort_env::{ExecutionDevice, build_cpu_session, build_gpu_session};
+use crate::ort_env::{
+    ExecutionDevice, build_cpu_session, build_gpu_session, build_whisper_encoder_cpu_session,
+    is_quantized_int8_model,
+};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -1508,33 +1511,25 @@ enum WhisperBackend {
     },
 }
 
-fn is_quantized_int8_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with("_quantized.onnx")
-                || lower.ends_with("_int8.onnx")
-                || lower.ends_with("_uint8.onnx")
-        })
-}
-
-/// Returns a balanced CPU intra-op thread count for Whisper ONNX sessions so
-/// both low-core and high-core PCs get low latency without excessive ORT memory arenas.
+/// Returns the CPU intra-op thread count for Whisper ONNX sessions. Whisper's
+/// matmuls scale with all available logical cores (8 logical cores measured ~20%
+/// faster end-to-end than 4), capped at 8 to avoid thread-pool contention on
+/// high-core machines.
 fn optimal_cpu_threads() -> usize {
     std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4))
+        .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4)
 }
 
-/// Returns the ordered device fallback chain for `preference` and `encoder_path`.
-/// In `Auto` mode, INT8 quantized models run directly on CPU so DirectML GPU
-/// does not dequantize weights back to FP32 in RAM.
+/// Returns the ordered device fallback chain for `preference` and the model's ONNX paths.
+/// INT8 quantized models always run on CPU (native INT8 kernels, and ORT 1.28's DirectML
+/// graph optimizer can access-violate on quantized Whisper graphs), regardless of whether
+/// Auto, GPU, or CPU was requested.
 pub(crate) fn select_compute_devices(
     preference: SttComputeDevice,
-    encoder_path: &Path,
+    model_paths: &[&Path],
 ) -> Vec<ExecutionDevice> {
-    if preference == SttComputeDevice::Auto && is_quantized_int8_path(encoder_path) {
+    if model_paths.iter().any(|path| is_quantized_int8_model(path)) {
         vec![ExecutionDevice::Cpu]
     } else {
         candidate_compute_devices(preference)
@@ -1783,9 +1778,21 @@ impl WhisperStt {
         }
 
         let cpu_threads = optimal_cpu_threads();
+        let model_paths: Vec<&Path> = [Some(encoder_path), Some(decoder_path), decoder_past_path]
+            .into_iter()
+            .flatten()
+            .collect();
+        if compute_device == SttComputeDevice::Gpu
+            && model_paths.iter().any(|path| is_quantized_int8_model(path))
+        {
+            tracing::warn!(
+                model = %encoder_path.display(),
+                "DirectML GPU is disabled for INT8 quantized Whisper models; using CPU"
+            );
+        }
 
         let mut last_err: Option<anyhow::Error> = None;
-        for device in select_compute_devices(compute_device, encoder_path) {
+        for device in select_compute_devices(compute_device, &model_paths) {
             let loaded: Result<(Session, ExecutionDevice, Session, ExecutionDevice)> = match device {
                 ExecutionDevice::DirectMlGpu => {
                     match build_gpu_session(encoder_path) {
@@ -1803,7 +1810,7 @@ impl WhisperStt {
                     }
                 }
                 ExecutionDevice::Cpu => {
-                    match build_cpu_session(encoder_path, Some(cpu_threads)) {
+                    match build_whisper_encoder_cpu_session(encoder_path, Some(cpu_threads)) {
                         Ok(encoder) => match build_cpu_session(decoder_path, Some(cpu_threads)) {
                             Ok(decoder) => Ok((
                                 encoder,
@@ -1929,6 +1936,20 @@ impl WhisperStt {
                     ""
                 }
             ),
+        }
+    }
+
+    /// Returns true when at least one Whisper ONNX session is running on DirectML GPU.
+    pub fn uses_gpu(&self) -> bool {
+        match &self.backend {
+            WhisperBackend::Onnx {
+                encoder_device,
+                decoder_device,
+                ..
+            } => {
+                *encoder_device == ExecutionDevice::DirectMlGpu
+                    || *decoder_device == ExecutionDevice::DirectMlGpu
+            }
         }
     }
 

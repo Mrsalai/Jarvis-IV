@@ -167,7 +167,7 @@ pub enum SttComputeDevice {
     #[default]
     #[serde(alias = "npu")]
     Auto,
-    /// DirectML GPU primary, CPU fallback.
+    /// DirectML GPU for FP32/FP16 models; INT8 quantized models safely run on CPU.
     Gpu,
     /// CPU only.
     Cpu,

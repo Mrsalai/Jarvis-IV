@@ -221,6 +221,8 @@ pub struct UtteranceRecorder {
     speech_chunks: usize,
     silence_chunks: usize,
     total_wait_chunks: usize,
+    /// True when openWakeWord produced a soft wake candidate during this utterance.
+    candidate_seen: bool,
 }
 
 impl UtteranceRecorder {
@@ -244,6 +246,7 @@ impl UtteranceRecorder {
             speech_chunks: 0,
             silence_chunks: 0,
             total_wait_chunks: 0,
+            candidate_seen: false,
         }
     }
 
@@ -254,6 +257,18 @@ impl UtteranceRecorder {
         self.speech_chunks = 0;
         self.silence_chunks = 0;
         self.total_wait_chunks = 0;
+        self.candidate_seen = false;
+    }
+
+    /// Records that openWakeWord saw a soft wake-word candidate during this utterance
+    /// so the standby Whisper fallback only transcribes candidate utterances, not all noise.
+    pub fn mark_candidate(&mut self) {
+        self.candidate_seen = true;
+    }
+
+    /// True when a soft wake-word candidate occurred during the current utterance.
+    pub fn candidate_seen(&self) -> bool {
+        self.candidate_seen
     }
 
     /// Overrides how long the recorder waits for speech to start after a reset.
@@ -317,6 +332,7 @@ impl UtteranceRecorder {
         if !self.in_speech {
             if speech_prob >= self.start_threshold {
                 self.in_speech = true;
+                self.candidate_seen = false;
                 self.speech_chunks = 1;
                 self.silence_chunks = 0;
                 for prev in self.pre_roll.drain(..) {
@@ -376,6 +392,7 @@ impl UtteranceRecorder {
             self.total_wait_chunks = self.total_wait_chunks.saturating_add(burst_chunks);
             self.recorded.clear();
             self.in_speech = false;
+            self.candidate_seen = false;
             self.speech_chunks = 0;
             self.silence_chunks = 0;
             if self.total_wait_chunks >= self.initial_wait_chunks {

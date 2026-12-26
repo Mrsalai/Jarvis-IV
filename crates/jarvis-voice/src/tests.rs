@@ -359,24 +359,48 @@ fn resolve_whisper_onnx_paths_prefers_quantized_and_falls_back_to_fp32() {
 }
 
 #[test]
-fn select_compute_devices_prefers_cpu_for_quantized_auto() {
+fn select_compute_devices_keeps_quantized_models_on_cpu() {
     use crate::ort_env::ExecutionDevice;
 
     let q_path = std::path::Path::new("encoder_model_quantized.onnx");
-    let int8_path = std::path::Path::new("encoder_model_int8.onnx");
-    let fp32_path = std::path::Path::new("encoder_model.onnx");
+    let int8_path = std::path::Path::new("decoder_model_int8.onnx");
+    let uint8_path = std::path::Path::new("encoder_model_uint8.onnx");
+    let fp32_enc = std::path::Path::new("encoder_model.onnx");
+    let fp32_dec = std::path::Path::new("decoder_model.onnx");
 
+    for preference in [
+        SttComputeDevice::Auto,
+        SttComputeDevice::Gpu,
+        SttComputeDevice::Cpu,
+    ] {
+        assert_eq!(
+            stt::select_compute_devices(preference, &[q_path]),
+            vec![ExecutionDevice::Cpu]
+        );
+        assert_eq!(
+            stt::select_compute_devices(preference, &[int8_path]),
+            vec![ExecutionDevice::Cpu]
+        );
+        assert_eq!(
+            stt::select_compute_devices(preference, &[uint8_path]),
+            vec![ExecutionDevice::Cpu]
+        );
+    }
     assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Auto, q_path),
-        vec![ExecutionDevice::Cpu]
-    );
-    assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Auto, int8_path),
-        vec![ExecutionDevice::Cpu]
-    );
-    assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Auto, fp32_path),
+        stt::select_compute_devices(SttComputeDevice::Auto, &[fp32_enc, fp32_dec]),
         vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
+    );
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Gpu, &[fp32_enc, fp32_dec]),
+        vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
+    );
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Auto, &[fp32_enc, q_path]),
+        vec![ExecutionDevice::Cpu]
+    );
+    assert_eq!(
+        stt::select_compute_devices(SttComputeDevice::Cpu, &[fp32_enc, fp32_dec]),
+        vec![ExecutionDevice::Cpu]
     );
     let legacy: SttConfig =
         serde_json::from_str(r#"{"compute_device":"npu"}"#).unwrap_or_default();
@@ -698,6 +722,50 @@ fn utterance_recorder_preserves_pre_roll_and_bridges_short_closures() {
     assert!(rec.feed(&speech, 0.4).is_none());
     assert!(rec.feed(&speech, 0.4).is_none());
     assert!(rec.is_recording());
+}
+
+#[test]
+fn utterance_recorder_tracks_and_clears_wake_candidate_flag() {
+    use crate::vad::{UtteranceEvent, UtteranceRecorder, VAD_CHUNK_SAMPLES};
+
+    let cfg = VadConfig {
+        speech_threshold: 0.5,
+        silence_ms: 32,
+        min_speech_ms: 32,
+        pre_roll_ms: 32,
+        initial_wait_ms: 32,
+        ..VadConfig::default()
+    };
+    let mut rec = UtteranceRecorder::new(&cfg);
+    rec.mark_candidate();
+    assert!(rec.candidate_seen());
+    rec.reset();
+    assert!(!rec.candidate_seen());
+
+    let speech = vec![0.5f32; VAD_CHUNK_SAMPLES];
+    rec.mark_candidate();
+    assert!(rec.feed(&speech, 0.9).is_none());
+    // A new speech onset clears any stale candidate flag until marked again.
+    assert!(!rec.candidate_seen());
+    rec.mark_candidate();
+    let silence = vec![0.0f32; VAD_CHUNK_SAMPLES];
+    assert!(matches!(
+        rec.feed(&silence, 0.0),
+        Some(UtteranceEvent::Completed(_))
+    ));
+    assert!(!rec.candidate_seen());
+
+    // Brief sub-minimum noise bursts also clear the flag.
+    let mut rec = UtteranceRecorder::new(&VadConfig {
+        min_speech_ms: 64,
+        initial_wait_ms: 2000,
+        ..cfg
+    });
+    rec.mark_candidate();
+    assert!(rec.feed(&speech, 0.9).is_none());
+    assert!(rec.feed(&silence, 0.0).is_none());
+    assert!(!rec.is_recording());
+    assert!(!rec.candidate_seen());
 }
 
 #[test]
