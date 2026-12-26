@@ -475,36 +475,65 @@ pub(crate) fn configure_hud_window_native(raw_id: u64) {
     }
 }
 
-/// Reasserts `HWND_TOPMOST` z-order for the floating HUD without stealing keyboard focus.
-pub(crate) fn raise_hud_topmost(raw_id: u64) {
+/// Shows the floating HUD topmost without activating it or triggering Iced mode churn.
+pub(crate) fn show_hud_window_native(raw_id: u64) -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+            HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetWindowPos,
         };
         let hwnd = raw_id as HWND;
         if hwnd == 0 {
-            return;
+            return false;
         }
         // SAFETY: `IsWindow` verifies `hwnd` is still valid before calling `SetWindowPos`.
         unsafe {
-            if IsWindow(hwnd) != 0 {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            if IsWindow(hwnd) == 0 {
+                return false;
             }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) != 0
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = raw_id;
+        false
+    }
+}
+
+/// Hides the floating HUD natively without toggling Iced's `window::Mode::Hidden`.
+pub(crate) fn hide_hud_window_native(raw_id: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
+        let hwnd = raw_id as HWND;
+        if hwnd == 0 {
+            return false;
+        }
+        // SAFETY: `IsWindow` verifies `hwnd` is still valid before calling `ShowWindow`.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            ShowWindow(hwnd, SW_HIDE);
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw_id;
+        false
     }
 }
 

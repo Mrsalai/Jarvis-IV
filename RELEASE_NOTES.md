@@ -1,19 +1,17 @@
-# J.A.R.V.I.S. IV v0.5.6
+# J.A.R.V.I.S. IV v0.5.7
 
-Unifies emergency dismiss into a single `Escape` shortcut, cleans up the floating HUD to show only spoken words, and adds immediate spoken acknowledgements for PC actions.
+Switches the floating HUD to native non-activating Win32 show/hide calls to avoid DirectComposition/DWM churn and GPU resets over hardware-accelerated apps (such as Brave on Intel Arc GPUs), and updates the README.
 
 ## Highlights
 
-- **Unified Dismiss / Sleep Keybind (default `Escape`)**
-  - Configurable under **Settings → General → Floating Orb** (presets: `Escape`, `Alt+Q`, `F9`, `Ctrl+Shift+X`).
-  - Hides the HUD, stops ongoing speech/agent output and active desktop tools, and exits listening mode back to wake-word standby without disabling wake-word listening.
-  - Removed the separate **Desktop Interrupt Keybind** watcher thread and UI (existing `settings.toml` files containing `interrupt_keybind` still load cleanly).
-- **Cleaner Floating HUD**
-  - Removed the floating `ACTION / Running ...` pill below the orb so only spoken captions (`YOU` / `J.A.R.V.I.S.`) and safety approval prompts appear.
-- **Immediate Spoken Feedback for PC Actions**
-  - J.A.R.V.I.S. now immediately speaks a short, varied acknowledgement (e.g., `"On it, sir."`, `"Right away, sir."`, `"Working on it, sir."`) when beginning a PC/desktop tool call, while keeping completion confirmation.
+- **Non-Activating Native Win32 HUD Show/Hide**
+  - Replaced Iced `window::Mode::Hidden` / `window::Mode::Windowed` toggling with native `SetWindowPos(..., HWND_TOPMOST, ..., SWP_NOACTIVATE | SWP_SHOWWINDOW)` and `ShowWindow(SW_HIDE)`.
+  - Removed the 1-second `SetWindowPos` topmost polling loop while the HUD is open, eliminating focus-stealing risk and reducing DWM/DirectComposition swapchain churn.
+- **Updated README**
+  - Brought `README.md` up to date with all changes from `v0.3.3` through `v0.5.6` (unified `Escape` dismiss keybind, clean caption-only HUD, spoken PC-action acknowledgements, selectable `distil-whisper/distil-medium.en` STT, 38 native Windows tools, and `pictures/` folder).
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.5.6-windows-x64.zip` below.
+1. Download `Jarvis-IV-v0.5.7-windows-x64.zip` below.
 2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).
+3. If you see browser GPU resets on Intel Arc GPUs, keep **Settings → Voice & Audio → STT Compute Device** on **Auto** or **CPU** (avoid **GPU (DirectML)**).

@@ -25,8 +25,8 @@ use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bri
 use crate::arc_reactor::ReactorPhase;
 use crate::memory::{MemoryCategory, MemorySource, SharedMemory};
 use crate::floating_hud::{
-    FloatingOrbCanvas, HudPlacement, configure_hud_window_native, hud_window_settings,
-    load_hud_placement, raise_hud_topmost, save_hud_placement,
+    FloatingOrbCanvas, HudPlacement, configure_hud_window_native, hide_hud_window_native,
+    hud_window_settings, load_hud_placement, save_hud_placement, show_hud_window_native,
 };
 use crate::floating_orb::{OrbAnimState, warm_up as warm_up_orb};
 use crate::follow_up::reply_expects_follow_up;
@@ -486,7 +486,6 @@ pub struct JarvisGuiApp {
     hud_visible: bool,
     hud_closing: bool,
     hud_hide_after_clear_frame: bool,
-    last_topmost_refresh: Instant,
     hud_position: Option<Point>,
     control_window: Option<window::Id>,
     tray: Option<TrayHandle>,
@@ -692,7 +691,6 @@ impl JarvisGuiApp {
             hud_visible: hud_visible_init,
             hud_closing: false,
             hud_hide_after_clear_frame: false,
-            last_topmost_refresh: Instant::now(),
             hud_position,
             control_window,
             tray,
@@ -825,7 +823,9 @@ impl JarvisGuiApp {
                             self.hud_hide_after_clear_frame = false;
                             self.hud_closing = false;
                             self.hud_visible = false;
-                            if let Some(id) = self.hud_window {
+                            if !self.hud_raw_id.is_some_and(hide_hud_window_native)
+                                && let Some(id) = self.hud_window
+                            {
                                 tasks.push(window::set_mode(id, window::Mode::Hidden));
                             }
                         } else {
@@ -837,12 +837,6 @@ impl JarvisGuiApp {
                         }
                     } else {
                         self.hud_presence = (self.hud_presence + dt / 0.34).min(1.0);
-                        if now.duration_since(self.last_topmost_refresh) >= Duration::from_secs(1)
-                            && let Some(raw_id) = self.hud_raw_id
-                        {
-                            raise_hud_topmost(raw_id);
-                            self.last_topmost_refresh = now;
-                        }
                     }
                 }
                 if self.hud_visible
@@ -3786,16 +3780,18 @@ impl JarvisGuiApp {
         if let Some(id) = self.hud_window {
             self.hud_visible = true;
             self.hud_last_activity = Instant::now();
-            self.last_topmost_refresh = Instant::now();
-            if let Some(raw_id) = self.hud_raw_id {
-                raise_hud_topmost(raw_id);
-            }
             if was_visible {
+                if let Some(raw_id) = self.hud_raw_id {
+                    let _ = show_hud_window_native(raw_id);
+                }
                 return Task::none();
             }
             self.hud_presence = 0.0;
             if self.hud_position.is_none() {
                 self.hud_position = load_hud_placement(&self.home).point();
+            }
+            if self.hud_raw_id.is_some_and(show_hud_window_native) {
+                return Task::none();
             }
             return Task::batch([
                 window::set_mode(id, window::Mode::Windowed),

@@ -29,7 +29,9 @@ No installer. No cloud-only lock-in. Unzip a single portable folder, double-clic
 ## What You Can Do With J.A.R.V.I.S.
 
 ### 1. Talk Hands-Free Over Any App or Game
-In everyday use, you never have to open a dashboard or switch windows. Just say **"Hey Jarvis"** or bare **"Jarvis"** — the translucent **3D holographic orb** floats up over whatever you're doing, listens, acts, and fades back out when you say **"thanks"**, **"goodbye"**, or **"stop talking"** (even while J.A.R.V.I.S. is mid-sentence).
+In everyday use, you never have to open a dashboard or switch windows. Just say **"Hey Jarvis"** or bare **"Jarvis"** — the translucent **3D holographic orb** blooms in over whatever you're doing with expressive pop-in/pop-out animations and a subtle voice-reactive pulse, displays only your spoken words (**`YOU`** / **`J.A.R.V.I.S.`**) and inline safety prompts, and fades back out quickly when you say **"thanks"**, **"goodbye"**, or **"stop talking"** (even mid-sentence).
+
+Need to shut it up instantly without disabling anything? Press **`Escape`** (configurable **Dismiss / Sleep Keybind** under **Settings → General → Floating Orb**) to hide the HUD, stop ongoing speech/agent output and active PC tools, and drop straight back to wake-word standby so the next *"Hey Jarvis"* works as usual.
 
 ### 2. Control Your Entire Windows PC by Voice
 Ask J.A.R.V.I.S. to handle the busywork while your hands stay on your keyboard, mouse, or controller:
@@ -44,6 +46,10 @@ Ask J.A.R.V.I.S. to handle the busywork while your hands stay on your keyboard, 
 | *"What's on my clipboard?"* / *"Copy this."* | Reads and writes your Windows clipboard. |
 | *"Click the Submit button and fill in my name."* | Operates real desktop apps via Windows UI Automation, mouse, and keyboard — with an optional **separate cyan AI cursor** that restores your pointer after every action. |
 | *"Hide my other windows."* / *"Lock my PC."* | Declutters your workspace or performs power actions (always asking for confirmation first). |
+| *"Draw a star on Paint."* / *"Render a neon cityscape image."* | Draws vector shapes/strokes on open canvases (`draw_shapes`, `draw_strokes`) or generates pictures into `pictures/` (`render_picture`, `generate_image`). |
+| *"Arrange my workspace for coding and run a slow check in the background."* | Applies multi-window layouts (`arrange_workspace`) and runs parallel background tasks (`spawn_background_task`) with spoken completion alerts. |
+
+Whenever you ask J.A.R.V.I.S. to do something on your PC, it immediately gives a short spoken acknowledgement (like *"On it, sir."* or *"Right away, sir."*) and confirms again when the action finishes.
 
 ### 3. It Remembers You & Learns Your Habits
 J.A.R.V.I.S. keeps **cross-session memory** across restarts — and learns automatically as you use it:
@@ -53,8 +59,9 @@ J.A.R.V.I.S. keeps **cross-session memory** across restarts — and learns autom
 
 ### 4. Have Natural Conversations — No Awkward Pauses
 - **Zero-interruption commands:** Say *"Jarvis, open Notepad"* in one breath and it executes immediately — no waiting for *"How may I help?"* to talk over you.
-- **Instant visual feedback:** Saying *"Jarvis"* anywhere in a sentence summons the orb immediately without cutting off your speech.
-- **Interrupt & follow up:** Talk over J.A.R.V.I.S. anytime to barge in (echo-cancelled so it doesn't hear its own voice), or ask follow-up questions without repeating the wake word.
+- **Clean wake-to-listen handoff:** Saying *"Hey Jarvis"* summons the orb immediately without the wake phrase leaking into your transcript or getting sent to the AI.
+- **Instant spoken feedback:** Starting a PC action triggers a varied spoken acknowledgement right away, followed by a brief confirmation when finished.
+- **Interrupt, dismiss & follow up:** Talk over J.A.R.V.I.S. anytime to barge in (echo-cancelled so it doesn't hear its own voice), dismiss rapidly with **"goodbye"** or **`Escape`**, or ask follow-up questions without repeating the wake word.
 
 ### 5. Your AI, Your Privacy, Your Rules
 - **Run 100% locally:** Connect **Ollama** and keep your voice, prompts, and memory completely on your own PC.
@@ -75,7 +82,7 @@ Drop plain Markdown files (`*.md` or `<name>/SKILL.md`) into the `skills/` folde
 <p align="center">
   <img src="docs/images/floating-orb-hud.png" alt="J.A.R.V.I.S. IV Floating Holographic Orb HUD — 6-State Stark Color Palette" width="100%" />
   <br />
-  <sub><em>Say <strong>"Hey Jarvis"</strong> or <strong>"Jarvis"</strong> anytime to summon the frameless, transparent 3D orb over any app — with smooth color cross-fades across all 6 states (Standby, Listening, Thinking, Speaking, Muted, Error), voice-reactive resonance, auto-fading captions, inline approvals, and auto-hide when done.</em></sub>
+  <sub><em>Say <strong>"Hey Jarvis"</strong> or <strong>"Jarvis"</strong> anytime to summon the frameless, always-on-top 3D orb over any app — with smooth color cross-fades across all 6 states (Standby, Listening, Thinking, Speaking, Muted, Error), expressive bloom-in/pop-out animations, a subtle voice-reactive pulse, clean unclipped spoken captions (no tool-status clutter), inline approvals, and instant <strong>Escape</strong> or auto-hide dismissal.</em></sub>
 </p>
 
 ### Control Center *(Optional Setup, Vitals & Chat Panel)*
@@ -93,7 +100,7 @@ Drop plain Markdown files (`*.md` or `<name>/SKILL.md`) into the `skills/` folde
       <img src="docs/images/voice-audio.png" alt="J.A.R.V.I.S. IV Voice and Audio Configuration" width="100%" />
       <br />
       <strong>Voice &amp; Audio</strong><br />
-      <sub><em>Pick your mic, speaker, British TTS voice, wake-word sensitivity, greeting delay, speed, and volume.</em></sub>
+      <sub><em>Pick your mic, speaker, British TTS voice, Whisper STT model (<code>distil-medium.en</code> recommended), wake-word sensitivity, greeting delay, speed, and volume.</em></sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/ai-providers-safety.png" alt="J.A.R.V.I.S. IV Local and Cloud AI Provider Settings" width="100%" />
@@ -127,10 +134,10 @@ Drop plain Markdown files (`*.md` or `<name>/SKILL.md`) into the `skills/` folde
 
 > **Built with AI — not a one-prompter.** This project was coded with AI, but getting J.A.R.V.I.S. IV to this point took sustained, iterative human-in-the-loop engineering: architecture design, real-world testing on Windows, debugging tricky native integrations (DirectComposition transparent HUD, WASAPI loopback AEC barge-in, wake-word/VAD/Whisper tuning, Win32 UI Automation, and safety policy hardening), and many rounds of refinement, bug fixing, and optimization.
 
-- **100% Local Voice Pipeline:** ONNX Runtime running `openWakeWord` (`"Hey Jarvis"` + alias model) with two-stage Whisper verification for bare `"Jarvis"`, always-on Silero VAD, **INT8 quantized Whisper STT** (`~372 MB` on disk), **Piper HD (`jarvis-high`)** / **Kokoro (`bm_daniel` / `bm_george`)** British TTS with fast 32-char chunking, and WASAPI loopback AEC barge-in.
+- **100% Local Voice Pipeline:** ONNX Runtime running `openWakeWord` (`"Hey Jarvis"` + alias model) with clean wake-to-listen handoff and two-stage Whisper verification for bare `"Jarvis"`, always-on Silero VAD with fast `"goodbye"` detection, selectable **Whisper ONNX STT** defaulting to **`distil-whisper/distil-medium.en` (Recommended)** with exact OpenAI log-mel feature extraction, stereo-safe capture, and offloaded inference, **Piper HD (`jarvis-high`)** / **Kokoro (`bm_daniel` / `bm_george`)** British TTS with low-latency chunking, and WASAPI loopback AEC barge-in.
 - **Hybrid Cross-Session Memory (`memory/jarvis.db`):** Crash-safe SQLite WAL database with **FTS5 BM25** full-text search (Porter stemmer) and automatic triggers, plus optional local **ONNX semantic embeddings** (`all-MiniLM-L6-v2` INT8, ~23 MB one-click download in **Settings → Memory**) for meaning-based recall — with seamless automatic fallback to FTS5.
 - **Low-RAM Engineering:** Shared ONNX Runtime environment allocators (`session.use_env_allocators`), disabled per-session CPU memory arenas (`DisableCpuMemArena`), idle auto-unload for TTS (5 min) and the lazy-loaded ONNX embedder (3 min), lean SQLite page cache (~1 MB), and column projection.
-- **34 Native Windows Tools + Built-in MCP Server:** 24 PC-control tools (windows, UI Automation, input, multimodal `capture_screen`, `undo_last_action`, audit log) + 10 system tools (vitals, timers, clipboard, file search, monitors, media, power), also exposed over stdio via `jarvis.exe --mcp-desktop`.
+- **38 Native Windows Tools + Built-in MCP Server:** PC-control tools (windows, multi-window `arrange_workspace`, UI Automation, input, multimodal `capture_screen`, `undo_last_action`, creative `draw_shapes`/`draw_strokes`/`render_picture`, audit log) + system tools (vitals, timers, clipboard, file search, monitors, media, power), plus parallel background tasks and image generation in `jarvis-gui` — also exposed over stdio via `jarvis.exe --mcp-desktop`.
 
 ### Building from Source
 
@@ -138,7 +145,7 @@ Requirements: Windows 10/11 x64, Rust (Edition 2024).
 
 ```powershell
 # Run unit tests
-cargo test -p jarvis-gui -p jarvis-voice -p jarvis-policy
+cargo test -p jarvis-gui -p jarvis-voice -p jarvis-desktop -p jarvis-policy
 
 # Lint all JARVIS crates
 cargo clippy -p jarvis-gui -p jarvis-voice -p jarvis-desktop -p jarvis-persona -p jarvis-policy --no-deps --all-targets -- -D warnings
@@ -157,7 +164,7 @@ cargo build --release -p jarvis-gui --bin jarvis
 | --- | --- |
 | `crates/jarvis-gui` | Iced 0.14 Control Center, 5-step Setup Wizard, floating transparent orb HUD, hybrid SQLite FTS5 + ONNX memory engine, system tray daemon, and `rig-ecs` agent bridge (`jarvis.exe`). |
 | `crates/jarvis-voice` | Local `openWakeWord`, Silero VAD, Whisper ONNX STT, Piper/Kokoro TTS, WASAPI loopback AEC barge-in, lean ORT session builder, model downloader, and voice worker. |
-| `crates/jarvis-desktop` | 34 native Windows PC-control & system tools (windows, UIA, input, screen capture, vitals, timers, clipboard, media/power) and audit logging. |
+| `crates/jarvis-desktop` | 38 native Windows PC-control, creative & system tools (windows, workspace layouts, UIA, input, screen capture, drawing/rendering, vitals, timers, clipboard, media/power) and audit logging. |
 | `crates/jarvis-persona` | Voice-first J.A.R.V.I.S. system prompt helpers. |
 | `crates/jarvis-policy` | Tiered action safety classification, allowlist/denylist, and `EmergencyStop`. |
 | `vendor/` | Minimal vendored Rig kernel (`rig-http`, `rig-reqwest`, `rig-core`, `rig-memory`, `rig-ecs`) plus `iced_wgpu` DirectComposition transparency patch. |
@@ -172,6 +179,7 @@ All runtime files live beside `jarvis.exe` (or under `JARVIS_HOME` if set):
 - `hud_state.toml` — Saved floating orb screen position.
 - `memory/jarvis.db` — Cross-session SQLite FTS5 memory database & learned habits (optional `embedding` BLOBs).
 - `skills/` — Custom Markdown skills (`*.md` or `<name>/SKILL.md`).
+- `pictures/` — Rendered and generated images created by `render_picture` / `generate_image`.
 - `models/` — Local ONNX models (`openwakeword/`, `vad/`, `whisper/`, `piper/`, `kokoro/`, optional `embeddings/`).
 - `logs/` — Desktop action audit log (`desktop_actions.jsonl`) and chat history (`chat_history.json`).
 - `onnxruntime.dll` / `DirectML.dll` — Runtime libraries for local inference.
