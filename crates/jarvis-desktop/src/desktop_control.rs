@@ -4316,6 +4316,22 @@ pub(crate) fn launch_app_with_policy(
 
     #[cfg(target_os = "windows")]
     {
+        if let Some(mapped) = crate::app_index::resolve_mapped_app(&cleaned) {
+            if let Some(cfg) = policy_cfg {
+                check_app_policy(&mapped.name, cfg)?;
+            }
+            tracing::info!(
+                requested = %trimmed,
+                cleaned = %cleaned,
+                mapped = %mapped.name,
+                target = %mapped.target,
+                source = %mapped.source,
+                "launching auto-mapped desktop application"
+            );
+            open::that_detached(&mapped.target)
+                .with_context(|| format!("failed to launch '{}' ({})", mapped.name, mapped.target))?;
+            return Ok(());
+        }
         if let Some(resolved) = resolve_windows_app(&cleaned) {
             if let Some(cfg) = policy_cfg {
                 let resolved_str = resolved.to_string_lossy();

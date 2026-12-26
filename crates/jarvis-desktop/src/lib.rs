@@ -1,6 +1,7 @@
 //! Native Windows PC-control tools registered directly in `rig-ecs`,
 //! sharing emergency stop state with `jarvis-policy`.
 
+pub mod app_index;
 pub mod config;
 pub mod creative;
 pub mod desktop_control;

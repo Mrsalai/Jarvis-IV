@@ -486,3 +486,41 @@ fn map_screenshot_point_scales_image_and_cropped_coords() {
     };
     assert_eq!(desktop_control::map_screenshot_point(100, 50, crop), (400, 200));
 }
+
+#[test]
+fn app_index_parses_deduplicates_and_matches_apps() {
+    let parsed_array = app_index::parse_start_apps_json(
+        r#"[
+            {"Name":"Visual Studio Code","AppID":"Microsoft.VisualStudioCode"},
+            {"Name":"Spotify","AppID":"SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"}
+        ]"#,
+    );
+    assert_eq!(parsed_array.len(), 2);
+    assert_eq!(
+        parsed_array.first().map(|a| a.target.as_str()),
+        Some("shell:AppsFolder\\Microsoft.VisualStudioCode")
+    );
+
+    let parsed_single = app_index::parse_start_apps_json(
+        r#"{"Name":"Discord","AppID":"com.squirrel.Discord.Discord"}"#,
+    );
+    assert_eq!(parsed_single.len(), 1);
+
+    let mut all = app_index::builtin_windows_apps();
+    all.extend(parsed_array);
+    all.extend(parsed_single);
+    let deduped = app_index::deduplicate_and_sort_apps(all);
+
+    assert_eq!(
+        app_index::find_best_mapped_app(&deduped, "Paint").map(|a| a.target),
+        Some("mspaint.exe".to_owned())
+    );
+    assert_eq!(
+        app_index::find_best_mapped_app(&deduped, "Calculator").map(|a| a.target),
+        Some("calc.exe".to_owned())
+    );
+    assert_eq!(
+        app_index::find_best_mapped_app(&deduped, "visual studio code").map(|a| a.name),
+        Some("Visual Studio Code".to_owned())
+    );
+}

@@ -420,6 +420,9 @@ pub enum Message {
     TogglePause,
     ToggleEmergencyStop,
     RefreshWindows,
+    RescanApps,
+    AppSearchChanged(String),
+    LaunchMappedApp(String),
     FocusWindow(String),
     PromptInputChanged(String),
     SendPrompt,
@@ -530,6 +533,10 @@ pub struct JarvisGuiApp {
     output_devices: Vec<String>,
     open_windows: Vec<WindowInfo>,
     audit_entries: Vec<DesktopAuditEntry>,
+    mapped_apps: Vec<jarvis_desktop::app_index::MappedApp>,
+    mapped_apps_generation: u64,
+    mapped_apps_scanning: bool,
+    app_search_text: String,
     transcript: Vec<(String, String)>,
     prompt_input: String,
     logs: VecDeque<String>,
@@ -581,6 +588,8 @@ impl JarvisGuiApp {
         let input_devices = list_input_devices();
         let output_devices = list_output_devices();
         let open_windows = desktop_control::list_windows();
+        jarvis_desktop::app_index::ensure_watcher_started();
+        let app_snap = jarvis_desktop::app_index::snapshot();
         let audit_entries = desktop_control::recent_desktop_audit(20);
 
         let app_allowlist_text = format_csv_list(&config.policy.app_allowlist);
@@ -737,6 +746,10 @@ impl JarvisGuiApp {
             output_devices,
             open_windows,
             audit_entries,
+            mapped_apps: app_snap.apps,
+            mapped_apps_generation: app_snap.generation,
+            mapped_apps_scanning: app_snap.scanning,
+            app_search_text: String::new(),
             transcript: initial_transcript,
             prompt_input: String::new(),
             logs,
@@ -821,6 +834,14 @@ impl JarvisGuiApp {
                     .duration_since(self.last_frame)
                     .as_secs_f32()
                     .clamp(0.001, 0.1);
+                if self.mapped_apps_scanning
+                    || jarvis_desktop::app_index::generation() != self.mapped_apps_generation
+                {
+                    let snap = jarvis_desktop::app_index::snapshot();
+                    self.mapped_apps = snap.apps;
+                    self.mapped_apps_generation = snap.generation;
+                    self.mapped_apps_scanning = snap.scanning;
+                }
                 self.last_frame = now;
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 let voice_hud_active = self.has_active_interaction();
@@ -1843,6 +1864,26 @@ impl JarvisGuiApp {
                     self.open_windows.len()
                 ));
             }
+            Message::RescanApps => {
+                jarvis_desktop::app_index::trigger_rescan_async();
+                self.mapped_apps_scanning = true;
+                self.push_log("Rescanning installed apps...".to_owned());
+            }
+            Message::AppSearchChanged(val) => {
+                self.app_search_text = val;
+            }
+            Message::LaunchMappedApp(target) => match desktop_control::launch_app(&target) {
+                Ok(()) => {
+                    let msg = format!("Launched {target}.");
+                    self.push_log(&msg);
+                    self.status_banner = Some((true, msg));
+                }
+                Err(err) => {
+                    let msg = format!("Failed to launch {target}: {err}");
+                    self.push_log(&msg);
+                    self.status_banner = Some((false, msg));
+                }
+            },
             Message::FocusWindow(title) => match desktop_control::focus_window(&title) {
                 Ok(msg) => {
                     self.push_log(&msg);
@@ -3008,6 +3049,95 @@ impl JarvisGuiApp {
         .width(Length::Fill)
         .style(section_card_style);
 
+        let query = self.app_search_text.trim().to_ascii_lowercase();
+        let filtered_apps: Vec<&jarvis_desktop::app_index::MappedApp> = self
+            .mapped_apps
+            .iter()
+            .filter(|a| {
+                query.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&query)
+                    || a.source.to_ascii_lowercase().contains(&query)
+            })
+            .take(80)
+            .collect();
+        let apps_body: Element<'_, Message> = if filtered_apps.is_empty() {
+            text(if self.mapped_apps_scanning {
+                "Scanning installed apps..."
+            } else {
+                "No matching apps found. Click Rescan Apps to refresh."
+            })
+            .size(12)
+            .color(TEXT_MUTED)
+            .into()
+        } else {
+            let mut apps_col = column![].spacing(6);
+            for app in filtered_apps {
+                let target = app.target.clone();
+                apps_col = apps_col.push(
+                    container(
+                        row![
+                            text(&app.name)
+                                .size(13)
+                                .color(TEXT_PRIMARY)
+                                .width(Length::Fill),
+                            container(text(&app.source).size(10).color(TEXT_MUTED))
+                                .padding([2, 8])
+                                .style(subtle_panel_style),
+                            button(text("Launch").size(11))
+                                .on_press(Message::LaunchMappedApp(target))
+                                .padding([4, 12])
+                                .style(ghost_button),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(subtle_panel_style),
+                );
+            }
+            scrollable(apps_col).height(Length::Fixed(220.0)).into()
+        };
+
+        let apps_card = container(
+            column![
+                row![
+                    column![
+                        text("Installed Apps (Auto-Mapped)").size(15).color(CYAN_CORE),
+                        text(format!(
+                            "{} apps mapped • Auto-updates when new apps install",
+                            self.mapped_apps.len()
+                        ))
+                        .size(11)
+                        .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                    Space::new().width(Length::Fill),
+                    button(
+                        text(if self.mapped_apps_scanning {
+                            "Scanning..."
+                        } else {
+                            "Rescan Apps"
+                        })
+                        .size(12)
+                    )
+                    .on_press_maybe((!self.mapped_apps_scanning).then_some(Message::RescanApps))
+                    .padding([6, 12])
+                    .style(ghost_button),
+                ]
+                .align_y(Alignment::Center),
+                text_input("Filter mapped apps...", &self.app_search_text)
+                    .on_input(Message::AppSearchChanged)
+                    .padding(8)
+                    .width(Length::Fill),
+                apps_body,
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(section_card_style);
+
         let audit_card = container(
             column![
                 text("Recent Actions").size(15).color(CYAN_CORE),
@@ -3025,7 +3155,7 @@ impl JarvisGuiApp {
             row![
                 windows_card,
                 scrollable(
-                    column![safety_card, audit_card]
+                    column![apps_card, safety_card, audit_card]
                         .spacing(14)
                         .width(Length::Fill),
                 )

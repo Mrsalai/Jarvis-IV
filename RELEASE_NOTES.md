@@ -1,20 +1,12 @@
-# J.A.R.V.I.S. IV v0.7.2
-
-Added **Smart Auto** adaptive reasoning, eliminated manual screenshot-to-monitor coordinate scaling for mouse tools, and fixed mid-tool speech pauses.
+# J.A.R.V.I.S. IV v0.8.0
 
 ## Highlights
 
-- **Smart Auto (Adaptive) Reasoning Strength**
-  - Added **Smart Auto** (`reasoning_strength = "adaptive"`) as the first option in **Settings → AI Model → Reasoning Strength**.
-  - Dynamically picks `Off` for quick single-step commands, `Low` for multi-step desktop tasks and normal follow-up steps, `Medium` for analytical/coding prompts or tool-error recovery, and `High` for long architecture/design requests.
-- **Image-Pixel Coordinate Auto-Scaling**
-  - Mouse tools (`mouse_click`, `mouse_move`, `mouse_drag`, `mouse_scroll`) now accept image pixel coordinates (`0..img_w`, `0..img_h`) directly matching the 100 px top/left ruler, and automatically scale/offset them to the real monitor (including cropped windows).
-  - Resolves the post-click red crosshair before updating screenshot geometry so it marks the exact clicked spot.
-- **Smooth Mid-Tool Speech & Fewer Wasted Turns**
-  - Flushes buffered speech immediately on `ToolStarted` so partial clauses finish speaking smoothly instead of pausing until `TurnFinished`.
-  - Tightened voice and text system prompts to emit tool calls immediately with zero preamble, call `launch_app` directly when an app is not in `Open windows`, and fall back to `mouse_click` after a single failed `click_element`.
+- **Auto-Updating Installed Apps Mapper (Control Center → PC Control):** Automatically discovers and maps installed apps across built-in Windows utilities (`Paint`, `Calculator`, `Notepad`, `File Explorer`, `Task Manager`, `Settings`, `Command Prompt`, `PowerShell`, `Snipping Tool`, `Control Panel`), Start Menu shortcuts, Registry App Paths, and Microsoft Store / MSIX apps (`Get-StartApps`). A background watcher detects newly installed apps and updates the index automatically.
+- **Installed Apps Panel:** Browse, search, filter by source, manually rescan (`Rescan Apps`), and launch mapped apps directly from **PC Control → Installed Apps (Auto-Mapped)**.
+- **Faster App Launching:** `launch_app` now resolves targets against the live auto-mapped app index (while continuing to enforce app policy rules) before falling back to Windows app resolution.
+- **Faster Smart Auto Recovery:** Keeps `Smart Auto` reasoning at `Low` on post-tool steps including error recovery so failed tool calls no longer escalate to slow `Medium` reasoning stalls.
 
 ## Upgrading
 
-1. Download `Jarvis-IV-v0.7.2-windows-x64.zip` below.
-2. Replace `jarvis.exe` in your portable folder (or extract to a new folder for a fresh setup).
+Download `Jarvis-IV-v0.8.0-windows-x64.zip` from this release, extract it over your existing portable folder (keeping your `settings.toml`, `hud_state.toml`, `skills/`, and `models/`), and run `jarvis.exe`.

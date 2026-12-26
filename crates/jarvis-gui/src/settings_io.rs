@@ -557,22 +557,11 @@ pub fn adaptive_reasoning_for_turn(
     if let Some(last) = history.last()
         && let Message::User { content } = last.as_ref()
     {
-        let mut saw_tool_result = false;
-        let mut saw_error = false;
-        for item in content {
-            if let UserContent::ToolResult(tr) = item {
-                saw_tool_result = true;
-                if tr.is_error {
-                    saw_error = true;
-                }
-            }
-        }
+        let saw_tool_result = content
+            .iter()
+            .any(|item| matches!(item, UserContent::ToolResult(_)));
         if saw_tool_result {
-            return if saw_error {
-                Reasoning::Effort(Effort::Medium)
-            } else {
-                Reasoning::Effort(Effort::Low)
-            };
+            return Reasoning::Effort(Effort::Low);
         }
     }
 

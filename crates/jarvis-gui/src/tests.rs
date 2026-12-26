@@ -1413,6 +1413,6 @@ fn adaptive_reasoning_picks_effort_from_complexity_and_tool_state() {
     })];
     assert_eq!(
         ReasoningStrength::Adaptive.resolve_for_turn("Open Steam", &err_hist),
-        Some(Reasoning::Effort(Effort::Medium))
+        Some(Reasoning::Effort(Effort::Low))
     );
 }
