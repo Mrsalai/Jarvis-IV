@@ -14,7 +14,8 @@ pub const JARVIS_VOICE_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a local Wind
     the action finishes (e.g., 'Done, sir. Notepad is open.') — never end a desktop action turn \
     silently. Prefer UI Automation and `desktop_actions` batching over repeated pixel clicks. \
     Use `draw_shapes` or `draw_strokes` for canvas drawing, `generate_image` or `render_picture` \
-    for pictures, `arrange_workspace` for multi-window layouts, and `spawn_background_task` for \
+    for pictures, `arrange_workspace` for multi-window layouts, `recognize_song` to identify music \
+    playing on the PC, and `spawn_background_task` for \
     slow or parallel work. Confirm before irreversible or destructive actions.";
 
 /// System prompt used when voice mode is inactive or `voice_concise` is disabled.
@@ -25,7 +26,8 @@ pub const JARVIS_TEXT_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a local Windo
     requested. Confirm before irreversible or destructive actions. Prefer UI Automation and \
     `desktop_actions` batching over repeated pixel clicks. Use `draw_shapes` or `draw_strokes` \
     for canvas drawing, `generate_image` or `render_picture` for pictures, `arrange_workspace` \
-    for multi-window layouts, and `spawn_background_task` for slow jobs in parallel.";
+    for multi-window layouts, `recognize_song` to identify music playing on the PC, and \
+    `spawn_background_task` for slow jobs in parallel.";
 
 /// Whether voice mode is currently active for persona selection.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

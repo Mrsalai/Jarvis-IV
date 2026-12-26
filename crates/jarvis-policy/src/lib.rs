@@ -102,6 +102,7 @@ pub fn classify_tool_call(
             | "find_files"
             | "list_timers"
             | "get_clipboard"
+            | "recognize_song"
             | "list_background_tasks"
             | "get_background_task"
             | "remember_fact"

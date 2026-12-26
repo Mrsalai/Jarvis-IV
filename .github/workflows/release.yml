@@ -78,7 +78,7 @@ jobs:
           [jarvis_desktop]
           enabled = true
           screenshot_max_width = 1024
-          listen_seconds = 12
+          listen_seconds = 6
           allow_risky_actions = false
           app_allowlist = []
           app_denylist = []

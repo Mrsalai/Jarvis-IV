@@ -4269,6 +4269,21 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "required": ["slots"]
             }),
         },
+        ToolSpec {
+            name: "recognize_song",
+            description: "Listen to desktop audio (WASAPI loopback) and identify the song currently playing via AudD acoustic fingerprinting, with Windows media metadata (SMTC) as fallback.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 3,
+                        "maximum": 15,
+                        "description": "Optional duration in seconds to listen to desktop audio (defaults to configured listen_seconds, clamped to 3..=15)."
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -4349,6 +4364,7 @@ pub(crate) fn is_read_only_safe_tool(name: &str) -> bool {
             | "find_files"
             | "list_timers"
             | "get_clipboard"
+            | "recognize_song"
     )
 }
 
@@ -5060,6 +5076,16 @@ fn execute_tool_inner(
         "system_power" => {
             let action = req_str(args, "action")?;
             let text = crate::system_tools::system_power_action(action)?;
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "recognize_song" => {
+            let seconds = opt_i32(args, "seconds").map(|s| s.max(0) as u32);
+            let text = crate::song_recognition::recognize_playing_song(seconds, cfg)?;
+            record_desktop_audit("recognize_song", args, "ok", false);
             Ok(ToolExecutionOutput {
                 text,
                 image_base64: None,

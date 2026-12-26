@@ -205,3 +205,124 @@ fn rounded_rect_and_short_hex_and_reserved_filenames() {
     assert!(bad.is_err(), "all-invalid layers should return an error");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn song_recognition_wav_header_and_rms() {
+    assert_eq!(song_recognition::compute_pcm16_rms(&[]), 0.0);
+    assert_eq!(song_recognition::compute_pcm16_rms(&[0, 0, 0]), 0.0);
+    let rms = song_recognition::compute_pcm16_rms(&[16_384, -16_384]);
+    assert!((rms - 0.5).abs() < 0.01, "expected rms near 0.5, got {rms}");
+
+    let samples = [0i16, 1000, -1000, 32767];
+    let wav = song_recognition::encode_wav_pcm16_mono(&samples, 16_000);
+    assert_eq!(wav.len(), 44 + samples.len() * 2);
+    assert_eq!(wav.get(0..4), Some(b"RIFF".as_slice()));
+    assert_eq!(wav.get(8..12), Some(b"WAVE".as_slice()));
+    assert_eq!(wav.get(12..16), Some(b"fmt ".as_slice()));
+    assert_eq!(wav.get(36..40), Some(b"data".as_slice()));
+}
+
+#[test]
+fn song_recognition_parses_audd_responses() {
+    let matched_json = r#"{
+        "status": "success",
+        "result": {
+            "artist": "Daft Punk",
+            "title": "Instant Crush",
+            "album": "Random Access Memories",
+            "release_date": "2013-05-17",
+            "song_link": "https://lis.tn/InstantCrush"
+        }
+    }"#;
+    let parsed_match = song_recognition::parse_audd_response(matched_json).ok();
+    assert_eq!(
+        parsed_match,
+        Some(song_recognition::AuddOutcome::Matched(
+            song_recognition::RecognizedSong {
+                title: "Instant Crush".to_owned(),
+                artist: "Daft Punk".to_owned(),
+                album: Some("Random Access Memories".to_owned()),
+                release_date: Some("2013-05-17".to_owned()),
+                song_link: Some("https://lis.tn/InstantCrush".to_owned()),
+            }
+        ))
+    );
+
+    let no_match_json = r#"{"status": "success", "result": null}"#;
+    assert_eq!(
+        song_recognition::parse_audd_response(no_match_json).ok(),
+        Some(song_recognition::AuddOutcome::NoMatch)
+    );
+
+    let err_json = r#"{
+        "status": "error",
+        "error": {
+            "error_code": 901,
+            "error_message": "Recognition failed: api_token limit reached"
+        }
+    }"#;
+    assert_eq!(
+        song_recognition::parse_audd_response(err_json).ok(),
+        Some(song_recognition::AuddOutcome::ApiError {
+            code: Some(901),
+            message: "Recognition failed: api_token limit reached".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn song_recognition_token_and_formatting() {
+    let cfg_with_key = DesktopControlConfig {
+        audd_api_key: Some("  custom-token-123  ".to_owned()),
+        ..DesktopControlConfig::default()
+    };
+    assert_eq!(
+        song_recognition::resolve_audd_token(&cfg_with_key),
+        ("custom-token-123".to_owned(), false)
+    );
+
+    let smtc = song_recognition::MediaSessionInfo {
+        title: "One More Time".to_owned(),
+        artist: Some("Daft Punk".to_owned()),
+        album: Some("Discovery".to_owned()),
+        is_playing: true,
+    };
+    let audd_match = song_recognition::AuddOutcome::Matched(song_recognition::RecognizedSong {
+        title: "Harder, Better, Faster, Stronger".to_owned(),
+        artist: "Daft Punk".to_owned(),
+        album: Some("Discovery".to_owned()),
+        release_date: Some("2001-03-12".to_owned()),
+        song_link: None,
+    });
+    let match_text = song_recognition::format_recognition_result(
+        Some(&audd_match),
+        None,
+        Some(&smtc),
+        true,
+        6.0,
+        false,
+    );
+    assert!(match_text.contains("Harder, Better, Faster, Stronger"));
+    assert!(match_text.contains("Daft Punk"));
+
+    let fallback_text = song_recognition::format_recognition_result(
+        Some(&song_recognition::AuddOutcome::NoMatch),
+        None,
+        Some(&smtc),
+        true,
+        6.0,
+        false,
+    );
+    assert!(fallback_text.contains("One More Time"));
+    assert!(fallback_text.contains("Windows media info"));
+
+    let silence_text = song_recognition::format_recognition_result(
+        None,
+        None,
+        None,
+        false,
+        6.0,
+        false,
+    );
+    assert!(silence_text.contains("No audible desktop audio"));
+}

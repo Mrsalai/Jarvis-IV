@@ -24,6 +24,10 @@ fn classifies_safe_reversible_and_risky_calls() {
         ActionTier::Safe
     );
     assert_eq!(
+        classify_tool_call("recognize_song", &empty, &settings).0,
+        ActionTier::Safe
+    );
+    assert_eq!(
         classify_tool_call("forget_memory", &empty, &settings).0,
         ActionTier::Reversible
     );

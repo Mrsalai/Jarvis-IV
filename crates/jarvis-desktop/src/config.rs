@@ -26,9 +26,11 @@ pub struct DesktopControlConfig {
     pub enabled: bool,
     /// Maximum width in pixels for captured screenshots.
     pub screenshot_max_width: u32,
-    /// System-audio listen duration kept for schema compatibility.
-    #[allow(dead_code)]
+    /// Default desktop-audio listen duration in seconds for song recognition.
     pub listen_seconds: u32,
+    /// Optional AudD API key for desktop song recognition.
+    /// Falls back to `AUDD_API_KEY` env var, then AudD's trial `"test"` token.
+    pub audd_api_key: Option<String>,
     /// Allows destructive desktop actions inside the tool executor itself.
     /// Pair with `[jarvis_policy] allow_risky_actions` for gate confirmation.
     pub allow_risky_actions: bool,
@@ -52,7 +54,8 @@ impl Default for DesktopControlConfig {
         Self {
             enabled: true,
             screenshot_max_width: 1024,
-            listen_seconds: 12,
+            listen_seconds: 6,
+            audd_api_key: None,
             allow_risky_actions: false,
             cursor_mode: CursorMode::Shared,
             interrupt_keybind: "Escape".to_owned(),

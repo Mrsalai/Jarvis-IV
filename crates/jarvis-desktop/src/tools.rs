@@ -15,7 +15,7 @@ use crate::config::DesktopControlConfig;
 use crate::desktop_control;
 
 /// Number of desktop tools registered when enabled.
-pub const DESKTOP_TOOL_COUNT: usize = 38;
+pub const DESKTOP_TOOL_COUNT: usize = 39;
 
 /// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`
 /// using a live-updatable shared configuration.

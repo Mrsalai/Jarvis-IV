@@ -448,6 +448,10 @@ pub fn describe_cloud_tool_call(
         return Some(desc);
     }
     match tool_name {
+        "recognize_song" => Some((
+            "Desktop audio recognition",
+            "Sends a short clip of desktop audio to AudD to identify the song currently playing.",
+        )),
         "spawn_background_task" => {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             match kind.trim().to_ascii_lowercase().as_str() {

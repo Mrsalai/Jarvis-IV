@@ -4,6 +4,7 @@
 pub mod config;
 pub mod creative;
 pub mod desktop_control;
+pub mod song_recognition;
 pub mod system_tools;
 pub mod tools;
 pub mod ui_automation;

@@ -18,6 +18,7 @@ base64 = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg"] }
 jarvis-policy = { workspace = true }
 open = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "json", "multipart", "rustls", "system-proxy"] }
 rig-core = { workspace = true }
 rig-ecs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -25,7 +26,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+wasapi = { workspace = true }
 windows = { workspace = true, features = [
+    "Foundation",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_Accessibility",
