@@ -7,6 +7,10 @@ struct Config {
     num_mel_bins: usize,
     vocab_size: usize,
     #[serde(default)]
+    decoder_attention_heads: usize,
+    #[serde(default)]
+    d_model: usize,
+    #[serde(default)]
     suppress_tokens: Vec<u32>,
 }
 
@@ -1039,6 +1043,244 @@ fn decoder_step_with_past(
     Ok(next_pick)
 }
 
+/// Prefills a merged Whisper decoder (`use_cache_branch = false`) once with the prompt,
+/// passing empty `past_key_values.*` placeholders declared by the graph.
+#[allow(clippy::too_many_arguments)]
+fn prefill_merged_decoder_kv(
+    decoder: &mut Session,
+    enc_tensor: &ort::value::DynValue,
+    prompt: &[i64],
+    num_heads: usize,
+    head_dim: usize,
+    eot_token: u32,
+    suppress_mask: &[bool],
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    temperature: f32,
+    rng: &mut DecodeRng,
+) -> Result<(TokenPick, f32, HashMap<String, DynValue>)> {
+    if prompt.is_empty() {
+        anyhow::bail!("Whisper ONNX merged prefill requires at least one token");
+    }
+    let prompt_len = prompt.len();
+    let past_names: Vec<String> = decoder
+        .inputs()
+        .iter()
+        .map(|i| i.name().to_owned())
+        .filter(|n| n.starts_with("past_key_values."))
+        .collect();
+    let ids_tensor = ort::value::TensorRef::from_array_view(([1usize, prompt_len], prompt))
+        .map_err(|e| anyhow::anyhow!("failed to build merged prefill input_ids: {e}"))?;
+    let use_cache = ort::value::Tensor::from_array(([1usize], vec![false]))
+        .map_err(|e| anyhow::anyhow!("failed to build use_cache_branch tensor: {e}"))?;
+
+    let mut inputs: Vec<(String, SessionInputValue)> = Vec::with_capacity(past_names.len() + 3);
+    inputs.push(("input_ids".to_owned(), SessionInputValue::from(ids_tensor)));
+    inputs.push((
+        "encoder_hidden_states".to_owned(),
+        SessionInputValue::from(enc_tensor),
+    ));
+    inputs.push((
+        "use_cache_branch".to_owned(),
+        SessionInputValue::from(use_cache),
+    ));
+    for name in &past_names {
+        let empty_kv = ort::value::Tensor::from_array((
+            [1usize, num_heads.max(1), 0usize, head_dim.max(1)],
+            Vec::<f32>::new(),
+        ))
+        .map_err(|e| anyhow::anyhow!("failed to build empty KV placeholder {name}: {e}"))?;
+        inputs.push((name.clone(), SessionInputValue::from(empty_kv)));
+    }
+
+    let outputs = decoder
+        .run(inputs)
+        .map_err(|e| anyhow::anyhow!("Whisper ONNX merged prefill failed: {e}"))?;
+    let mut kv: HashMap<String, DynValue> = HashMap::new();
+    let mut first_pick: Option<TokenPick> = None;
+    let mut no_speech_prob = 0.0f32;
+    for (name, value) in outputs {
+        if name == "logits" {
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("failed to extract merged prefill logits: {e}"))?;
+            let vocab_size = shape.last().copied().unwrap_or(0).max(0) as usize;
+            if vocab_size == 0 || data.len() < prompt_len.saturating_mul(vocab_size) {
+                anyhow::bail!("Whisper ONNX merged prefill returned truncated logits");
+            }
+            if let Some(tok) = no_speech_token
+                && (tok as usize) < vocab_size
+                && sot_index < prompt_len
+            {
+                let sot_offset = sot_index * vocab_size;
+                if let Some(sot_slice) = data.get(sot_offset..sot_offset + vocab_size) {
+                    no_speech_prob = token_probability(sot_slice, tok as usize);
+                }
+            }
+            let start = prompt_len.saturating_sub(1) * vocab_size;
+            let Some(start_slice) = data.get(start..start + vocab_size) else {
+                anyhow::bail!("Whisper ONNX merged prefill returned truncated logits");
+            };
+            first_pick = Some(choose_token(
+                start_slice,
+                eot_token,
+                suppress_mask,
+                true,
+                temperature,
+                rng,
+            ));
+        } else if let Some(rest) = name.strip_prefix("present.") {
+            kv.insert(format!("past_key_values.{rest}"), value);
+        }
+    }
+    let Some(first_pick) = first_pick else {
+        anyhow::bail!("Whisper ONNX merged prefill returned no logits");
+    };
+    if kv.is_empty() {
+        anyhow::bail!("Whisper ONNX merged prefill returned no KV cache");
+    }
+    Ok((first_pick, no_speech_prob, kv))
+}
+
+/// Runs one cached token step on a merged Whisper decoder (`use_cache_branch = true`),
+/// keeping prefilled encoder KV entries whenever the graph returns a 0-length tensor.
+#[allow(clippy::too_many_arguments)]
+fn merged_decoder_step_with_past(
+    decoder: &mut Session,
+    enc_tensor: &ort::value::DynValue,
+    kv: &mut HashMap<String, DynValue>,
+    token: u32,
+    eot_token: u32,
+    suppress_mask: &[bool],
+    temperature: f32,
+    rng: &mut DecodeRng,
+) -> Result<TokenPick> {
+    let needs_encoder_hidden = decoder
+        .inputs()
+        .iter()
+        .any(|i| i.name() == "encoder_hidden_states");
+    let only = [token as i64];
+    let ids_tensor = ort::value::TensorRef::from_array_view(([1usize, 1], only.as_slice()))
+        .map_err(|e| anyhow::anyhow!("failed to build merged cached input_ids: {e}"))?;
+    let use_cache = ort::value::Tensor::from_array(([1usize], vec![true]))
+        .map_err(|e| anyhow::anyhow!("failed to build use_cache_branch tensor: {e}"))?;
+
+    let mut inputs: Vec<(String, SessionInputValue)> = Vec::with_capacity(kv.len() + 3);
+    inputs.push(("input_ids".to_owned(), SessionInputValue::from(ids_tensor)));
+    if needs_encoder_hidden {
+        inputs.push((
+            "encoder_hidden_states".to_owned(),
+            SessionInputValue::from(enc_tensor),
+        ));
+    }
+    inputs.push((
+        "use_cache_branch".to_owned(),
+        SessionInputValue::from(use_cache),
+    ));
+    for (name, value) in kv.iter() {
+        inputs.push((name.clone(), SessionInputValue::from(value)));
+    }
+    let outputs = decoder
+        .run(inputs)
+        .map_err(|e| anyhow::anyhow!("Whisper ONNX merged cached step failed: {e}"))?;
+    let mut next_pick: Option<TokenPick> = None;
+    let mut updates: Vec<(String, DynValue)> = Vec::with_capacity(outputs.len());
+    for (name, value) in outputs {
+        if name == "logits" {
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("failed to extract merged cached logits: {e}"))?;
+            let vocab_size = shape.last().copied().unwrap_or(0).max(0) as usize;
+            let Some(start_slice) = (vocab_size > 0 && data.len() >= vocab_size)
+                .then(|| data.get(data.len() - vocab_size..))
+                .flatten()
+            else {
+                anyhow::bail!("Whisper ONNX merged cached decoder returned truncated logits");
+            };
+            next_pick = Some(choose_token(
+                start_slice,
+                eot_token,
+                suppress_mask,
+                false,
+                temperature,
+                rng,
+            ));
+        } else if let Some(rest) = name.strip_prefix("present.") {
+            let non_empty = value
+                .try_extract_tensor::<f32>()
+                .map(|(shape, _)| !shape.contains(&0))
+                .unwrap_or(true);
+            if non_empty {
+                updates.push((format!("past_key_values.{rest}"), value));
+            }
+        }
+    }
+    let Some(next_pick) = next_pick else {
+        anyhow::bail!("Whisper ONNX merged cached decoder returned no logits");
+    };
+    for (k, v) in updates {
+        kv.insert(k, v);
+    }
+    Ok(next_pick)
+}
+
+/// One KV-cached decode attempt on a merged single-file Whisper decoder.
+#[allow(clippy::too_many_arguments)]
+fn decode_merged_cached_attempt(
+    decoder: &mut Session,
+    enc_tensor: &ort::value::DynValue,
+    prompt: &[i64],
+    num_heads: usize,
+    head_dim: usize,
+    eot_token: u32,
+    suppress_mask: &[bool],
+    no_speech_token: Option<u32>,
+    sot_index: usize,
+    temperature: f32,
+    rng: &mut DecodeRng,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<DecodeAttempt>> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(None);
+    }
+    let (mut pick, no_speech_prob, mut kv) = prefill_merged_decoder_kv(
+        decoder,
+        enc_tensor,
+        prompt,
+        num_heads,
+        head_dim,
+        eot_token,
+        suppress_mask,
+        no_speech_token,
+        sot_index,
+        temperature,
+        rng,
+    )?;
+    let mut state = GenerationState::new();
+    for step in 0..MAX_DECODE_TOKENS {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        if state.record(pick, eot_token) {
+            break;
+        }
+        if step + 1 >= MAX_DECODE_TOKENS {
+            break;
+        }
+        pick = merged_decoder_step_with_past(
+            decoder,
+            enc_tensor,
+            &mut kv,
+            pick.token,
+            eot_token,
+            suppress_mask,
+            temperature,
+            rng,
+        )?;
+    }
+    Ok(Some(state.into_attempt(no_speech_prob)))
+}
+
 /// One KV-cached decode attempt at a fixed temperature.
 #[allow(clippy::too_many_arguments)]
 fn decode_cached_attempt(
@@ -1099,6 +1341,9 @@ fn decode_cached_attempt(
 fn decode_with_fallback(
     decoder: &mut Session,
     mut decoder_past: Option<&mut Session>,
+    decoder_is_merged: bool,
+    num_heads: usize,
+    head_dim: usize,
     enc_tensor: &ort::value::DynValue,
     prompt: &[i64],
     eot_token: u32,
@@ -1108,14 +1353,29 @@ fn decode_with_fallback(
     tokenizer: &Tokenizer,
     cancel: Option<&AtomicBool>,
 ) -> Result<DecodeOutcome> {
-    let mut use_cached = decoder_past.is_some();
+    let mut use_cached = decoder_is_merged || decoder_past.is_some();
     let mut rng = decode_rng_from_prompt(prompt);
     let mut best_outcome: Option<(u8, f32, DecodeOutcome)> = None;
     for &temperature in &FALLBACK_TEMPERATURES {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(DecodeOutcome::empty(temperature));
         }
-        let attempt = if use_cached {
+        let attempt = if use_cached && decoder_is_merged {
+            decode_merged_cached_attempt(
+                decoder,
+                enc_tensor,
+                prompt,
+                num_heads,
+                head_dim,
+                eot_token,
+                suppress_mask,
+                no_speech_token,
+                sot_index,
+                temperature,
+                &mut rng,
+                cancel,
+            )?
+        } else if use_cached {
             if let Some(past) = decoder_past.as_deref_mut() {
                 match decode_cached_attempt(
                     decoder,
@@ -1238,8 +1498,10 @@ enum WhisperBackend {
     Onnx {
         encoder: Session,
         decoder: Session,
-        /// Optional decoder-with-past ONNX session for KV-cached token generation.
+        /// Optional decoder-with-past ONNX session for split KV-cached generation.
         decoder_past: Option<Session>,
+        /// True when `decoder` is a single merged KV-cache graph (`use_cache_branch` input).
+        decoder_is_merged: bool,
         encoder_device: ExecutionDevice,
         decoder_device: ExecutionDevice,
         suppress_mask: Vec<bool>,
@@ -1311,6 +1573,15 @@ pub fn resolve_whisper_onnx_paths(
         "encoder_model_fp16.onnx",
         "encoder_model.onnx",
     ]);
+    let merged_decoder = pick(&[
+        "decoder_model_merged_quantized.onnx",
+        "decoder_model_merged_int8.onnx",
+        "decoder_model_merged_fp16.onnx",
+        "decoder_model_merged.onnx",
+    ]);
+    if merged_decoder.is_some() {
+        return (encoder, merged_decoder, None);
+    }
     let decoder = pick(&[
         "decoder_model_quantized.onnx",
         "decoder_model_int8.onnx",
@@ -1551,44 +1822,52 @@ impl WhisperStt {
 
             match loaded {
                 Ok((encoder, encoder_device, decoder, decoder_device)) => {
-                    let decoder_past = decoder_past_path.and_then(|path| {
-                        let loaded = match decoder_device {
-                            ExecutionDevice::DirectMlGpu => build_gpu_session(path),
-                            ExecutionDevice::Cpu => {
-                                build_cpu_session(path, Some(cpu_threads))
-                                    .map(|s| (s, ExecutionDevice::Cpu))
+                    let decoder_is_merged = decoder
+                        .inputs()
+                        .iter()
+                        .any(|i| i.name() == "use_cache_branch");
+                    let decoder_past = if decoder_is_merged {
+                        None
+                    } else {
+                        decoder_past_path.and_then(|path| {
+                            let loaded = match decoder_device {
+                                ExecutionDevice::DirectMlGpu => build_gpu_session(path),
+                                ExecutionDevice::Cpu => build_cpu_session(path, Some(cpu_threads))
+                                    .map(|s| (s, ExecutionDevice::Cpu)),
+                            };
+                            match loaded {
+                                Ok((session, dev)) => {
+                                    tracing::info!(
+                                        path = %path.display(),
+                                        device = %dev.label(),
+                                        "loaded Whisper KV-cache decoder"
+                                    );
+                                    Some(session)
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        path = %path.display(),
+                                        "Whisper KV-cache decoder unavailable; using full-sequence decoding"
+                                    );
+                                    None
+                                }
                             }
-                        };
-                        match loaded {
-                            Ok((session, dev)) => {
-                                tracing::info!(
-                                    path = %path.display(),
-                                    device = %dev.label(),
-                                    "loaded Whisper KV-cache decoder"
-                                );
-                                Some(session)
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    path = %path.display(),
-                                    "Whisper KV-cache decoder unavailable; using full-sequence decoding"
-                                );
-                                None
-                            }
-                        }
-                    });
+                        })
+                    };
                     tracing::info!(
                         preference = ?compute_device,
                         encoder = %encoder_device.label(),
                         decoder = %decoder_device.label(),
-                        kv_cache = decoder_past.is_some(),
+                        kv_cache = decoder_is_merged || decoder_past.is_some(),
+                        merged_decoder = decoder_is_merged,
                         "selected Whisper ONNX execution devices"
                     );
                     return Ok(WhisperBackend::Onnx {
                         encoder,
                         decoder,
                         decoder_past,
+                        decoder_is_merged,
                         encoder_device,
                         decoder_device,
                         suppress_mask: lib_suppress_mask,
@@ -1636,12 +1915,15 @@ impl WhisperStt {
                 encoder_device,
                 decoder_device,
                 decoder_past,
+                decoder_is_merged,
                 ..
             } => format!(
                 "ONNX [encoder: {}, decoder: {}{}]",
                 encoder_device.label(),
                 decoder_device.label(),
-                if decoder_past.is_some() {
+                if *decoder_is_merged {
+                    " + KV cache (merged)"
+                } else if decoder_past.is_some() {
                     " + KV cache"
                 } else {
                     ""
@@ -1654,6 +1936,8 @@ impl WhisperStt {
     /// transcription does not pay compile/allocation latency on the NPU/GPU.
     pub fn warm_up(&mut self) {
         let n_mels = self.config.num_mel_bins;
+        let num_heads = self.config.decoder_attention_heads.max(1);
+        let head_dim = (self.config.d_model / num_heads).max(1);
         let eot = self.eot_token;
         let prefill_len =
             self.prompt_tokens.len() + 2 + if self.language_token.is_some() { 2 } else { 0 };
@@ -1663,6 +1947,7 @@ impl WhisperStt {
             encoder,
             decoder,
             decoder_past,
+            decoder_is_merged,
             suppress_mask,
             ..
         } = &mut self.backend
@@ -1682,6 +1967,47 @@ impl WhisperStt {
         let Some(enc_tensor) = enc_outputs.into_iter().next().map(|(_, v)| v) else {
             return;
         };
+        if *decoder_is_merged {
+            let ids = vec![eot as i64; prefill_len.max(1)];
+            let mut rng = DecodeRng::new(1);
+            match prefill_merged_decoder_kv(
+                decoder,
+                &enc_tensor,
+                &ids,
+                num_heads,
+                head_dim,
+                eot,
+                suppress_mask,
+                None,
+                0,
+                0.0,
+                &mut rng,
+            ) {
+                Ok((_pick, _no_speech, mut kv)) => match merged_decoder_step_with_past(
+                    decoder,
+                    &enc_tensor,
+                    &mut kv,
+                    eot,
+                    eot,
+                    suppress_mask,
+                    0.0,
+                    &mut rng,
+                ) {
+                    Ok(_) => tracing::info!(
+                        warm_up_ms = started.elapsed().as_millis(),
+                        prefill_len,
+                        "warmed up Whisper ONNX encoder/merged KV-cache decoder shapes"
+                    ),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Whisper ONNX merged KV-cache warm-up step failed")
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "Whisper ONNX merged KV-cache prefill warm-up failed")
+                }
+            }
+            return;
+        }
         if let Some(past_session) = decoder_past.as_mut() {
             let ids = vec![eot as i64; prefill_len.max(1)];
             let mut rng = DecodeRng::new(1);
@@ -1778,6 +2104,7 @@ impl WhisperStt {
                 encoder,
                 decoder,
                 decoder_past,
+                decoder_is_merged,
                 suppress_mask,
                 ..
             } => {
@@ -1785,6 +2112,8 @@ impl WhisperStt {
                     return Ok(String::new());
                 }
                 let n_mels = self.config.num_mel_bins;
+                let num_heads = self.config.decoder_attention_heads.max(1);
+                let head_dim = (self.config.d_model / num_heads).max(1);
                 let mel = compute_whisper_log_mel(n_mels, pcm_16k, &self.mel_filters);
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Ok(String::new());
@@ -1811,10 +2140,13 @@ impl WhisperStt {
 
                 let prompt_tokens_len = prompt_tokens.len();
                 let prompt_i64: Vec<i64> = prompt_tokens.iter().map(|&t| t as i64).collect();
-                let kv_cache = decoder_past.is_some();
+                let kv_cache = *decoder_is_merged || decoder_past.is_some();
                 let outcome = decode_with_fallback(
                     decoder,
                     decoder_past.as_mut(),
+                    *decoder_is_merged,
+                    num_heads,
+                    head_dim,
                     &enc_tensor,
                     &prompt_i64,
                     eot_token,

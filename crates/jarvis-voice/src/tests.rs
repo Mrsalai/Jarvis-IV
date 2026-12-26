@@ -274,8 +274,8 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     let settings = JarvisVoiceSettings::default();
     let without_kokoro = build_download_specs(&dir, &settings, false);
     let with_kokoro = build_download_specs(&dir, &settings, true);
-    assert_eq!(without_kokoro.len(), 12);
-    assert_eq!(with_kokoro.len(), 16);
+    assert_eq!(without_kokoro.len(), 11);
+    assert_eq!(with_kokoro.len(), 15);
 
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("melspectrogram.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("embedding_model.onnx")));
@@ -283,8 +283,7 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("djar_vis.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("silero_vad.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("encoder_model_quantized.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_model_quantized.onnx")));
-    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_with_past_model_quantized.onnx")));
+    assert!(without_kokoro.iter().any(|s| s.dest.ends_with("decoder_model_merged_quantized.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx")));
     assert!(without_kokoro.iter().any(|s| s.dest.ends_with("jarvis-high.onnx.json")));
     assert!(with_kokoro.iter().any(|s| s.dest.ends_with("model_quantized.onnx")));
@@ -309,7 +308,7 @@ fn build_download_specs_handles_kokoro_and_missing_files() {
     let _ = std::fs::write(&mel_path, b"");
 
     let missing = missing_download_specs(&dir, &settings, false);
-    assert_eq!(missing.len(), 11);
+    assert_eq!(missing.len(), 10);
     assert!(!missing.iter().any(|s| s.dest == vad_path));
     assert!(missing.iter().any(|s| s.dest == mel_path));
 
@@ -345,7 +344,15 @@ fn resolve_whisper_onnx_paths_prefers_quantized_and_falls_back_to_fp32() {
 
     assert_eq!(
         stt::resolve_whisper_onnx_paths(&dir),
-        (Some(q_enc), Some(q_dec), Some(q_past))
+        (Some(q_enc.clone()), Some(q_dec), Some(q_past))
+    );
+
+    let merged_dec = dir.join("decoder_model_merged_quantized.onnx");
+    let _ = std::fs::write(&merged_dec, b"q-merged");
+
+    assert_eq!(
+        stt::resolve_whisper_onnx_paths(&dir),
+        (Some(q_enc), Some(merged_dec), None)
     );
 
     let _ = std::fs::remove_dir_all(&dir);

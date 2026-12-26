@@ -655,7 +655,12 @@ impl ModelHealth {
             jarvis_voice::stt::resolve_whisper_onnx_paths(&onnx_dir);
         let whisper_has_onnx = whisper_enc.is_some() && whisper_dec.is_some();
         let whisper_has_safetensors = non_empty_file(&paths.whisper_dir.join("model.safetensors"));
-        let whisper_has_kv_cache = whisper_past.is_some();
+        let whisper_has_kv_cache = whisper_past.is_some()
+            || whisper_dec
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("merged"));
         let whisper_ok = non_empty_file(&paths.whisper_dir.join("config.json"))
             && non_empty_file(&paths.whisper_dir.join("tokenizer.json"))
             && (whisper_has_onnx || whisper_has_safetensors);

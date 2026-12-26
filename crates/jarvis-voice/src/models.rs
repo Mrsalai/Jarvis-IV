@@ -218,20 +218,12 @@ pub fn build_download_specs(
             dest: onnx_dir.join("encoder_model_quantized.onnx"),
         });
         specs.push(ModelSpec {
-            label: format!("Whisper ONNX Decoder ({onnx_repo})"),
+            label: format!("Whisper ONNX Merged Decoder ({onnx_repo})"),
             group: "Speech Recognition (STT)",
             url: format!(
-                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_quantized.onnx"
+                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_model_merged_quantized.onnx"
             ),
-            dest: onnx_dir.join("decoder_model_quantized.onnx"),
-        });
-        specs.push(ModelSpec {
-            label: format!("Whisper ONNX KV-Cache Decoder ({onnx_repo})"),
-            group: "Speech Recognition (STT)",
-            url: format!(
-                "https://huggingface.co/{onnx_repo}/resolve/main/onnx/decoder_with_past_model_quantized.onnx"
-            ),
-            dest: onnx_dir.join("decoder_with_past_model_quantized.onnx"),
+            dest: onnx_dir.join("decoder_model_merged_quantized.onnx"),
         });
     } else {
         specs.push(ModelSpec {

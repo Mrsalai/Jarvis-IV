@@ -530,7 +530,7 @@ fn run_tts_loop(
     let mut speed = settings.tts.speed;
     let mut active_voice = settings.tts.voice.clone();
     let mut last_used = Instant::now();
-    const TTS_IDLE_UNLOAD: Duration = Duration::from_secs(1800);
+    const TTS_IDLE_UNLOAD: Duration = Duration::from_secs(300);
 
     loop {
         let job = match rx.recv_timeout(Duration::from_secs(30)) {

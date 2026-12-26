@@ -160,27 +160,17 @@ pub fn get_ort_env() -> Result<&'static Environment> {
 }
 
 /// Creates a CPU-only ONNX Runtime session that explicitly selects `CPUExecutionProvider`
-/// for portable, predictable memory usage across Windows PCs.
+/// with the per-session CPU arena allocator and memory-pattern hoarding disabled so
+/// activation buffers are returned to Windows after every inference.
 pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Result<Session> {
-    use ort::session::builder::AutoDevicePolicy;
     let env = get_ort_env()?;
-    let cpu_devices: Vec<_> = env
-        .devices()
-        .filter(|d| d.ep().ok() == Some("CPUExecutionProvider"))
-        .collect();
+    let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
     let mut builder = Session::builder(env)
-        .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?;
-    builder = if !cpu_devices.is_empty() {
-        builder
-            .with_devices(cpu_devices, None)
-            .map_err(|e| anyhow::anyhow!("failed to bind ORT CPUExecutionProvider device: {e}"))?
-    } else {
-        builder
-            .with_auto_device(AutoDevicePolicy::Default)
-            .map_err(|e| anyhow::anyhow!("failed to configure ORT auto device policy: {e}"))?
-            .with_execution_providers([ort::ep::CPU::default().build()])
-            .map_err(|e| anyhow::anyhow!("failed to configure ORT CPU execution provider: {e}"))?
-    };
+        .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?
+        .with_memory_pattern(false)
+        .map_err(|e| anyhow::anyhow!("failed to disable ORT memory pattern: {e}"))?
+        .with_execution_providers([cpu_ep])
+        .map_err(|e| anyhow::anyhow!("failed to configure ORT CPU execution provider: {e}"))?;
     if let Some(threads) = intra_threads {
         builder = builder
             .with_intra_threads(threads)
@@ -211,6 +201,8 @@ pub fn build_gpu_session(model_path: &Path) -> Result<(Session, ExecutionDevice)
 
         let dml_res: Result<Session> = (|| {
             let sess = Session::builder(env)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_memory_pattern(false)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .with_inter_threads(1)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
