@@ -232,10 +232,6 @@ fn mix_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-fn lerp_pos(a: Point, b: Point, t: f32) -> Point {
-    Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-}
-
 fn color_to_rgb_f32(c: Color) -> [f32; 3] {
     [c.r * 255.0, c.g * 255.0, c.b * 255.0]
 }
@@ -566,7 +562,6 @@ fn draw_matrix(
     let e = anim.energy.clamp(0.0, 1.0);
     let activity = anim.activity;
     let spin_phase = anim.spin_phase + transition_swirl;
-    let pulse_phase = anim.pulse_phase;
     let voice_active = anim.voice_active.clamp(0.0, 1.0);
     let voice_pulse = anim.voice_pulse.clamp(0.0, 1.0);
     let thinking_active = anim.thinking_active.clamp(0.0, 1.0);
@@ -796,68 +791,6 @@ fn draw_matrix(
                 ))
                 .with_width(if is_full { 1.15 } else { 0.85 }),
         );
-    }
-
-    // Layer 4.5: Dynamic synaptic core-to-shell filaments during speech or thinking.
-    // Fixed 5-slot top-K scan avoids sorting all outer vertices every frame.
-    let fil_gate = (voice_active * e * 1.4)
-        .max(thinking_active * 0.85)
-        .max(e - 0.10);
-    if is_full && fil_gate > 0.08 && !core_proj.is_empty() {
-        let mut top: [(usize, f32); 5] = [(0, f32::NEG_INFINITY); 5];
-        let mut fil_count = 0usize;
-        for (idx, p) in projected_outer.iter().enumerate() {
-            if p.z <= 0.25 {
-                continue;
-            }
-            let scan = outer_scan.get(idx).copied().unwrap_or(0.0);
-            let score = p.z + scan * 0.6;
-            if let Some(last) = top.last()
-                && score <= last.1
-            {
-                continue;
-            }
-            let mut pos = fil_count.min(4);
-            while pos > 0 {
-                if let Some(&prev) = top.get(pos - 1)
-                    && score > prev.1
-                {
-                    if let Some(dst) = top.get_mut(pos) {
-                        *dst = prev;
-                    }
-                    pos -= 1;
-                } else {
-                    break;
-                }
-            }
-            if let Some(dst) = top.get_mut(pos) {
-                *dst = (idx, score);
-            }
-            if fil_count < 5 {
-                fil_count += 1;
-            }
-        }
-        for (slot, &(outer_idx, _)) in top.iter().take(fil_count).enumerate() {
-            let core_idx = (outer_idx + slot * 3 + (time * 2.0) as usize) % core_proj.len();
-            let (Some(a), Some(b)) = (core_proj.get(core_idx), projected_outer.get(outer_idx))
-            else {
-                continue;
-            };
-            let flicker = 0.55 + 0.45 * (time * 9.5 + slot as f32 * 2.1).sin().abs();
-            let fil_a = (flicker * (45.0 + fil_gate * 155.0)).clamp(0.0, 235.0);
-            frame.stroke(
-                &Path::line(a.pos, b.pos),
-                Stroke::default()
-                    .with_color(with_alpha(pal.hot_core, fil_a, alpha))
-                    .with_width(1.0),
-            );
-            let spark_t = (pulse_phase * 2.4 + slot as f32 * 0.37).fract();
-            let spark = lerp_pos(a.pos, b.pos, spark_t);
-            frame.fill(
-                &Path::circle(spark, 1.5),
-                with_alpha(pal.hot_core, (fil_a * 1.15).min(255.0), alpha),
-            );
-        }
     }
 
     // Layer 5: Front-hemisphere synaptic web + scan wave flare.
