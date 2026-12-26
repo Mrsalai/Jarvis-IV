@@ -368,43 +368,31 @@ fn select_compute_devices_keeps_quantized_models_on_cpu() {
     let fp32_enc = std::path::Path::new("encoder_model.onnx");
     let fp32_dec = std::path::Path::new("decoder_model.onnx");
 
-    for preference in [
-        SttComputeDevice::Auto,
-        SttComputeDevice::Gpu,
-        SttComputeDevice::Cpu,
-    ] {
+    for quantized in [q_path, int8_path, uint8_path] {
         assert_eq!(
-            stt::select_compute_devices(preference, &[q_path]),
-            vec![ExecutionDevice::Cpu]
-        );
-        assert_eq!(
-            stt::select_compute_devices(preference, &[int8_path]),
-            vec![ExecutionDevice::Cpu]
-        );
-        assert_eq!(
-            stt::select_compute_devices(preference, &[uint8_path]),
+            stt::select_compute_devices(&[quantized]),
             vec![ExecutionDevice::Cpu]
         );
     }
     assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Auto, &[fp32_enc, fp32_dec]),
+        stt::select_compute_devices(&[fp32_enc, fp32_dec]),
         vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
     );
     assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Gpu, &[fp32_enc, fp32_dec]),
-        vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
-    );
-    assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Auto, &[fp32_enc, q_path]),
+        stt::select_compute_devices(&[fp32_enc, q_path]),
         vec![ExecutionDevice::Cpu]
     );
-    assert_eq!(
-        stt::select_compute_devices(SttComputeDevice::Cpu, &[fp32_enc, fp32_dec]),
-        vec![ExecutionDevice::Cpu]
-    );
-    let legacy: SttConfig =
-        serde_json::from_str(r#"{"compute_device":"npu"}"#).unwrap_or_default();
-    assert_eq!(legacy.compute_device, SttComputeDevice::Auto);
+}
+
+#[test]
+fn legacy_compute_device_setting_is_ignored_and_not_serialized() {
+    let legacy: SttConfig = serde_json::from_str(
+        r#"{"compute_device":"gpu","repo_id":"openai/whisper-small.en","language":"en"}"#,
+    )
+    .unwrap_or_default();
+    assert_eq!(legacy.repo_id, "openai/whisper-small.en");
+    let serialized = serde_json::to_string(&legacy).unwrap_or_default();
+    assert!(!serialized.contains("compute_device"));
 }
 
 #[test]

@@ -11,6 +11,12 @@ Major RAM-usage reduction across the local ONNX voice pipeline with zero quality
   - Updated Whisper ONNX model downloads to fetch the single merged decoder file while keeping full backward-compatible fallback for existing split `decoder_model_*` + `decoder_with_past_model_*` installs.
 - **Faster Idle TTS Unload**
   - Reduced `TTS_IDLE_UNLOAD` from 30 minutes to 5 minutes.
+- **OpenCode Free Provider**
+  - Added `OpenCode Free` (`opencode-free`) routed via OpenCode's HTTP gateway with live free-model fetching (`*-free` and `big-pickle`) and optional API key.
+- **Per-Provider Saved API Keys**
+  - API keys are now remembered per provider in `settings.toml` when switching providers (with automatic migration of legacy single keys).
+- **STT Stability & Automatic Compute Selection**
+  - Fixed DirectML GPU crashes on INT8 Whisper models, removed the manual STT compute device toggle in favor of automatic safe selection, and gated standby wake-word fallback to prevent background-noise CPU spikes.
 
 ## Upgrading
 

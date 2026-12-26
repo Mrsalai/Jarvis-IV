@@ -378,6 +378,42 @@ fn llm_provider_config_effective_model_ref_and_round_trip() {
 }
 
 #[test]
+fn provider_api_keys_are_saved_per_provider_and_legacy_key_migrates() {
+    let dir = temp_home("provider-keys");
+    let home = PortableHome::at(dir.path());
+    let mut cfg = JarvisGuiConfig::default_for(&home);
+    cfg.llm.provider = "openai".to_owned();
+    cfg.llm.model = "gpt-4o".to_owned();
+    cfg.llm.api_key = "sk-openai".to_owned();
+    assert!(cfg.llm.remember_api_key("openai", "sk-openai"));
+    assert!(!cfg.llm.remember_api_key("openai", "sk-openai"));
+    assert!(cfg.llm.remember_api_key("openrouter", "sk-or"));
+    assert_eq!(cfg.llm.api_key_for_provider("openrouter"), "sk-or");
+    assert_eq!(cfg.llm.api_key_for_provider("openai"), "sk-openai");
+    assert!(save_gui_config(&home, &cfg).is_ok());
+
+    let loaded = load_gui_config(&home);
+    assert_eq!(loaded.llm.api_key_for_provider("openai"), "sk-openai");
+    assert_eq!(loaded.llm.api_key_for_provider("openrouter"), "sk-or");
+
+    // A legacy settings file with only [llm].api_key seeds the active provider entry.
+    let legacy_dir = temp_home("provider-keys-legacy");
+    let legacy_home = PortableHome::at(legacy_dir.path());
+    legacy_home.ensure_dirs();
+    let legacy = r#"
+configured = true
+
+[llm]
+provider = "anthropic"
+model = "claude-sonnet-4-20250514"
+api_key = "sk-ant"
+"#;
+    assert!(std::fs::write(legacy_home.settings(), legacy).is_ok());
+    let migrated = load_gui_config(&legacy_home);
+    assert_eq!(migrated.llm.api_key_for_provider("anthropic"), "sk-ant");
+}
+
+#[test]
 fn load_gui_config_handles_auto_provider_and_unknown_hud_fields() {
     let dir = temp_home("auto-provider-hud-unknown");
     let home = PortableHome::at(dir.path());
@@ -496,6 +532,75 @@ fn opencode_presets_and_effective_model_refs() {
     assert_eq!(
         go_cfg.effective_model_ref().as_deref(),
         Some("opencode-go/claude-haiku-5-5")
+    );
+}
+
+#[test]
+fn opencode_free_preset_and_effective_model_refs() {
+    use crate::settings_io::ExecutionBoundary;
+
+    let preset = provider_preset("opencode-free");
+    assert_eq!(preset.id, "opencode-free");
+    assert_eq!(preset.label, "OpenCode Free");
+    assert_eq!(preset.env_var, "OPENCODE_API_KEY");
+    assert_eq!(preset.default_model, "deepseek-v4.1-flash-free");
+
+    let default_cfg = LlmProviderConfig {
+        provider: "opencode-free".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(
+        default_cfg.effective_model_ref().as_deref(),
+        Some("opencode-free/deepseek-v4.1-flash-free")
+    );
+    assert_eq!(default_cfg.boundary(None), ExecutionBoundary::Cloud);
+
+    let bare_cfg = LlmProviderConfig {
+        provider: "opencode-free".to_owned(),
+        model: "big-pickle".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(
+        bare_cfg.effective_model_ref().as_deref(),
+        Some("opencode-free/big-pickle")
+    );
+
+    let prefixed_cfg = LlmProviderConfig {
+        provider: "opencode-free".to_owned(),
+        model: "opencode/mimo-v2.6-flash-free".to_owned(),
+        ..LlmProviderConfig::default()
+    };
+    assert_eq!(
+        prefixed_cfg.effective_model_ref().as_deref(),
+        Some("opencode-free/mimo-v2.6-flash-free")
+    );
+}
+
+#[test]
+fn filter_opencode_free_models_keeps_only_free_ids() {
+    use crate::agent_bridge::filter_opencode_free_models;
+
+    let ids = vec![
+        "claude-opus-4-6".to_owned(),
+        "big-pickle".to_owned(),
+        "deepseek-v4.1-flash-free".to_owned(),
+        "mimo-v2.6-flash-free".to_owned(),
+        "deepseek-v4.1-flash-free".to_owned(),
+        "gpt-5.4".to_owned(),
+    ];
+    assert_eq!(
+        filter_opencode_free_models(ids),
+        vec![
+            "big-pickle".to_owned(),
+            "deepseek-v4.1-flash-free".to_owned(),
+            "mimo-v2.6-flash-free".to_owned(),
+        ]
+    );
+
+    let fallback = vec!["glm-5.3".to_owned(), "claude-haiku-5-5".to_owned()];
+    assert_eq!(
+        filter_opencode_free_models(fallback),
+        vec!["claude-haiku-5-5".to_owned(), "glm-5.3".to_owned()]
     );
 }
 

@@ -764,7 +764,6 @@ fn run_audio_loop(
 
     let whisper_dir = paths.whisper_dir.clone();
     let stt_language = settings.stt.language.clone();
-    let stt_compute_device = settings.stt.compute_device;
     let stt_vocabulary = settings.stt.custom_vocabulary.clone();
     let stt_evt_tx = evt_tx.clone();
     let stt_wake = wake.clone();
@@ -787,26 +786,19 @@ fn run_audio_loop(
                 );
                 return;
             }
-            let mut engine = match WhisperStt::load_with_device(
-                &whisper_dir,
-                &stt_language,
-                stt_compute_device,
-            ) {
+            let mut engine = match WhisperStt::load(&whisper_dir, &stt_language) {
                 Ok(mut engine) => {
                     if !stt_vocabulary.is_empty() {
                         engine.set_custom_vocabulary(&stt_vocabulary);
                     }
-                    let summary = engine.active_device_summary();
-                    let status = if stt_compute_device == crate::config::SttComputeDevice::Gpu
-                        && !engine.uses_gpu()
-                    {
-                        format!(
-                            "Loaded Whisper STT on {summary}. DirectML GPU unavailable for this model; using CPU."
-                        )
-                    } else {
-                        format!("Loaded Whisper STT on {summary}.")
-                    };
-                    emit(&stt_evt_tx, &stt_wake, VoiceEvent::Status(status));
+                    emit(
+                        &stt_evt_tx,
+                        &stt_wake,
+                        VoiceEvent::Status(format!(
+                            "Loaded Whisper STT on {}.",
+                            engine.active_device_summary()
+                        )),
+                    );
                     engine.warm_up();
                     stt_ready_t.store(true, Ordering::Release);
                     engine

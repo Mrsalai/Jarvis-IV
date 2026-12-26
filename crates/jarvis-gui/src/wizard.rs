@@ -6,7 +6,6 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 use jarvis_desktop::CursorMode;
-use jarvis_voice::SttComputeDevice;
 
 use crate::app::Message;
 use crate::settings_io::{
@@ -160,29 +159,6 @@ pub struct ModelTransferView<'a> {
     pub file_total: Option<u64>,
     pub include_kokoro: bool,
     pub missing_count: usize,
-}
-
-/// Compute device labels matching [`SttComputeDevice`].
-pub const COMPUTE_DEVICES: &[&str] = &[
-    "Auto (CPU INT8 / GPU)",
-    "GPU (DirectML, FP32/FP16)",
-    "CPU",
-];
-
-pub fn compute_device_label(dev: SttComputeDevice) -> &'static str {
-    match dev {
-        SttComputeDevice::Auto => "Auto (CPU INT8 / GPU)",
-        SttComputeDevice::Gpu => "GPU (DirectML, FP32/FP16)",
-        SttComputeDevice::Cpu => "CPU",
-    }
-}
-
-pub fn parse_compute_device(label: &str) -> SttComputeDevice {
-    match label {
-        "GPU (DirectML)" | "GPU (DirectML, FP32/FP16)" => SttComputeDevice::Gpu,
-        "CPU" => SttComputeDevice::Cpu,
-        _ => SttComputeDevice::Auto,
-    }
 }
 
 /// Read-only view of LLM provider connection fields shown in Wizard Step 1.
@@ -343,7 +319,9 @@ fn view_welcome<'a>(
     } else {
         preset.default_model
     };
-    let key_placeholder = if preset.env_var.is_empty() {
+    let key_placeholder = if preset.id == "opencode-free" {
+        "Optional API key (leave blank for free access)"
+    } else if preset.env_var.is_empty() {
         "Optional API key override..."
     } else {
         "Paste API key (or leave blank to use env var)"
@@ -723,7 +701,6 @@ fn view_audio_voice<'a>(
         .clone()
         .unwrap_or_else(|| "System Default".to_owned());
 
-    let selected_dev = compute_device_label(config.voice.stt.compute_device);
     let selected_voice = config.voice.tts.voice.as_str();
 
     column![
@@ -804,29 +781,14 @@ fn view_audio_voice<'a>(
         .padding(14)
         .width(Length::Fill)
         .style(elevated_style),
-        row![
-            column![
-                text("Whisper Compute Device").size(12).color(TEXT_MUTED),
-                pick_list(
-                    COMPUTE_DEVICES,
-                    Some(selected_dev),
-                    |label| Message::ComputeDeviceSelected(parse_compute_device(label)),
-                )
-                .width(Length::Fill),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-            column![
-                text("TTS Voice (Piper / Kokoro)").size(12).color(TEXT_MUTED),
-                pick_list(TTS_VOICES, Some(selected_voice), |v| {
-                    Message::TtsVoiceSelected(v.to_owned())
-                })
-                .width(Length::Fill),
-            ]
-            .spacing(6)
+        column![
+            text("TTS Voice (Piper / Kokoro)").size(12).color(TEXT_MUTED),
+            pick_list(TTS_VOICES, Some(selected_voice), |v| {
+                Message::TtsVoiceSelected(v.to_owned())
+            })
             .width(Length::Fill),
         ]
-        .spacing(16),
+        .spacing(6),
         row![
             text(format!("TTS Speed: {:.2}x", config.voice.tts.speed))
                 .size(13)
@@ -1021,13 +983,9 @@ fn view_finish<'a>(config: &'a JarvisGuiConfig, health: &'a ModelHealth) -> Elem
                     ))
                     .size(12)
                     .color(TEXT_PRIMARY),
-                    text(format!(
-                        "Whisper Backend: {} ({})",
-                        compute_device_label(config.voice.stt.compute_device),
-                        config.voice.stt.repo_id
-                    ))
-                    .size(12)
-                    .color(TEXT_PRIMARY),
+                    text(format!("Whisper Model: {}", config.voice.stt.repo_id))
+                        .size(12)
+                        .color(TEXT_PRIMARY),
                     text(format!(
                         "Risky Actions: {}",
                         if config.policy.allow_risky_actions {

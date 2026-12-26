@@ -39,6 +39,24 @@ enum ActiveBackend {
     Agy,
 }
 
+/// Filters a list of OpenCode model IDs down to free models (`*-free` or `big-pickle`),
+/// falling back to the original list if none match, then sorting and deduplicating.
+pub fn filter_opencode_free_models(ids: Vec<String>) -> Vec<String> {
+    let mut free: Vec<String> = ids
+        .iter()
+        .filter(|id| {
+            let trimmed = id.trim();
+            trimmed.to_ascii_lowercase().ends_with("-free")
+                || trimmed.eq_ignore_ascii_case("big-pickle")
+        })
+        .cloned()
+        .collect();
+    let mut out = if free.is_empty() { ids } else { std::mem::take(&mut free) };
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Commands sent from the Iced UI thread to the embedded Rig agent thread.
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
@@ -523,10 +541,32 @@ fn apply_llm_config(
     if let Some(prev) = agy_backend.take() {
         prev.cancel();
     }
+    let is_opencode_free = normalized_provider == "opencode-free"
+        || target_model
+            .as_deref()
+            .is_some_and(|m| m.starts_with("opencode-free/"));
+    let target_model = if is_opencode_free {
+        let raw = target_model.as_deref().unwrap_or("");
+        let bare = raw
+            .strip_prefix("opencode-free/")
+            .or_else(|| raw.strip_prefix("opencode/"))
+            .unwrap_or(raw)
+            .trim();
+        let chosen = if bare.is_empty() {
+            provider_preset("opencode-free").default_model
+        } else {
+            bare
+        };
+        Some(format!("opencode/{chosen}"))
+    } else {
+        target_model
+    };
     let vendor_from_model = target_model
         .as_deref()
         .and_then(|m| m.split_once('/').map(|(v, _)| v.to_ascii_lowercase()));
-    let vendor = if normalized_provider != "auto" {
+    let vendor = if is_opencode_free {
+        Some("opencode".to_owned())
+    } else if normalized_provider != "auto" {
         Some(normalized_provider)
     } else {
         vendor_from_model
@@ -538,6 +578,12 @@ fn apply_llm_config(
         let mut opts = ConnectOptions::new();
         if !api_key.is_empty() {
             opts = opts.api_key(api_key.to_owned());
+        } else if is_opencode_free {
+            let env_key = std::env::var("OPENCODE_API_KEY")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            opts = opts.api_key(env_key.unwrap_or_else(|| "public".to_owned()));
         }
         if !base_url.is_empty() {
             opts = opts.base_url(base_url.to_owned());
@@ -849,8 +895,12 @@ fn handle_command(
                 let query = world
                     .get_resource::<LatestUserQuery>()
                     .map_or("", |q| q.0.as_str());
-                *persona_prompt =
+                let updated =
                     compose_full_prompt(base, &skills_prompt, &mem_res.0, &mem_cfg.0, query);
+                *persona_prompt = updated.clone();
+                if let Some(backend) = agy_backend.as_mut() {
+                    backend.set_persona_prompt(updated);
+                }
             }
             let _ = evt_tx.send(AgentEvent::Status("Skills reloaded.".to_owned()));
             true
@@ -1297,6 +1347,33 @@ pub async fn fetch_provider_models(
                 .await
                 .map_err(|err| format!("Failed to fetch OpenRouter models: {err}"))?;
             list.data.into_iter().map(|m| m.id).collect()
+        }
+        "opencode-free" => {
+            let key = {
+                let k = api_key.trim();
+                if !k.is_empty() {
+                    k.to_owned()
+                } else {
+                    std::env::var("OPENCODE_API_KEY")
+                        .ok()
+                        .map(|v| v.trim().to_owned())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| "public".to_owned())
+                }
+            };
+            let mut cfg = rig_core::providers::openai::OpenAIConfig::with_key(
+                &rig_core::providers::openai::wire::OPENCODE,
+                key,
+            );
+            if !trimmed_base.is_empty() {
+                cfg = cfg.with_base_url(trimmed_base);
+            }
+            let client = cfg.client();
+            let list = client
+                .list_models()
+                .await
+                .map_err(|err| format!("Failed to fetch OpenCode Free models: {err}"))?;
+            filter_opencode_free_models(list.data.into_iter().map(|m| m.id).collect())
         }
         "opencode" => {
             let key = resolve_key("OPENCODE_API_KEY")?;

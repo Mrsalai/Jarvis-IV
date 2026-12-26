@@ -1,4 +1,3 @@
-use crate::config::SttComputeDevice;
 use crate::ort_env::{
     ExecutionDevice, build_cpu_session, build_gpu_session, build_whisper_encoder_cpu_session,
     is_quantized_int8_model,
@@ -1521,29 +1520,15 @@ fn optimal_cpu_threads() -> usize {
         .unwrap_or(4)
 }
 
-/// Returns the ordered device fallback chain for `preference` and the model's ONNX paths.
+/// Returns the ordered device fallback chain for the model's ONNX paths.
 /// INT8 quantized models always run on CPU (native INT8 kernels, and ORT 1.28's DirectML
-/// graph optimizer can access-violate on quantized Whisper graphs), regardless of whether
-/// Auto, GPU, or CPU was requested.
-pub(crate) fn select_compute_devices(
-    preference: SttComputeDevice,
-    model_paths: &[&Path],
-) -> Vec<ExecutionDevice> {
+/// graph optimizer can access-violate on quantized Whisper graphs). Non-quantized
+/// FP32/FP16 models try DirectML GPU with CPU fallback.
+pub(crate) fn select_compute_devices(model_paths: &[&Path]) -> Vec<ExecutionDevice> {
     if model_paths.iter().any(|path| is_quantized_int8_model(path)) {
         vec![ExecutionDevice::Cpu]
     } else {
-        candidate_compute_devices(preference)
-    }
-}
-
-/// Returns the ordered device fallback chain for the configured Whisper preference.
-/// Auto tries DirectML GPU for non-quantized models, with CPU fallback.
-fn candidate_compute_devices(preference: SttComputeDevice) -> Vec<ExecutionDevice> {
-    match preference {
-        SttComputeDevice::Auto | SttComputeDevice::Gpu => {
-            vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
-        }
-        SttComputeDevice::Cpu => vec![ExecutionDevice::Cpu],
+        vec![ExecutionDevice::DirectMlGpu, ExecutionDevice::Cpu]
     }
 }
 
@@ -1608,16 +1593,9 @@ pub struct WhisperStt {
 }
 
 impl WhisperStt {
-    /// Loads Whisper using the default Auto preference (NPU primary, GPU secondary, CPU last).
+    /// Loads Whisper using automatic hardware selection: INT8 quantized models run on CPU,
+    /// while non-quantized FP32/FP16 models try DirectML GPU with CPU fallback.
     pub fn load(model_dir: &Path, language: &str) -> Result<Self> {
-        Self::load_with_device(model_dir, language, SttComputeDevice::Auto)
-    }
-
-    pub fn load_with_device(
-        model_dir: &Path,
-        language: &str,
-        compute_device: SttComputeDevice,
-    ) -> Result<Self> {
         let config_path = model_dir.join("config.json");
         let tokenizer_path = model_dir.join("tokenizer.json");
 
@@ -1683,7 +1661,6 @@ impl WhisperStt {
                 eot_token,
                 transcribe_token,
                 no_timestamps_token,
-                compute_device,
             ) {
                 Ok(onnx_backend) => onnx_backend,
                 Err(err) => {
@@ -1738,7 +1715,6 @@ impl WhisperStt {
         eot_token: u32,
         transcribe_token: u32,
         no_timestamps_token: u32,
-        compute_device: SttComputeDevice,
     ) -> Result<WhisperBackend> {
         let mut lib_suppress_mask = vec![false; config.vocab_size];
         for &tok in &config.suppress_tokens {
@@ -1782,17 +1758,8 @@ impl WhisperStt {
             .into_iter()
             .flatten()
             .collect();
-        if compute_device == SttComputeDevice::Gpu
-            && model_paths.iter().any(|path| is_quantized_int8_model(path))
-        {
-            tracing::warn!(
-                model = %encoder_path.display(),
-                "DirectML GPU is disabled for INT8 quantized Whisper models; using CPU"
-            );
-        }
-
         let mut last_err: Option<anyhow::Error> = None;
-        for device in select_compute_devices(compute_device, &model_paths) {
+        for device in select_compute_devices(&model_paths) {
             let loaded: Result<(Session, ExecutionDevice, Session, ExecutionDevice)> = match device {
                 ExecutionDevice::DirectMlGpu => {
                     match build_gpu_session(encoder_path) {
@@ -1863,7 +1830,6 @@ impl WhisperStt {
                         })
                     };
                     tracing::info!(
-                        preference = ?compute_device,
                         encoder = %encoder_device.label(),
                         decoder = %decoder_device.label(),
                         kv_cache = decoder_is_merged || decoder_past.is_some(),
@@ -1882,7 +1848,6 @@ impl WhisperStt {
                 }
                 Err(err) => {
                     tracing::warn!(
-                        preference = ?compute_device,
                         requested = %device.label(),
                         error = %err,
                         "Whisper ONNX device unavailable; trying next fallback"
@@ -1936,20 +1901,6 @@ impl WhisperStt {
                     ""
                 }
             ),
-        }
-    }
-
-    /// Returns true when at least one Whisper ONNX session is running on DirectML GPU.
-    pub fn uses_gpu(&self) -> bool {
-        match &self.backend {
-            WhisperBackend::Onnx {
-                encoder_device,
-                decoder_device,
-                ..
-            } => {
-                *encoder_device == ExecutionDevice::DirectMlGpu
-                    || *decoder_device == ExecutionDevice::DirectMlGpu
-            }
         }
     }
 

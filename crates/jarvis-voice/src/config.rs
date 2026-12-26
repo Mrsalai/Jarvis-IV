@@ -159,20 +159,6 @@ impl Default for VadConfig {
     }
 }
 
-/// Preferred hardware execution provider for Whisper ONNX.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum SttComputeDevice {
-    /// CPU for INT8 quantized models (lowest RAM, fastest native INT8), DirectML GPU for FP32/FP16 with CPU fallback.
-    #[default]
-    #[serde(alias = "npu")]
-    Auto,
-    /// DirectML GPU for FP32/FP16 models; INT8 quantized models safely run on CPU.
-    Gpu,
-    /// CPU only.
-    Cpu,
-}
-
 /// Local Whisper speech-to-text configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -181,12 +167,14 @@ pub struct SttConfig {
     pub repo_id: String,
     /// Language code (for example `"en"`).
     pub language: String,
-    /// Preferred compute backend for Whisper ONNX.
-    pub compute_device: SttComputeDevice,
     /// Tighten VAD timing for faster turn-taking.
     pub low_latency: bool,
     /// Extra proper nouns appended to the Whisper decoder prompt.
     pub custom_vocabulary: Vec<String>,
+    /// Legacy `compute_device` key from older settings files; ignored and no longer written.
+    #[serde(default, rename = "compute_device", skip_serializing)]
+    #[allow(dead_code)]
+    legacy_compute_device: Option<String>,
 }
 
 impl Default for SttConfig {
@@ -194,9 +182,9 @@ impl Default for SttConfig {
         Self {
             repo_id: "distil-whisper/distil-medium.en".to_owned(),
             language: "en".to_owned(),
-            compute_device: SttComputeDevice::Auto,
             low_latency: false,
             custom_vocabulary: Vec::new(),
+            legacy_compute_device: None,
         }
     }
 }

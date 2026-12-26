@@ -17,8 +17,7 @@ pub mod worker;
 
 pub use audio::chimes::ChimeKind;
 pub use config::{
-    AudioConfig, JarvisVoiceSettings, ModelPaths, SttComputeDevice, SttConfig, TtsConfig,
-    VadConfig, WakeWordConfig,
+    AudioConfig, JarvisVoiceSettings, ModelPaths, SttConfig, TtsConfig, VadConfig, WakeWordConfig,
 };
 pub use models::{
     DownloadEvent, DownloadProgress, ModelDownloadHandle, ModelSpec, build_download_specs,

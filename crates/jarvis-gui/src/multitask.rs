@@ -921,6 +921,20 @@ fn run_llm_subtask(
                 "https://openrouter.ai/api/v1/chat/completions".to_owned(),
                 resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"]),
             ),
+            "opencode-free" => (
+                format!(
+                    "{}/chat/completions",
+                    if !base_override.is_empty() {
+                        base_override
+                    } else {
+                        "https://opencode.ai/inference/openai/v1"
+                    }
+                ),
+                Some(
+                    resolve_key(cfg, "opencode-free", &["OPENCODE_API_KEY"])
+                        .unwrap_or_else(|| "public".to_owned()),
+                ),
+            ),
             "opencode" => (
                 format!(
                     "{}/chat/completions",

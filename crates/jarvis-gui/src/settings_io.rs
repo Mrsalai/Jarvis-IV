@@ -1,6 +1,7 @@
 //! Portable beside-exe home directory, `settings.toml` IO, skills loader,
 //! local model health checks, and provider detection.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use jarvis_desktop::DesktopControlConfig;
@@ -268,6 +269,19 @@ pub const LLM_PROVIDERS: &[ProviderPreset] = &[
         ],
         default_base_url: "",
     },
+    ProviderPreset {
+        id: "opencode-free",
+        label: "OpenCode Free",
+        env_var: "OPENCODE_API_KEY",
+        default_model: "deepseek-v4.1-flash-free",
+        sample_models: &[
+            "deepseek-v4.1-flash-free",
+            "big-pickle",
+            "mimo-v2.6-flash-free",
+            "nemotron-3.5-super-vl-free",
+        ],
+        default_base_url: "",
+    },
 ];
 
 const AUTO_PRESET: ProviderPreset = ProviderPreset {
@@ -456,7 +470,7 @@ pub fn describe_cloud_tool_call(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmProviderConfig {
-    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`, `"opencode"`, `"opencode-go"`).
+    /// Provider id (`"auto"`, `"openai"`, `"gemini"`, `"anthropic"`, `"openrouter"`, `"ollama"`, `"agy"`, `"opencode"`, `"opencode-go"`, `"opencode-free"`).
     pub provider: String,
     /// Model identifier (for example `"gpt-4o"`, `"gemini-2.5-flash"`, or `"openai/gpt-4o"`).
     pub model: String,
@@ -468,6 +482,9 @@ pub struct LlmProviderConfig {
     /// to a cloud LLM.
     #[serde(default = "default_true")]
     pub confirm_cloud_uploads: bool,
+    /// API keys saved per normalized provider id after a successful connection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_api_keys: BTreeMap<String, String>,
 }
 
 impl Default for LlmProviderConfig {
@@ -478,11 +495,47 @@ impl Default for LlmProviderConfig {
             api_key: String::new(),
             base_url: String::new(),
             confirm_cloud_uploads: true,
+            provider_api_keys: BTreeMap::new(),
         }
     }
 }
 
 impl LlmProviderConfig {
+    /// Returns the saved API key for `provider`, or empty when none is stored.
+    pub fn api_key_for_provider(&self, provider: &str) -> String {
+        let normalized = provider.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized == "auto" {
+            return String::new();
+        }
+        self.provider_api_keys
+            .get(&normalized)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Stores (or clears, when `api_key` is empty) the saved API key for `provider`.
+    /// Returns true when the stored map changed.
+    pub fn remember_api_key(&mut self, provider: &str, api_key: &str) -> bool {
+        let normalized = provider.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized == "auto" {
+            return false;
+        }
+        let key = api_key.trim();
+        if key.is_empty() {
+            self.provider_api_keys.remove(&normalized).is_some()
+        } else if self
+            .provider_api_keys
+            .get(&normalized)
+            .is_some_and(|existing| existing == key)
+        {
+            false
+        } else {
+            self.provider_api_keys
+                .insert(normalized, key.to_owned());
+            true
+        }
+    }
+
     /// Classifies whether the current provider configuration stays local or talks to the cloud.
     pub fn boundary(&self, connected_model: Option<&str>) -> ExecutionBoundary {
         if !self.base_url.trim().is_empty() {
@@ -548,12 +601,20 @@ impl LlmProviderConfig {
             let preset = provider_preset(&provider);
             let chosen = if !model.is_empty() {
                 let prefix_with_slash = format!("{provider}/");
+                let opencode_prefix = "opencode/";
                 if model.len() >= prefix_with_slash.len()
                     && model
                         .get(..prefix_with_slash.len())
                         .is_some_and(|p| p.eq_ignore_ascii_case(&prefix_with_slash))
                 {
                     model.get(prefix_with_slash.len()..).unwrap_or("").trim()
+                } else if provider == "opencode-free"
+                    && model.len() >= opencode_prefix.len()
+                    && model
+                        .get(..opencode_prefix.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(opencode_prefix))
+                {
+                    model.get(opencode_prefix.len()..).unwrap_or("").trim()
                 } else if provider != "openrouter"
                     && let Some((head, _)) = model.split_once('/')
                     && LLM_PROVIDERS
@@ -842,6 +903,15 @@ pub fn load_gui_config(home: &PortableHome) -> JarvisGuiConfig {
         } else {
             cfg.llm.model = default_ref.clone();
         }
+    }
+    // Migrate the legacy single active API key into the per-provider store.
+    let active_provider = cfg.llm.normalized_provider();
+    let active_key = cfg.llm.api_key.trim().to_owned();
+    if active_provider != "auto" && !active_key.is_empty() {
+        cfg.llm
+            .provider_api_keys
+            .entry(active_provider)
+            .or_insert(active_key);
     }
     cfg.voice = file.jarvis_voice;
     if matches!(

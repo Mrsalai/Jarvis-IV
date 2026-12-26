@@ -16,9 +16,9 @@ use jarvis_voice::audio::capture::list_input_devices;
 use jarvis_voice::audio::playback::list_output_devices;
 use jarvis_voice::worker::spawn_voice_worker;
 use jarvis_voice::{
-    DownloadEvent, ModelDownloadHandle, SentenceChunker, SttComputeDevice, VoiceCommand,
-    VoiceEvent, VoiceHandle, ensure_portable_onnxruntime, missing_download_specs,
-    parse_voice_approval, spawn_bundle_models, spawn_model_download,
+    DownloadEvent, ModelDownloadHandle, SentenceChunker, VoiceCommand, VoiceEvent, VoiceHandle,
+    ensure_portable_onnxruntime, missing_download_specs, parse_voice_approval,
+    spawn_bundle_models, spawn_model_download,
 };
 
 use crate::agent_bridge::{AgentCommand, AgentEvent, AgentHandle, spawn_agent_bridge};
@@ -45,10 +45,8 @@ use crate::theme::{
 use crate::tray::{TrayEvent, TrayHandle};
 use crate::wake_reply::WakeGreeter;
 use crate::wizard::{
-    COMPUTE_DEVICES, CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES,
-    WHISPER_MODEL_LABELS, WizardStep, compute_device_label, cursor_mode_label,
-    parse_compute_device, parse_cursor_mode, parse_whisper_model, view_wizard,
-    whisper_model_label,
+    CURSOR_MODES, LlmWizardView, ModelTransferView, TTS_VOICES, WHISPER_MODEL_LABELS, WizardStep,
+    cursor_mode_label, parse_cursor_mode, parse_whisper_model, view_wizard, whisper_model_label,
 };
 
 /// Startup launch mode for the unified system tray application.
@@ -394,7 +392,6 @@ pub enum Message {
     AliasThresholdChanged(f32),
     GoodbyeThresholdChanged(f32),
     WakePromptDelayChanged(f32),
-    ComputeDeviceSelected(SttComputeDevice),
     LowLatencyToggled(bool),
     FollowUpEnabledToggled(bool),
     TtsVoiceSelected(String),
@@ -1067,6 +1064,7 @@ impl JarvisGuiApp {
             Message::LlmProviderSelected(provider_id) => {
                 let preset = provider_preset(&provider_id);
                 self.llm_provider = preset.id.to_owned();
+                self.llm_api_key_text = self.config.llm.api_key_for_provider(preset.id);
                 if !preset.default_model.is_empty() {
                     self.llm_model_text = preset.default_model.to_owned();
                 } else if preset.id == "auto" {
@@ -1543,9 +1541,6 @@ impl JarvisGuiApp {
             Message::WakePromptDelayChanged(val) => {
                 self.config.voice.wake_word.prompt_delay_ms =
                     (val.round() as u64).clamp(200, 1500);
-            }
-            Message::ComputeDeviceSelected(dev) => {
-                self.config.voice.stt.compute_device = dev;
             }
             Message::LowLatencyToggled(enabled) => {
                 self.config.voice.stt.low_latency = enabled;
@@ -2562,8 +2557,6 @@ impl JarvisGuiApp {
             .clone()
             .unwrap_or_else(|| "System Default".to_owned());
 
-        let selected_dev = compute_device_label(self.config.voice.stt.compute_device);
-
         let page_header = row![
             column![
                 text("Voice & Audio").size(20).color(TEXT_PRIMARY),
@@ -2600,31 +2593,16 @@ impl JarvisGuiApp {
                     .width(Length::Fill),
                 ]
                 .spacing(16),
-                row![
-                    column![
-                        text("Speech Recognition Hardware")
-                            .size(12)
-                            .color(TEXT_MUTED),
-                        pick_list(COMPUTE_DEVICES, Some(selected_dev), |l| {
-                            Message::ComputeDeviceSelected(parse_compute_device(l))
-                        })
-                        .width(Length::Fill),
-                    ]
-                    .spacing(6)
-                    .width(Length::Fill),
-                    column![
-                        text("Assistant Voice").size(12).color(TEXT_MUTED),
-                        pick_list(
-                            TTS_VOICES,
-                            Some(self.config.voice.tts.voice.as_str()),
-                            |v| Message::TtsVoiceSelected(v.to_owned()),
-                        )
-                        .width(Length::Fill),
-                    ]
-                    .spacing(6)
+                column![
+                    text("Assistant Voice").size(12).color(TEXT_MUTED),
+                    pick_list(
+                        TTS_VOICES,
+                        Some(self.config.voice.tts.voice.as_str()),
+                        |v| Message::TtsVoiceSelected(v.to_owned()),
+                    )
                     .width(Length::Fill),
                 ]
-                .spacing(16),
+                .spacing(6),
                 {
                     let selected_whisper = whisper_model_label(&self.config.voice.stt.repo_id);
                     let transfer_active = self.model_transfer.handle.is_some();
@@ -3099,6 +3077,8 @@ impl JarvisGuiApp {
 
         let key_hint = if preset.id == "agy" {
             "Authentication: Uses your signed-in Antigravity CLI subscription (`agy login`) — no API key needed.".to_owned()
+        } else if preset.id == "opencode-free" {
+            "API Key (optional — leave blank for free public access, or paste an OpenCode key / set OPENCODE_API_KEY)".to_owned()
         } else if preset.env_var.is_empty() {
             "API Key (optional — leave blank to use environment variable)".to_owned()
         } else if env_set {
@@ -3253,7 +3233,7 @@ impl JarvisGuiApp {
 
         card = card.push(
             row![
-                text("Stored in settings.toml under [llm]. Leave API key blank to use env vars.")
+                text("API keys are saved per provider in settings.toml under [llm] after connecting. Leave blank to use env vars.")
                     .size(11)
                     .color(TEXT_MUTED)
                     .width(Length::Fill),
@@ -4122,7 +4102,6 @@ impl JarvisGuiApp {
                 > f32::EPSILON
             || prev.wake_word.prompt_delay_ms != cur.wake_word.prompt_delay_ms
             || prev.stt.repo_id != cur.stt.repo_id
-            || prev.stt.compute_device != cur.stt.compute_device
             || prev.stt.low_latency != cur.stt.low_latency
     }
 
@@ -4535,6 +4514,19 @@ impl JarvisGuiApp {
                     self.push_log(format!("Connected LLM: {model}"));
                     self.connected_model = Some(model.clone());
                     self.llm_error = None;
+                    let provider = self.config.llm.normalized_provider();
+                    let api_key = self.config.llm.api_key.clone();
+                    if self.config.llm.remember_api_key(&provider, &api_key) {
+                        let label = provider_preset(&provider).label;
+                        match save_gui_config(&self.home, &self.config) {
+                            Ok(_) => {
+                                self.push_log(format!("Saved API key for {label}."));
+                            }
+                            Err(err) => {
+                                self.push_log(format!("Failed to save API key for {label}: {err}"));
+                            }
+                        }
+                    }
                     if !self.emergency_stop && !self.paused {
                         self.hud_status_text = truncate_label(&model, 22);
                     }
