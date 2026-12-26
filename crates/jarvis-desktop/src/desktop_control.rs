@@ -799,8 +799,8 @@ pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u3
     (target_w, target_h)
 }
 
-const AUTO_SCREENSHOT_MAX_WIDTH: u32 = 896;
-const AUTO_SCREENSHOT_JPEG_QUALITY: u8 = 65;
+const AUTO_SCREENSHOT_MAX_WIDTH: u32 = 1280;
+const AUTO_SCREENSHOT_JPEG_QUALITY: u8 = 70;
 const EXPLICIT_SCREENSHOT_JPEG_QUALITY: u8 = 75;
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
 
@@ -940,7 +940,6 @@ pub fn should_crop_auto_screenshot_to_window(name: &str) -> bool {
             | "set_text"
             | "select_menu_item"
             | "keyboard_type"
-            | "focus_window"
             | "snap_window"
             | "resize_window"
             | "draw_strokes"
@@ -976,6 +975,163 @@ fn set_rgb_pixel(rgb: &mut [u8], img_w: u32, img_h: u32, x: i32, y: i32, color: 
     }
 }
 
+fn draw_number_badge(
+    rgb: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    label: &str,
+    bx: i32,
+    by: i32,
+    border_col: [u8; 3],
+    fill_col: [u8; 3],
+    text_col: [u8; 3],
+) {
+    let digits: Vec<u8> = label.bytes().filter_map(|b| b.checked_sub(b'0')).collect();
+    if digits.is_empty() {
+        return;
+    }
+    let text_w = (digits.len() as i32) * 4 - 1;
+    let badge_w = text_w + 4;
+    let badge_h = 9;
+    let bx = bx.clamp(0, (img_w as i32).saturating_sub(badge_w));
+    let by = by.clamp(0, (img_h as i32).saturating_sub(badge_h));
+    for dy in 0..badge_h {
+        for dx in 0..badge_w {
+            let border = dx == 0 || dy == 0 || dx == badge_w - 1 || dy == badge_h - 1;
+            let col = if border { border_col } else { fill_col };
+            set_rgb_pixel(rgb, img_w, img_h, bx + dx, by + dy, col);
+        }
+    }
+    for (d_idx, &digit) in digits.iter().enumerate() {
+        let glyph = digit_glyph_3x5(digit);
+        let gx = bx + 2 + (d_idx as i32) * 4;
+        let gy = by + 2;
+        for (row_idx, &bits) in glyph.iter().enumerate() {
+            for col_idx in 0..3 {
+                if (bits >> (2 - col_idx)) & 1 == 1 {
+                    set_rgb_pixel(rgb, img_w, img_h, gx + col_idx, gy + row_idx as i32, text_col);
+                }
+            }
+        }
+    }
+}
+
+/// Draws a subtle top/left pixel coordinate ruler in full-screen coordinates every 200 px
+/// so vision models can read exact screen `(x, y)` coordinates directly from the image edges.
+pub fn draw_coordinate_ruler(rgb: &mut [u8], img_w: u32, img_h: u32, region: ScreenRect) {
+    if img_w < 32 || img_h < 32 || region.width <= 0 || region.height <= 0 {
+        return;
+    }
+    let needed = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(3);
+    if rgb.len() < needed {
+        return;
+    }
+    const STEP: i32 = 200;
+    let border_col = [0, 180, 210];
+    let fill_col = [10, 16, 26];
+    let text_col = [235, 250, 255];
+
+    let start_x = ((region.x + STEP - 1).div_euclid(STEP)) * STEP;
+    let mut sx = start_x;
+    while sx < region.x.saturating_add(region.width) {
+        let px = ((i64::from(sx - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
+        if px >= 16 && px < (img_w as i32).saturating_sub(16) {
+            for dy in 0..4 {
+                set_rgb_pixel(rgb, img_w, img_h, px, dy, border_col);
+            }
+            let label = sx.max(0).to_string();
+            let badge_w = (label.len() as i32) * 4 + 3;
+            draw_number_badge(
+                rgb,
+                img_w,
+                img_h,
+                &label,
+                px - badge_w / 2,
+                3,
+                border_col,
+                fill_col,
+                text_col,
+            );
+        }
+        sx = sx.saturating_add(STEP);
+    }
+
+    let start_y = ((region.y + STEP - 1).div_euclid(STEP)) * STEP;
+    let mut sy = start_y;
+    while sy < region.y.saturating_add(region.height) {
+        let py = ((i64::from(sy - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
+        if py >= 16 && py < (img_h as i32).saturating_sub(12) {
+            for dx in 0..4 {
+                set_rgb_pixel(rgb, img_w, img_h, dx, py, border_col);
+            }
+            let label = sy.max(0).to_string();
+            draw_number_badge(
+                rgb,
+                img_w,
+                img_h,
+                &label,
+                3,
+                py - 4,
+                border_col,
+                fill_col,
+                text_col,
+            );
+        }
+        sy = sy.saturating_add(STEP);
+    }
+}
+
+/// Draws a bright red/white crosshair marker at the last clicked screen coordinate so the model
+/// can immediately verify click placement and self-correct if needed.
+pub fn draw_click_marker(
+    rgb: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    region: ScreenRect,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    if img_w == 0 || img_h == 0 || region.width <= 0 || region.height <= 0 {
+        return;
+    }
+    let needed = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(3);
+    if rgb.len() < needed {
+        return;
+    }
+    if screen_x < region.x
+        || screen_y < region.y
+        || screen_x >= region.x.saturating_add(region.width)
+        || screen_y >= region.y.saturating_add(region.height)
+    {
+        return;
+    }
+    let px = ((i64::from(screen_x - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
+    let py =
+        ((i64::from(screen_y - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
+    let red = [255, 45, 45];
+    let white = [255, 255, 255];
+    for d in -8..=8 {
+        set_rgb_pixel(rgb, img_w, img_h, px + d, py - 1, white);
+        set_rgb_pixel(rgb, img_w, img_h, px + d, py + 1, white);
+        set_rgb_pixel(rgb, img_w, img_h, px - 1, py + d, white);
+        set_rgb_pixel(rgb, img_w, img_h, px + 1, py + d, white);
+    }
+    for d in -8..=8 {
+        set_rgb_pixel(rgb, img_w, img_h, px + d, py, red);
+        set_rgb_pixel(rgb, img_w, img_h, px, py + d, red);
+    }
+}
+
+fn is_som_chrome_or_wrapper(el: &crate::ui_automation::UiElement) -> bool {
+    if matches!(el.control_type.as_str(), "document" | "pane" | "window") {
+        return true;
+    }
+    matches!(
+        el.name.trim().to_ascii_lowercase().as_str(),
+        "minimise" | "minimize" | "maximise" | "maximize" | "restore" | "close" | "system"
+    )
+}
+
 /// Draws numbered Set-of-Mark (SoM) badges onto an RGB screenshot buffer for interactive
 /// UI Automation elements inside `region`, returning a compact legend mapping each badge
 /// number to its element label and absolute screen center coordinates.
@@ -1001,6 +1157,9 @@ pub fn draw_som_overlay(
         if mark_num >= max_marks {
             break;
         }
+        if is_som_chrome_or_wrapper(el) {
+            continue;
+        }
         let (cx, cy) = el.center();
         if cx < region.x
             || cy < region.y
@@ -1010,43 +1169,21 @@ pub fn draw_som_overlay(
             continue;
         }
         mark_num += 1;
-        let px = ((i64::from(cx - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
-        let py = ((i64::from(cy - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
-
+        // Anchor near the top-left corner so badges do not obscure button text.
+        let px = ((i64::from(el.x - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
+        let py = ((i64::from(el.y - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
         let label = mark_num.to_string();
-        let digits: Vec<u8> = label.bytes().filter_map(|b| b.checked_sub(b'0')).collect();
-        let text_w = (digits.len() as i32) * 4 - 1;
-        let badge_w = text_w + 4;
-        let badge_h = 9;
-        let bx = (px - badge_w / 2).clamp(0, (img_w as i32).saturating_sub(badge_w));
-        let by = (py - badge_h / 2).clamp(0, (img_h as i32).saturating_sub(badge_h));
-
-        for dy in 0..badge_h {
-            for dx in 0..badge_w {
-                let border = dx == 0 || dy == 0 || dx == badge_w - 1 || dy == badge_h - 1;
-                let col = if border { [0, 230, 255] } else { [10, 18, 30] };
-                set_rgb_pixel(rgb, img_w, img_h, bx + dx, by + dy, col);
-            }
-        }
-        for (d_idx, &digit) in digits.iter().enumerate() {
-            let glyph = digit_glyph_3x5(digit);
-            let gx = bx + 2 + (d_idx as i32) * 4;
-            let gy = by + 2;
-            for (row_idx, &bits) in glyph.iter().enumerate() {
-                for col_idx in 0..3 {
-                    if (bits >> (2 - col_idx)) & 1 == 1 {
-                        set_rgb_pixel(
-                            rgb,
-                            img_w,
-                            img_h,
-                            gx + col_idx,
-                            gy + row_idx as i32,
-                            [255, 255, 255],
-                        );
-                    }
-                }
-            }
-        }
+        draw_number_badge(
+            rgb,
+            img_w,
+            img_h,
+            &label,
+            px,
+            py,
+            [0, 230, 255],
+            [10, 18, 30],
+            [255, 255, 255],
+        );
 
         let name = if el.name.trim().is_empty() {
             cap_title(&el.automation_id, 28)
@@ -1084,6 +1221,7 @@ fn capture_screen_if_changed(
     quality: u8,
     crop_rect: Option<ScreenRect>,
     annotate: bool,
+    click_marker: Option<(i32, i32)>,
 ) -> Result<AutoScreenshotResult> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
@@ -1137,6 +1275,10 @@ fn capture_screen_if_changed(
     } else {
         String::new()
     };
+    draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
+    if let Some((cx, cy)) = click_marker {
+        draw_click_marker(&mut rgb, target_w, target_h, region, cx, cy);
+    }
     let (jpeg, img_w, img_h) = encode_rgb_to_jpeg_with_quality(rgb, target_w, target_h, quality)?;
     Ok(AutoScreenshotResult::Changed {
         jpeg,
@@ -1155,6 +1297,7 @@ fn capture_screen_if_changed(
     _quality: u8,
     _crop_rect: Option<ScreenRect>,
     _annotate: bool,
+    _click_marker: Option<(i32, i32)>,
 ) -> Result<AutoScreenshotResult> {
     Ok(AutoScreenshotResult::Unchanged)
 }
@@ -1370,18 +1513,19 @@ pub fn capture_screen_jpeg_annotated(
     )?;
     let fp = compute_screen_fingerprint(&rgb, target_w, target_h);
     update_screenshot_cache(fp);
+    let region = ScreenRect {
+        x: 0,
+        y: 0,
+        width: screen_w_i,
+        height: screen_h_i,
+    };
     let som_legend = if annotate {
-        let region = ScreenRect {
-            x: 0,
-            y: 0,
-            width: screen_w_i,
-            height: screen_h_i,
-        };
         let els = crate::ui_automation::foreground_interactive_elements(24);
         draw_som_overlay(&mut rgb, target_w, target_h, region, &els, 24)
     } else {
         String::new()
     };
+    draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
     let (jpeg_bytes, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
     Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend))
 }
@@ -1443,7 +1587,7 @@ pub fn capture_region_jpeg(
         clamped.height as u32,
         max_width,
     );
-    let rgb = capture_rgb_rect_scaled(
+    let mut rgb = capture_rgb_rect_scaled(
         clamped.x,
         clamped.y,
         clamped.width,
@@ -1457,6 +1601,7 @@ pub fn capture_region_jpeg(
             clamped.width, clamped.height, clamped.x, clamped.y
         )
     })?;
+    draw_coordinate_ruler(&mut rgb, target_w, target_h, clamped);
     let (jpeg, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
     Ok((jpeg, img_w, img_h, clamped))
 }
@@ -4188,7 +4333,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                     "y": { "type": "integer", "description": "Optional top edge of a capture region in screen pixels." },
                     "width": { "type": "integer", "description": "Optional width of a capture region in screen pixels." },
                     "height": { "type": "integer", "description": "Optional height of a capture region in screen pixels." },
-                    "annotate": { "type": "boolean", "description": "Draw numbered Set-of-Mark element badges on the screenshot and return their coordinates (default true)." }
+                    "annotate": { "type": "boolean", "description": "Optional: draw numbered Set-of-Mark element badges on the screenshot and return their coordinates (default false)." }
                 },
                 "required": []
             }),
@@ -4934,11 +5079,19 @@ fn execute_tool_with_config_inner(
         && !emergency_stop_requested()
         && !action_call_cancelled()
     {
-        let settle_ms = if name == "launch_app" { 350 } else { 120 };
+        let settle_ms = if name == "launch_app" {
+            let is_url = args
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(looks_like_url);
+            if is_url { 1000 } else { 700 }
+        } else {
+            120
+        };
         std::thread::sleep(Duration::from_millis(settle_ms));
         if !emergency_stop_requested() && !action_call_cancelled() {
             let auto_max_w = if cfg.screenshot_max_width > 0 {
-                cfg.screenshot_max_width.min(AUTO_SCREENSHOT_MAX_WIDTH)
+                cfg.screenshot_max_width.max(AUTO_SCREENSHOT_MAX_WIDTH)
             } else {
                 AUTO_SCREENSHOT_MAX_WIDTH
             };
@@ -4947,7 +5100,34 @@ fn execute_tool_with_config_inner(
             } else {
                 None
             };
-            match capture_screen_if_changed(auto_max_w, AUTO_SCREENSHOT_JPEG_QUALITY, crop_rect, true)
+            let click_marker = if name == "mouse_click" {
+                match (opt_i32(args, "x"), opt_i32(args, "y")) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                }
+            } else if name == "desktop_actions" {
+                args.get("steps")
+                    .and_then(Value::as_array)
+                    .and_then(|steps| {
+                        steps.iter().rev().find_map(|s| {
+                            (s.get("action").and_then(Value::as_str) == Some("mouse_click"))
+                                .then(|| match (opt_i32(s, "x"), opt_i32(s, "y")) {
+                                    (Some(x), Some(y)) => Some((x, y)),
+                                    _ => None,
+                                })
+                                .flatten()
+                        })
+                    })
+            } else {
+                None
+            };
+            match capture_screen_if_changed(
+                auto_max_w,
+                AUTO_SCREENSHOT_JPEG_QUALITY,
+                crop_rect,
+                false,
+                click_marker,
+            )
             {
                 Ok(AutoScreenshotResult::Changed {
                     jpeg,
@@ -5034,7 +5214,7 @@ fn execute_tool_inner(
             let annotate = args
                 .get("annotate")
                 .and_then(Value::as_bool)
-                .unwrap_or(true);
+                .unwrap_or(false);
             let (jpeg, img_w, img_h, screen_w, screen_h, som_legend) =
                 capture_screen_jpeg_annotated(max_width, annotate)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);

@@ -297,8 +297,67 @@ fn compose_full_prompt(
     parts.join("\n\n")
 }
 
-/// Replaces older `ToolResultContent::Image` entries in `history` with a compact text
-/// placeholder, keeping only the newest `max_keep` screenshots to reduce token usage and latency.
+/// Returns true when a user prompt is visual or targets desktop UI so attaching a fresh
+/// Turn-1 screenshot eliminates an extra `capture_screen` LLM round-trip.
+pub fn prompt_benefits_from_turn1_screenshot(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for non_visual in [
+        "what song",
+        "which song",
+        "recognize song",
+        "set a timer",
+        "set timer",
+        "cancel timer",
+    ] {
+        if lower.contains(non_visual) {
+            return false;
+        }
+    }
+    const CUES: &[&str] = &[
+        "on my screen",
+        "on the screen",
+        "this screen",
+        "my screen",
+        "what is this",
+        "what's this",
+        "what do you see",
+        "look at",
+        "screenshot",
+        "read this",
+        "summarize this",
+        "explain this",
+        "translate this",
+        "click",
+        "scroll",
+        "drag",
+        "type ",
+        "write ",
+        "reply ",
+        "message ",
+        "send an email",
+        "send email",
+        "compose",
+        "go to ",
+        "open ",
+        "launch ",
+        "switch to ",
+        "focus ",
+        "close ",
+        "minimize",
+        "maximize",
+        "snap ",
+        "arrange ",
+        "draw ",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Replaces older image entries (both tool-result screenshots and direct user image attachments)
+/// in `history` with a compact text placeholder, keeping only the newest `max_keep` images to
+/// reduce token usage and latency.
 pub fn prune_old_screenshots(
     history: &mut [Arc<rig_core::completion::Message>],
     max_keep: usize,
@@ -312,11 +371,14 @@ pub fn prune_old_screenshots(
         let needs_edit = matches!(
             msg_arc.as_ref(),
             Message::User { content }
-                if content.iter().any(|item| matches!(
-                    item,
-                    UserContent::ToolResult(tr)
-                        if tr.content.iter().any(|c| matches!(c, ToolResultContent::Image(_)))
-                ))
+                if content.iter().any(|item| match item {
+                    UserContent::Image(_) => true,
+                    UserContent::ToolResult(tr) => tr
+                        .content
+                        .iter()
+                        .any(|c| matches!(c, ToolResultContent::Image(_))),
+                    _ => false,
+                })
         );
         if !needs_edit {
             continue;
@@ -325,20 +387,34 @@ pub fn prune_old_screenshots(
         let mut changed = false;
         if let Message::User { content } = &mut msg_clone {
             for item in content.iter_mut().rev() {
-                if let UserContent::ToolResult(tr) = item {
-                    for c in tr.content.iter_mut().rev() {
-                        if matches!(c, ToolResultContent::Image(_)) {
-                            if kept < max_keep {
-                                kept += 1;
-                            } else {
-                                *c = ToolResultContent::text(
-                                    "[Earlier screenshot omitted to save tokens.]",
-                                );
-                                pruned += 1;
-                                changed = true;
+                match item {
+                    UserContent::Image(_) => {
+                        if kept < max_keep {
+                            kept += 1;
+                        } else {
+                            *item = UserContent::text(
+                                "[Earlier screenshot omitted to save tokens.]",
+                            );
+                            pruned += 1;
+                            changed = true;
+                        }
+                    }
+                    UserContent::ToolResult(tr) => {
+                        for c in tr.content.iter_mut().rev() {
+                            if matches!(c, ToolResultContent::Image(_)) {
+                                if kept < max_keep {
+                                    kept += 1;
+                                } else {
+                                    *c = ToolResultContent::text(
+                                        "[Earlier screenshot omitted to save tokens.]",
+                                    );
+                                    pruned += 1;
+                                    changed = true;
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -863,7 +939,46 @@ fn handle_command(
                     }
                 }
                 ActiveBackend::Rig => {
-                    world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+                    let confirm_cloud = world
+                        .get_resource::<CloudBoundaryState>()
+                        .is_some_and(|b| b.is_cloud && b.confirm_cloud_uploads);
+                    let desktop_cfg = world
+                        .get_resource::<DesktopConfigResource>()
+                        .and_then(|r| r.0.read().ok().map(|g| g.clone()));
+                    let attach_screen = !confirm_cloud
+                        && !emergency_stop.is_active()
+                        && prompt_benefits_from_turn1_screenshot(&text)
+                        && desktop_cfg
+                            .as_ref()
+                            .is_some_and(|c| c.enabled && c.auto_screenshot_after_action);
+                    if attach_screen
+                        && let Some(cfg) = desktop_cfg
+                        && let Ok((jpeg, img_w, img_h, screen_w, screen_h)) =
+                            desktop_control::capture_screen_jpeg(cfg.screenshot_max_width.max(1280))
+                    {
+                        use base64::Engine as _;
+                        use rig_core::message::{ImageMediaType, UserContent};
+                        use rig_ecs::inbox::{Attachment, MessagePart};
+
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                        let mut incoming = Incoming::new(
+                            format!(
+                                "{text}\n[Current primary screen attached ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); read coordinates from the top/left ruler and use full-screen coordinates.]"
+                            ),
+                            DeliveryMode::Steer,
+                        );
+                        incoming.parts.push(MessagePart::Attachment(Attachment {
+                            label: format!("screen_{screen_w}x{screen_h}.jpg"),
+                            content: UserContent::image_base64(
+                                b64,
+                                Some(ImageMediaType::JPEG),
+                                None,
+                            ),
+                        }));
+                        world.spawn((incoming, ForAgent(agent)));
+                    } else {
+                        world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
+                    }
                 }
                 ActiveBackend::Disconnected => {
                     let _ = evt_tx.send(AgentEvent::Error(

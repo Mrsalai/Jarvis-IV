@@ -527,6 +527,11 @@ fn sleep_phrase_matches(input: &str, mode: SleepPhraseMode, threshold: f32) -> b
     if candidates.iter().any(|c| *c == phrase) {
         return true;
     }
+    // Prevent short single words (for example "good", "cool", "wait") from
+    // fuzzy-matching longer sleep words like "goodby"/"goodbye" at low thresholds.
+    if words.len() == 1 && words.first().is_some_and(|w| w.chars().count() < 5) {
+        return false;
+    }
     let threshold = if threshold.is_finite() {
         threshold.clamp(0.35, 1.0)
     } else {

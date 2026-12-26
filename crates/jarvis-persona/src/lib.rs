@@ -18,7 +18,8 @@ pub const JARVIS_VOICE_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a local Wind
     playing on the PC, and `spawn_background_task` for \
     slow or parallel work. UI-changing desktop actions automatically return an updated screenshot \
     when the screen changes, so do not call `capture_screen` redundantly right after an action. \
-    Screenshots may include numbered `[1]`..`[24]` Set-of-Mark element badges with coordinates. \
+    Screenshots include a top/left pixel coordinate ruler in full-screen coordinates \
+    (and a red crosshair after clicks); read coordinates directly from the ruler for accurate clicks. \
     Confirm before irreversible or destructive actions.";
 
 /// System prompt used when voice mode is inactive or `voice_concise` is disabled.
@@ -32,8 +33,9 @@ pub const JARVIS_TEXT_SYSTEM_PROMPT: &str = "You are J.A.R.V.I.S., a local Windo
     for multi-window layouts, `recognize_song` to identify music playing on the PC, and \
     `spawn_background_task` for slow jobs in parallel. UI-changing desktop actions automatically \
     return an updated screenshot when the screen changes, so do not call `capture_screen` \
-    redundantly right after an action. Screenshots may include numbered `[1]`..`[24]` Set-of-Mark \
-    element badges with coordinates.";
+    redundantly right after an action. Screenshots include a top/left pixel coordinate ruler \
+    in full-screen coordinates (and a red crosshair after clicks); read coordinates directly \
+    from the ruler for accurate clicks.";
 
 /// Whether voice mode is currently active for persona selection.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

@@ -1202,3 +1202,59 @@ fn prune_old_screenshots_keeps_latest_two_images() {
     assert_eq!(history.get(1).map(|m| count_images(m)), Some(1));
     assert_eq!(history.get(2).map(|m| count_images(m)), Some(1));
 }
+
+#[test]
+fn short_single_words_do_not_fuzzy_match_sleep_phrases() {
+    assert!(!jarvis_voice::is_sleep_phrase_with_threshold("Good.", 0.60));
+    assert!(!jarvis_voice::is_standby_sleep_phrase_with_threshold("Good.", 0.60));
+    assert!(!jarvis_voice::is_interrupt_sleep_phrase_with_threshold("Good.", 0.60));
+    assert!(jarvis_voice::is_sleep_phrase_with_threshold("goodbye", 0.60));
+    assert!(jarvis_voice::is_sleep_phrase_with_threshold("goodby", 0.60));
+}
+
+#[test]
+fn turn1_screenshot_detection_and_direct_image_pruning() {
+    use crate::agent_bridge::{prompt_benefits_from_turn1_screenshot, prune_old_screenshots};
+    use rig_core::completion::Message;
+    use rig_core::message::{ImageMediaType, UserContent};
+    use std::sync::Arc;
+
+    assert!(prompt_benefits_from_turn1_screenshot(
+        "Open Steam and go to my library"
+    ));
+    assert!(prompt_benefits_from_turn1_screenshot("What is on my screen?"));
+    assert!(prompt_benefits_from_turn1_screenshot("Click the play button"));
+    assert!(prompt_benefits_from_turn1_screenshot("Send an email to Alex"));
+    assert!(!prompt_benefits_from_turn1_screenshot("What song is playing?"));
+    assert!(!prompt_benefits_from_turn1_screenshot("Set a timer for 5 minutes"));
+    assert!(!prompt_benefits_from_turn1_screenshot("What is the capital of France?"));
+    assert!(!prompt_benefits_from_turn1_screenshot("Remember that I prefer dark mode"));
+
+    let make_direct_img = |idx: u32| -> Arc<Message> {
+        Arc::new(Message::User {
+            content: vec![
+                UserContent::text(format!("prompt-{idx}")),
+                UserContent::image_base64(
+                    format!("direct-b64-{idx}"),
+                    Some(ImageMediaType::JPEG),
+                    None,
+                ),
+            ],
+        })
+    };
+    let mut history = vec![make_direct_img(1), make_direct_img(2), make_direct_img(3)];
+    assert_eq!(prune_old_screenshots(&mut history, 2), 1);
+
+    let count_direct_images = |m: &Message| -> usize {
+        match m {
+            Message::User { content } => content
+                .iter()
+                .filter(|item| matches!(item, UserContent::Image(_)))
+                .count(),
+            _ => 0,
+        }
+    };
+    assert_eq!(history.first().map(|m| count_direct_images(m)), Some(0));
+    assert_eq!(history.get(1).map(|m| count_direct_images(m)), Some(1));
+    assert_eq!(history.get(2).map(|m| count_direct_images(m)), Some(1));
+}

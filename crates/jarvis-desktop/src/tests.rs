@@ -391,9 +391,63 @@ fn som_overlay_and_window_crop_and_context_work() {
         enabled: true,
         patterns: Vec::new(),
     };
-    let legend = desktop_control::draw_som_overlay(&mut rgb, 200, 120, region, &[el], 24);
+    let doc_wrapper = ui_automation::UiElement {
+        name: "RootWebArea".to_owned(),
+        control_type: "document".to_owned(),
+        automation_id: String::new(),
+        window_title: "Browser".to_owned(),
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 120,
+        is_password: false,
+        enabled: true,
+        patterns: Vec::new(),
+    };
+    let chrome_close = ui_automation::UiElement {
+        name: "Close".to_owned(),
+        control_type: "button".to_owned(),
+        automation_id: String::new(),
+        window_title: "Browser".to_owned(),
+        x: 180,
+        y: 0,
+        width: 20,
+        height: 20,
+        is_password: false,
+        enabled: true,
+        patterns: Vec::new(),
+    };
+    let legend = desktop_control::draw_som_overlay(
+        &mut rgb,
+        200,
+        120,
+        region,
+        &[doc_wrapper, chrome_close, el],
+        24,
+    );
     assert!(legend.contains("[1] button \"Play\" (50,50)"));
+    assert!(!legend.contains("RootWebArea"));
+    assert!(!legend.contains("Close"));
     assert!(rgb.iter().any(|&b| b != 0), "overlay should draw visible badge pixels");
+
+    let mut ruler_rgb = vec![0u8; 640 * 400 * 3];
+    let big_region = desktop_control::ScreenRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 800,
+    };
+    desktop_control::draw_coordinate_ruler(&mut ruler_rgb, 640, 400, big_region);
+    assert!(ruler_rgb.iter().any(|&b| b != 0), "ruler should draw edge ticks and labels");
+
+    let mut marker_rgb = vec![0u8; 200 * 120 * 3];
+    desktop_control::draw_click_marker(&mut marker_rgb, 200, 120, region, 100, 60);
+    assert!(marker_rgb.iter().any(|&b| b != 0), "click marker should draw crosshair pixels");
+
+    // Out-of-bounds marker must be ignored safely.
+    let mut oob_rgb = vec![0u8; 200 * 120 * 3];
+    desktop_control::draw_click_marker(&mut oob_rgb, 200, 120, region, 9999, 9999);
+    assert!(oob_rgb.iter().all(|&b| b == 0));
 
     assert!(desktop_control::should_crop_auto_screenshot_to_window("click_element"));
     assert!(desktop_control::should_crop_auto_screenshot_to_window("keyboard_type"));
