@@ -26,6 +26,8 @@ pub struct DesktopControlConfig {
     pub enabled: bool,
     /// Maximum width in pixels for captured screenshots.
     pub screenshot_max_width: u32,
+    /// Automatically attach a compact screenshot after UI-changing desktop actions when the screen changes.
+    pub auto_screenshot_after_action: bool,
     /// Default desktop-audio listen duration in seconds for song recognition.
     pub listen_seconds: u32,
     /// Optional AudD API key for desktop song recognition.
@@ -54,6 +56,7 @@ impl Default for DesktopControlConfig {
         Self {
             enabled: true,
             screenshot_max_width: 1024,
+            auto_screenshot_after_action: true,
             listen_seconds: 6,
             audd_api_key: None,
             allow_risky_actions: false,

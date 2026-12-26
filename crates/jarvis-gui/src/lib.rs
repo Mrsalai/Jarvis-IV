@@ -5,6 +5,7 @@ pub mod agy_backend;
 pub mod agent_bridge;
 pub mod app;
 pub mod arc_reactor;
+pub mod fast_commands;
 pub mod floating_hud;
 pub mod floating_orb;
 pub mod follow_up;

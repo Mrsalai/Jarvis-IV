@@ -294,6 +294,80 @@ fn foreground_window_title() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "windows")]
+fn foreground_window_rect() -> Option<ScreenRect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = current_foreground_window();
+    if hwnd == 0 {
+        return None;
+    }
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = unsafe { GetWindowRect(hwnd, &mut rc) };
+    if ok == 0 {
+        return None;
+    }
+    let raw = ScreenRect {
+        x: rc.left,
+        y: rc.top,
+        width: rc.right.saturating_sub(rc.left),
+        height: rc.bottom.saturating_sub(rc.top),
+    };
+    if raw.width <= 0 || raw.height <= 0 {
+        return None;
+    }
+    let bounds = virtual_screen_rect().ok()?;
+    clamp_region(raw, bounds)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn foreground_window_rect() -> Option<ScreenRect> {
+    None
+}
+
+fn cap_title(title: &str, max_chars: usize) -> String {
+    let trimmed = title.trim();
+    if let Some((byte_idx, _)) = trimmed.char_indices().nth(max_chars) {
+        let prefix = trimmed.get(..byte_idx).unwrap_or(trimmed);
+        format!("{prefix}...")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Returns a concise 1-line summary of the active window and open windows for Turn-1 LLM context.
+pub fn desktop_context_summary(max_windows: usize) -> String {
+    let fg = foreground_window_title();
+    let windows = list_windows();
+    let mut titles: Vec<String> = Vec::new();
+    for w in &windows {
+        let t = cap_title(&w.title, 60);
+        if !t.is_empty() && !titles.iter().any(|existing| existing == &t) {
+            titles.push(t);
+            if titles.len() >= max_windows.max(1) {
+                break;
+            }
+        }
+    }
+    if fg.is_none() && titles.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(active) = fg {
+        parts.push(format!("Active window: \"{}\"", cap_title(&active, 60)));
+    }
+    if !titles.is_empty() {
+        parts.push(format!("Open windows: {}", titles.join(", ")));
+    }
+    format!("[Live Desktop Context] {}", parts.join(" | "))
+}
+
 #[cfg(not(target_os = "windows"))]
 struct ActionActivityGuard;
 
@@ -725,19 +799,364 @@ pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u3
     (target_w, target_h)
 }
 
+const AUTO_SCREENSHOT_MAX_WIDTH: u32 = 896;
+const AUTO_SCREENSHOT_JPEG_QUALITY: u8 = 65;
+const EXPLICIT_SCREENSHOT_JPEG_QUALITY: u8 = 75;
+const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(Vec<u8>, Instant)>>> = OnceLock::new();
+
+/// Computes a lightweight `32x18` luma fingerprint from an RGB buffer for change detection.
+pub fn compute_screen_fingerprint(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    const GRID_X: u32 = 32;
+    const GRID_Y: u32 = 18;
+    let needed = (width as usize).saturating_mul(height as usize).saturating_mul(3);
+    if width == 0 || height == 0 || rgb.len() < needed {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((GRID_X * GRID_Y) as usize);
+    for gy in 0..GRID_Y {
+        let y = (u64::from(gy) * u64::from(height) + u64::from(height) / 2) / u64::from(GRID_Y);
+        let y = (y as u32).min(height.saturating_sub(1));
+        for gx in 0..GRID_X {
+            let x = (u64::from(gx) * u64::from(width) + u64::from(width) / 2) / u64::from(GRID_X);
+            let x = (x as u32).min(width.saturating_sub(1));
+            let base = ((y as usize).saturating_mul(width as usize).saturating_add(x as usize))
+                .saturating_mul(3);
+            let r = u32::from(rgb.get(base).copied().unwrap_or(0));
+            let g = u32::from(rgb.get(base.saturating_add(1)).copied().unwrap_or(0));
+            let b = u32::from(rgb.get(base.saturating_add(2)).copied().unwrap_or(0));
+            let luma = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            out.push(luma);
+        }
+    }
+    out
+}
+
+/// Returns true when two screen fingerprints differ enough to warrant sending a new screenshot.
+pub fn screens_differ(prev: &[u8], next: &[u8]) -> bool {
+    if prev.is_empty() || prev.len() != next.len() {
+        return true;
+    }
+    let mut changed = 0usize;
+    for (&a, &b) in prev.iter().zip(next.iter()) {
+        if a.abs_diff(b) >= 10 {
+            changed += 1;
+            if changed >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Clears the cached post-action screenshot fingerprint (for example on conversation reset).
+pub fn reset_screenshot_cache() {
+    let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = None;
+    }
+}
+
+fn update_screenshot_cache(fp: Vec<u8>) {
+    let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((fp, Instant::now()));
+    }
+}
+
+fn check_and_update_screenshot_cache(fp: Vec<u8>) -> bool {
+    let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if let Some((cached, ts)) = guard.as_ref()
+            && ts.elapsed() < SCREENSHOT_CACHE_TTL
+            && !screens_differ(cached, &fp)
+        {
+            return false;
+        }
+        *guard = Some((fp, Instant::now()));
+    }
+    true
+}
+
+/// Returns true for UI-changing desktop tools that benefit from an automatic post-action screenshot.
+pub fn should_auto_screenshot_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "desktop_actions"
+            | "mouse_click"
+            | "mouse_drag"
+            | "mouse_scroll"
+            | "keyboard_type"
+            | "keyboard_press"
+            | "launch_app"
+            | "focus_window"
+            | "click_element"
+            | "set_text"
+            | "select_menu_item"
+            | "snap_window"
+            | "maximize_window"
+            | "minimize_window"
+            | "resize_window"
+            | "close_window"
+            | "move_window_to_monitor"
+            | "hide_other_windows"
+            | "arrange_workspace"
+            | "draw_strokes"
+            | "draw_shapes"
+    )
+}
+
 #[cfg(target_os = "windows")]
 fn encode_rgb_to_jpeg(rgb_bytes: Vec<u8>, width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
+    encode_rgb_to_jpeg_with_quality(rgb_bytes, width, height, EXPLICIT_SCREENSHOT_JPEG_QUALITY)
+}
+
+#[cfg(target_os = "windows")]
+fn encode_rgb_to_jpeg_with_quality(
+    rgb_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
     if width == 0 || height == 0 {
         bail!("cannot encode an empty image");
     }
     let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
         .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
     let mut jpeg_bytes = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 75);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
     encoder
         .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
         .context("failed to encode screenshot to JPEG")?;
     Ok((jpeg_bytes, width, height))
+}
+
+/// Returns true for window-scoped actions whose auto-screenshot should crop to the active window.
+pub fn should_crop_auto_screenshot_to_window(name: &str) -> bool {
+    matches!(
+        name,
+        "click_element"
+            | "set_text"
+            | "select_menu_item"
+            | "keyboard_type"
+            | "focus_window"
+            | "snap_window"
+            | "resize_window"
+            | "draw_strokes"
+            | "draw_shapes"
+    )
+}
+
+/// Minimal 3x5 bitmap font glyphs for digits `0..=9` used in Set-of-Mark badges.
+fn digit_glyph_3x5(digit: u8) -> [u8; 5] {
+    match digit {
+        0 => [0b111, 0b101, 0b101, 0b101, 0b111],
+        1 => [0b010, 0b110, 0b010, 0b010, 0b111],
+        2 => [0b111, 0b001, 0b111, 0b100, 0b111],
+        3 => [0b111, 0b001, 0b111, 0b001, 0b111],
+        4 => [0b101, 0b101, 0b111, 0b001, 0b001],
+        5 => [0b111, 0b100, 0b111, 0b001, 0b111],
+        6 => [0b111, 0b100, 0b111, 0b101, 0b111],
+        7 => [0b111, 0b001, 0b010, 0b010, 0b010],
+        8 => [0b111, 0b101, 0b111, 0b101, 0b111],
+        9 => [0b111, 0b101, 0b111, 0b001, 0b111],
+        _ => [0, 0, 0, 0, 0],
+    }
+}
+
+fn set_rgb_pixel(rgb: &mut [u8], img_w: u32, img_h: u32, x: i32, y: i32, color: [u8; 3]) {
+    if x < 0 || y < 0 || x >= img_w as i32 || y >= img_h as i32 {
+        return;
+    }
+    let idx = ((y as usize).saturating_mul(img_w as usize).saturating_add(x as usize))
+        .saturating_mul(3);
+    if let Some(px) = rgb.get_mut(idx..idx.saturating_add(3)) {
+        px.copy_from_slice(&color);
+    }
+}
+
+/// Draws numbered Set-of-Mark (SoM) badges onto an RGB screenshot buffer for interactive
+/// UI Automation elements inside `region`, returning a compact legend mapping each badge
+/// number to its element label and absolute screen center coordinates.
+pub fn draw_som_overlay(
+    rgb: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    region: ScreenRect,
+    elements: &[crate::ui_automation::UiElement],
+    max_marks: usize,
+) -> String {
+    if img_w == 0 || img_h == 0 || region.width <= 0 || region.height <= 0 {
+        return String::new();
+    }
+    let needed = (img_w as usize).saturating_mul(img_h as usize).saturating_mul(3);
+    if rgb.len() < needed {
+        return String::new();
+    }
+
+    let mut legend = Vec::new();
+    let mut mark_num = 0usize;
+    for el in elements {
+        if mark_num >= max_marks {
+            break;
+        }
+        let (cx, cy) = el.center();
+        if cx < region.x
+            || cy < region.y
+            || cx >= region.x.saturating_add(region.width)
+            || cy >= region.y.saturating_add(region.height)
+        {
+            continue;
+        }
+        mark_num += 1;
+        let px = ((i64::from(cx - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
+        let py = ((i64::from(cy - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
+
+        let label = mark_num.to_string();
+        let digits: Vec<u8> = label.bytes().filter_map(|b| b.checked_sub(b'0')).collect();
+        let text_w = (digits.len() as i32) * 4 - 1;
+        let badge_w = text_w + 4;
+        let badge_h = 9;
+        let bx = (px - badge_w / 2).clamp(0, (img_w as i32).saturating_sub(badge_w));
+        let by = (py - badge_h / 2).clamp(0, (img_h as i32).saturating_sub(badge_h));
+
+        for dy in 0..badge_h {
+            for dx in 0..badge_w {
+                let border = dx == 0 || dy == 0 || dx == badge_w - 1 || dy == badge_h - 1;
+                let col = if border { [0, 230, 255] } else { [10, 18, 30] };
+                set_rgb_pixel(rgb, img_w, img_h, bx + dx, by + dy, col);
+            }
+        }
+        for (d_idx, &digit) in digits.iter().enumerate() {
+            let glyph = digit_glyph_3x5(digit);
+            let gx = bx + 2 + (d_idx as i32) * 4;
+            let gy = by + 2;
+            for (row_idx, &bits) in glyph.iter().enumerate() {
+                for col_idx in 0..3 {
+                    if (bits >> (2 - col_idx)) & 1 == 1 {
+                        set_rgb_pixel(
+                            rgb,
+                            img_w,
+                            img_h,
+                            gx + col_idx,
+                            gy + row_idx as i32,
+                            [255, 255, 255],
+                        );
+                    }
+                }
+            }
+        }
+
+        let name = if el.name.trim().is_empty() {
+            cap_title(&el.automation_id, 28)
+        } else {
+            cap_title(&el.name, 28)
+        };
+        if name.is_empty() {
+            legend.push(format!("[{mark_num}] {} ({cx},{cy})", el.control_type));
+        } else {
+            legend.push(format!(
+                "[{mark_num}] {} \"{name}\" ({cx},{cy})",
+                el.control_type
+            ));
+        }
+    }
+    legend.join(" | ")
+}
+
+enum AutoScreenshotResult {
+    Changed {
+        jpeg: Vec<u8>,
+        img_w: u32,
+        img_h: u32,
+        region: ScreenRect,
+        screen_w: u32,
+        screen_h: u32,
+        som_legend: String,
+    },
+    Unchanged,
+}
+
+#[cfg(target_os = "windows")]
+fn capture_screen_if_changed(
+    max_width: u32,
+    quality: u8,
+    crop_rect: Option<ScreenRect>,
+    annotate: bool,
+) -> Result<AutoScreenshotResult> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+    };
+
+    ensure_dpi_aware();
+    let (screen_w_i, screen_h_i) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
+    };
+    if screen_w_i <= 0 || screen_h_i <= 0 {
+        bail!("invalid screen dimensions: {screen_w_i}x{screen_h_i}");
+    }
+    let screen_w = screen_w_i as u32;
+    let screen_h = screen_h_i as u32;
+    let full_area = u64::from(screen_w) * u64::from(screen_h);
+    let region = match crop_rect {
+        Some(r)
+            if r.width >= 240
+                && r.height >= 160
+                && (u64::from(r.width as u32) * u64::from(r.height as u32)) * 100
+                    < full_area * 85 =>
+        {
+            r
+        }
+        _ => ScreenRect {
+            x: 0,
+            y: 0,
+            width: screen_w_i,
+            height: screen_h_i,
+        },
+    };
+    let (target_w, target_h) = downscale_dimensions(region.width as u32, region.height as u32, max_width);
+    let mut rgb = capture_rgb_rect_scaled(
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        target_w as i32,
+        target_h as i32,
+    )?;
+    let fp = compute_screen_fingerprint(&rgb, target_w, target_h);
+    if !check_and_update_screenshot_cache(fp) {
+        return Ok(AutoScreenshotResult::Unchanged);
+    }
+    let som_legend = if annotate {
+        let els = crate::ui_automation::foreground_interactive_elements(24);
+        draw_som_overlay(&mut rgb, target_w, target_h, region, &els, 24)
+    } else {
+        String::new()
+    };
+    let (jpeg, img_w, img_h) = encode_rgb_to_jpeg_with_quality(rgb, target_w, target_h, quality)?;
+    Ok(AutoScreenshotResult::Changed {
+        jpeg,
+        img_w,
+        img_h,
+        region,
+        screen_w,
+        screen_h,
+        som_legend,
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn capture_screen_if_changed(
+    _max_width: u32,
+    _quality: u8,
+    _crop_rect: Option<ScreenRect>,
+    _annotate: bool,
+) -> Result<AutoScreenshotResult> {
+    Ok(AutoScreenshotResult::Unchanged)
 }
 
 /// Captures a screen rectangle directly into a top-down BGRA DIB (optionally scaled
@@ -917,12 +1336,13 @@ pub fn virtual_screen_rect() -> Result<ScreenRect> {
     bail!("desktop_control is only supported on Windows")
 }
 
-/// Capture the primary display as a JPEG image (quality 75) for fast upload and encoding.
-/// Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h)`.
-/// If `max_width > 0` and the screen is wider than `max_width`, the JPEG is downscaled
-/// proportionally while preserving aspect ratio.
+/// Capture the primary display as a JPEG image (quality 75) with optional Set-of-Mark
+/// interactive element overlays. Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend)`.
 #[cfg(target_os = "windows")]
-pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
+pub fn capture_screen_jpeg_annotated(
+    max_width: u32,
+    annotate: bool,
+) -> Result<(Vec<u8>, u32, u32, u32, u32, String)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
     };
@@ -940,7 +1360,7 @@ pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u3
     let screen_w = screen_w_i as u32;
     let screen_h = screen_h_i as u32;
     let (target_w, target_h) = downscale_dimensions(screen_w, screen_h, max_width);
-    let rgb = capture_rgb_rect_scaled(
+    let mut rgb = capture_rgb_rect_scaled(
         0,
         0,
         screen_w_i,
@@ -948,7 +1368,40 @@ pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u3
         target_w as i32,
         target_h as i32,
     )?;
+    let fp = compute_screen_fingerprint(&rgb, target_w, target_h);
+    update_screenshot_cache(fp);
+    let som_legend = if annotate {
+        let region = ScreenRect {
+            x: 0,
+            y: 0,
+            width: screen_w_i,
+            height: screen_h_i,
+        };
+        let els = crate::ui_automation::foreground_interactive_elements(24);
+        draw_som_overlay(&mut rgb, target_w, target_h, region, &els, 24)
+    } else {
+        String::new()
+    };
     let (jpeg_bytes, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
+    Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_screen_jpeg_annotated(
+    _max_width: u32,
+    _annotate: bool,
+) -> Result<(Vec<u8>, u32, u32, u32, u32, String)> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Capture the primary display as a JPEG image (quality 75) for fast upload and encoding.
+/// Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h)`.
+/// If `max_width > 0` and the screen is wider than `max_width`, the JPEG is downscaled
+/// proportionally while preserving aspect ratio.
+#[cfg(target_os = "windows")]
+pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
+    let (jpeg_bytes, img_w, img_h, screen_w, screen_h, _) =
+        capture_screen_jpeg_annotated(max_width, false)?;
     Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h))
 }
 
@@ -3734,7 +4187,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                     "x": { "type": "integer", "description": "Optional left edge of a capture region in screen pixels." },
                     "y": { "type": "integer", "description": "Optional top edge of a capture region in screen pixels." },
                     "width": { "type": "integer", "description": "Optional width of a capture region in screen pixels." },
-                    "height": { "type": "integer", "description": "Optional height of a capture region in screen pixels." }
+                    "height": { "type": "integer", "description": "Optional height of a capture region in screen pixels." },
+                    "annotate": { "type": "boolean", "description": "Draw numbered Set-of-Mark element badges on the screenshot and return their coordinates (default true)." }
                 },
                 "required": []
             }),
@@ -4375,7 +4829,7 @@ pub fn execute_tool_with_config(
     args: &Value,
     cfg: &crate::config::DesktopControlConfig,
 ) -> Result<ToolExecutionOutput> {
-    execute_tool_with_config_inner(name, args, cfg, None)
+    execute_tool_with_config_inner(name, args, cfg, None, true)
 }
 
 /// Executes a desktop tool tied to an [`action_cancel_generation`] snapshot so a queued
@@ -4386,7 +4840,7 @@ pub fn execute_tool_with_config_cancelled(
     cfg: &crate::config::DesktopControlConfig,
     expected_generation: u64,
 ) -> Result<ToolExecutionOutput> {
-    execute_tool_with_config_inner(name, args, cfg, Some(expected_generation))
+    execute_tool_with_config_inner(name, args, cfg, Some(expected_generation), true)
 }
 
 fn execute_tool_with_config_inner(
@@ -4394,6 +4848,7 @@ fn execute_tool_with_config_inner(
     args: &Value,
     cfg: &crate::config::DesktopControlConfig,
     expected_generation: Option<u64>,
+    allow_auto_screenshot: bool,
 ) -> Result<ToolExecutionOutput> {
     if expected_generation.is_some_and(|g| g != action_cancel_generation()) {
         bail!("Desktop action was cancelled.");
@@ -4466,7 +4921,72 @@ fn execute_tool_with_config_inner(
         }
         _ => {}
     }
-    let res = execute_tool_inner(name, args, cfg);
+    let mut res = execute_tool_inner(name, args, cfg);
+    if res.is_ok() && should_auto_screenshot_tool(name) {
+        crate::ui_automation::invalidate_uia_cache();
+    }
+    if let Ok(out) = res.as_mut()
+        && allow_auto_screenshot
+        && cfg.auto_screenshot_after_action
+        && out.image_base64.is_none()
+        && should_auto_screenshot_tool(name)
+        && args.get("include_screenshot").and_then(Value::as_bool) != Some(false)
+        && !emergency_stop_requested()
+        && !action_call_cancelled()
+    {
+        let settle_ms = if name == "launch_app" { 350 } else { 120 };
+        std::thread::sleep(Duration::from_millis(settle_ms));
+        if !emergency_stop_requested() && !action_call_cancelled() {
+            let auto_max_w = if cfg.screenshot_max_width > 0 {
+                cfg.screenshot_max_width.min(AUTO_SCREENSHOT_MAX_WIDTH)
+            } else {
+                AUTO_SCREENSHOT_MAX_WIDTH
+            };
+            let crop_rect = if should_crop_auto_screenshot_to_window(name) {
+                foreground_window_rect()
+            } else {
+                None
+            };
+            match capture_screen_if_changed(auto_max_w, AUTO_SCREENSHOT_JPEG_QUALITY, crop_rect, true)
+            {
+                Ok(AutoScreenshotResult::Changed {
+                    jpeg,
+                    img_w,
+                    img_h,
+                    region,
+                    screen_w,
+                    screen_h,
+                    som_legend,
+                }) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                    out.image_base64 = Some(b64);
+                    out.image_mime = Some("image/jpeg");
+                    if region.x == 0
+                        && region.y == 0
+                        && region.width as u32 == screen_w
+                        && region.height as u32 == screen_h
+                    {
+                        out.text.push_str(&format!(
+                            "\n[Updated screen ({screen_w}x{screen_h}, resized to {img_w}x{img_h}); use full-screen coordinates.]"
+                        ));
+                    } else {
+                        out.text.push_str(&format!(
+                            "\n[Updated active window crop ({},{} {}x{}, resized to {img_w}x{img_h}); full screen is {screen_w}x{screen_h}. Use full-screen coordinates.]",
+                            region.x, region.y, region.width, region.height
+                        ));
+                    }
+                    if !som_legend.is_empty() {
+                        out.text.push_str(&format!("\n[Marks] {som_legend}"));
+                    }
+                }
+                Ok(AutoScreenshotResult::Unchanged) => {
+                    out.text
+                        .push_str("\n[Screen unchanged since last capture.]");
+                }
+                Err(_) => {}
+            }
+        }
+    }
     let undoable = matches!(name, "keyboard_type" | "set_text");
     match &res {
         Ok(out) => record_desktop_audit(name, args, &out.text, undoable),
@@ -4511,12 +5031,21 @@ fn execute_tool_inner(
             if rx.is_some() || ry.is_some() || rw.is_some() || rh.is_some() {
                 bail!("partial screen region provided; specify all of x, y, width, and height");
             }
-            let (jpeg, img_w, img_h, screen_w, screen_h) = capture_screen_jpeg(max_width)?;
+            let annotate = args
+                .get("annotate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let (jpeg, img_w, img_h, screen_w, screen_h, som_legend) =
+                capture_screen_jpeg_annotated(max_width, annotate)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            let mut text = format!(
+                "Captured primary screen ({screen_w}x{screen_h} pixels; image resized to {img_w}x{img_h}). Use full-screen coordinates (x: 0..{screen_w}, y: 0..{screen_h}) for mouse actions."
+            );
+            if !som_legend.is_empty() {
+                text.push_str(&format!("\n[Marks] {som_legend}"));
+            }
             Ok(ToolExecutionOutput {
-                text: format!(
-                    "Captured primary screen ({screen_w}x{screen_h} pixels; image resized to {img_w}x{img_h}). Use full-screen coordinates (x: 0..{screen_w}, y: 0..{screen_h}) for mouse actions."
-                ),
+                text,
                 image_base64: Some(b64),
                 image_mime: Some("image/jpeg"),
             })
@@ -4671,7 +5200,13 @@ fn execute_tool_inner(
                     | "snap_window" | "maximize_window" | "minimize_window"
                     | "move_window_to_monitor" | "draw_strokes" | "draw_shapes" => {
                         let current_gen = CALL_CANCEL_GENERATION.with(std::cell::Cell::get);
-                        let out = execute_tool_with_config_inner(action, step, cfg, current_gen)
+                        let out = execute_tool_with_config_inner(
+                            action,
+                            step,
+                            cfg,
+                            current_gen,
+                            false,
+                        )
                             .with_context(|| format!("step {} ('{action}') failed", idx + 1))?;
                         results.push(format!("{}. {}", idx + 1, out.text));
                     }

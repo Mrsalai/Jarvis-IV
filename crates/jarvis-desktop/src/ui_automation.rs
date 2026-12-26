@@ -7,7 +7,6 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiElement {
@@ -197,17 +196,45 @@ mod windows_impl {
         CoUninitialize,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
         TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
+        UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+        UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-        UIA_IsPasswordPropertyId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-        UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+        UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+        UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+        UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+        UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId,
+        UIA_ValuePatternId,
     };
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
     use windows::core::BSTR;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const UIA_CACHE_TTL: Duration = Duration::from_millis(1500);
+
+    struct UiaCacheEntry {
+        hwnd: isize,
+        query: String,
+        control_type: Option<String>,
+        limit: usize,
+        elements: Vec<UiElement>,
+        at: Instant,
+    }
+
+    static UIA_ELEMENT_CACHE: OnceLock<Mutex<Option<UiaCacheEntry>>> = OnceLock::new();
+
+    pub fn invalidate_uia_cache() {
+        let cell = UIA_ELEMENT_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = None;
+        }
+    }
 
     struct Collected {
         element: IUIAutomationElement,
@@ -446,6 +473,37 @@ mod windows_impl {
         }
     }
 
+    fn create_interactive_condition(api: &IUIAutomation) -> Option<IUIAutomationCondition> {
+        let control_types = [
+            UIA_ButtonControlTypeId,
+            UIA_EditControlTypeId,
+            UIA_MenuItemControlTypeId,
+            UIA_HyperlinkControlTypeId,
+            UIA_TabItemControlTypeId,
+            UIA_ListItemControlTypeId,
+            UIA_CheckBoxControlTypeId,
+            UIA_RadioButtonControlTypeId,
+            UIA_ComboBoxControlTypeId,
+            UIA_SliderControlTypeId,
+            UIA_TreeItemControlTypeId,
+            UIA_DocumentControlTypeId,
+        ];
+        let mut iter = control_types.into_iter();
+        let first_id = iter.next()?;
+        let mut combined = unsafe {
+            api.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(first_id.0))
+        }
+        .ok()?;
+        for id in iter {
+            let next = unsafe {
+                api.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(id.0))
+            }
+            .ok()?;
+            combined = unsafe { api.CreateOrCondition(&combined, &next) }.ok()?;
+        }
+        Some(combined)
+    }
+
     fn collect(
         session: &UiaSession,
         hwnd: Option<isize>,
@@ -454,13 +512,26 @@ mod windows_impl {
     ) -> Result<Vec<Collected>> {
         let api = &session.api;
         let cache = create_cache_request(api);
-        let condition = unsafe { api.CreateTrueCondition() }
-            .context("failed to create UI Automation condition")?;
         let collected = match hwnd {
             Some(raw) => {
                 let root = unsafe { api.ElementFromHandle(HWND(raw as *mut core::ffi::c_void)) }
                     .context("failed to access target window through UI Automation")?;
-                collect_root(&root, &condition, cache.as_ref(), window_title, max)?
+                if let Some(interactive) = create_interactive_condition(api) {
+                    let fast = collect_root(&root, &interactive, cache.as_ref(), window_title, max);
+                    if let Ok(items) = fast
+                        && !items.is_empty()
+                    {
+                        items
+                    } else {
+                        let condition = unsafe { api.CreateTrueCondition() }
+                            .context("failed to create UI Automation condition")?;
+                        collect_root(&root, &condition, cache.as_ref(), window_title, max)?
+                    }
+                } else {
+                    let condition = unsafe { api.CreateTrueCondition() }
+                        .context("failed to create UI Automation condition")?;
+                    collect_root(&root, &condition, cache.as_ref(), window_title, max)?
+                }
             }
             None => {
                 // Only inspect top-level popup/menu/dialog children of the desktop root
@@ -505,7 +576,7 @@ mod windows_impl {
                     }
                     if let Ok(mut sub) = collect_root(
                         &child,
-                        &condition,
+                        &true_cond,
                         cache.as_ref(),
                         window_title,
                         max.saturating_sub(out.len()),
@@ -554,8 +625,20 @@ mod windows_impl {
         limit: usize,
     ) -> Result<Vec<UiElement>> {
         let limit = limit.clamp(1, 80);
+        let (target_hwnd, _title) = resolve_window(window_query)?;
+        let cell = UIA_ELEMENT_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cell.lock()
+            && let Some(entry) = guard.as_ref()
+            && entry.at.elapsed() < UIA_CACHE_TTL
+            && entry.hwnd == target_hwnd
+            && entry.query == query
+            && entry.control_type.as_deref() == control_type
+            && entry.limit == limit
+        {
+            return Ok(entry.elements.clone());
+        }
         let session = UiaSession::open()?;
-        let (_hwnd, batch) = collect_for_window(&session, window_query, 1800)?;
+        let (hwnd, batch) = collect_for_window(&session, window_query, 1800)?;
         let mut matches = filtered_infos(&batch, query, control_type, limit);
         if matches.is_empty() && window_query.is_none() {
             // Menus/popups can live under the desktop root rather than the focused window.
@@ -563,7 +646,21 @@ mod windows_impl {
                 matches = filtered_infos(&all, query, control_type, limit);
             }
         }
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Some(UiaCacheEntry {
+                hwnd,
+                query: query.to_owned(),
+                control_type: control_type.map(str::to_owned),
+                limit,
+                elements: matches.clone(),
+                at: Instant::now(),
+            });
+        }
         Ok(matches)
+    }
+
+    pub fn foreground_interactive_elements(limit: usize) -> Vec<UiElement> {
+        find_elements(None, "*", None, limit).unwrap_or_default()
     }
 
     fn perform_click(element: &IUIAutomationElement, info: &UiElement) -> Result<String> {
@@ -803,6 +900,12 @@ mod windows_impl {
     use super::*;
     use anyhow::bail;
 
+    pub fn invalidate_uia_cache() {}
+
+    pub fn foreground_interactive_elements(_limit: usize) -> Vec<UiElement> {
+        Vec::new()
+    }
+
     pub fn find_elements(
         _window_query: Option<&str>,
         _query: &str,
@@ -839,5 +942,5 @@ mod windows_impl {
 
 pub use windows_impl::{
     click_at_point_cursor_free, click_element, find_elements, focused_element_is_password,
-    select_menu_item, set_element_text,
+    foreground_interactive_elements, invalidate_uia_cache, select_menu_item, set_element_text,
 };

@@ -290,7 +290,63 @@ fn compose_full_prompt(
             parts.push(mem_block);
         }
     }
+    let ctx = desktop_control::desktop_context_summary(10);
+    if !ctx.is_empty() {
+        parts.push(ctx);
+    }
     parts.join("\n\n")
+}
+
+/// Replaces older `ToolResultContent::Image` entries in `history` with a compact text
+/// placeholder, keeping only the newest `max_keep` screenshots to reduce token usage and latency.
+pub fn prune_old_screenshots(
+    history: &mut [Arc<rig_core::completion::Message>],
+    max_keep: usize,
+) -> usize {
+    use rig_core::completion::Message;
+    use rig_core::message::{ToolResultContent, UserContent};
+
+    let mut kept = 0usize;
+    let mut pruned = 0usize;
+    for msg_arc in history.iter_mut().rev() {
+        let needs_edit = matches!(
+            msg_arc.as_ref(),
+            Message::User { content }
+                if content.iter().any(|item| matches!(
+                    item,
+                    UserContent::ToolResult(tr)
+                        if tr.content.iter().any(|c| matches!(c, ToolResultContent::Image(_)))
+                ))
+        );
+        if !needs_edit {
+            continue;
+        }
+        let mut msg_clone = (**msg_arc).clone();
+        let mut changed = false;
+        if let Message::User { content } = &mut msg_clone {
+            for item in content.iter_mut().rev() {
+                if let UserContent::ToolResult(tr) = item {
+                    for c in tr.content.iter_mut().rev() {
+                        if matches!(c, ToolResultContent::Image(_)) {
+                            if kept < max_keep {
+                                kept += 1;
+                            } else {
+                                *c = ToolResultContent::text(
+                                    "[Earlier screenshot omitted to save tokens.]",
+                                );
+                                pruned += 1;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            *msg_arc = Arc::new(msg_clone);
+        }
+    }
+    pruned
 }
 
 fn run_agent_loop(
@@ -745,6 +801,35 @@ fn handle_command(
                     )));
                 }
             }
+            if let (Some(desktop_res), Some(policy_res)) = (
+                world.get_resource::<DesktopConfigResource>(),
+                world.get_resource::<PolicyConfig>(),
+            ) && let Ok(desktop_cfg) = desktop_res.0.read()
+                && let Some((tool_name, reply)) = crate::fast_commands::try_execute_fast_command(
+                    &text,
+                    &desktop_cfg,
+                    &policy_res.0,
+                    emergency_stop,
+                )
+            {
+                let _ = evt_tx.send(AgentEvent::ToolStarted {
+                    name: tool_name.clone(),
+                    args: String::new(),
+                    turn_id,
+                });
+                let _ = evt_tx.send(AgentEvent::ToolFinished {
+                    name: tool_name,
+                    ok: true,
+                    summary: reply.clone(),
+                    turn_id,
+                });
+                let _ = evt_tx.send(AgentEvent::TextDelta {
+                    text: reply,
+                    turn_id,
+                });
+                let _ = evt_tx.send(AgentEvent::TurnFinished { turn_id });
+                return true;
+            }
             let active_backend = world
                 .get_resource::<BridgeState>()
                 .map_or(ActiveBackend::Disconnected, |s| s.active_backend);
@@ -803,6 +888,7 @@ fn handle_command(
         AgentCommand::ResetConversation => {
             desktop_control::cancel_paused_actions();
             desktop_control::end_action_watch_session();
+            desktop_control::reset_screenshot_cache();
             if let Some(backend) = agy_backend.as_ref() {
                 backend.reset_conversation();
             }
@@ -1042,12 +1128,20 @@ fn apply_jarvis_persona(
             parts.push(cached_mem.prompt_block.clone());
         }
     }
+    let ctx = desktop_control::desktop_context_summary(10);
+    if !ctx.is_empty() {
+        parts.push(ctx);
+    }
     let combined = parts.join("\n\n");
     for mut call in &mut calls {
         if let Some(prompt) = &mut call.prompt
             && prompt.role.is_empty()
         {
             prompt.role = combined.clone();
+        }
+        let has_old_images = call.request.chat_history.len() > 2;
+        if has_old_images {
+            let _ = prune_old_screenshots(&mut call.request_mut().chat_history, 2);
         }
     }
 }

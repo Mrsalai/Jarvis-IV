@@ -326,3 +326,78 @@ fn song_recognition_token_and_formatting() {
     );
     assert!(silence_text.contains("No audible desktop audio"));
 }
+
+#[test]
+fn smart_auto_screenshot_fingerprint_and_policy() {
+    let w = 64u32;
+    let h = 36u32;
+    let black = vec![0u8; (w * h * 3) as usize];
+    let fp_a = desktop_control::compute_screen_fingerprint(&black, w, h);
+    let fp_b = desktop_control::compute_screen_fingerprint(&black, w, h);
+    assert!(!fp_a.is_empty());
+    assert!(!desktop_control::screens_differ(&fp_a, &fp_b));
+
+    let mut single_noise = fp_a.clone();
+    if let Some(p) = single_noise.first_mut() {
+        *p = 200;
+    }
+    assert!(
+        !desktop_control::screens_differ(&fp_a, &single_noise),
+        "single-point flicker should not trigger a new screenshot"
+    );
+
+    let mut changed = fp_a.clone();
+    if let Some(p) = changed.get_mut(0) {
+        *p = 100;
+    }
+    if let Some(p) = changed.get_mut(1) {
+        *p = 100;
+    }
+    assert!(desktop_control::screens_differ(&fp_a, &changed));
+    assert!(desktop_control::screens_differ(&fp_a, &[]));
+    assert!(desktop_control::compute_screen_fingerprint(&[0, 1], 4, 4).is_empty());
+
+    assert!(desktop_control::should_auto_screenshot_tool("desktop_actions"));
+    assert!(desktop_control::should_auto_screenshot_tool("mouse_click"));
+    assert!(desktop_control::should_auto_screenshot_tool("launch_app"));
+    assert!(!desktop_control::should_auto_screenshot_tool("capture_screen"));
+    assert!(!desktop_control::should_auto_screenshot_tool("list_windows"));
+    assert!(!desktop_control::should_auto_screenshot_tool("recognize_song"));
+
+    assert!(DesktopControlConfig::default().auto_screenshot_after_action);
+    let parsed: DesktopControlConfig = serde_json::from_str("{}").unwrap_or_default();
+    assert!(parsed.auto_screenshot_after_action);
+}
+
+#[test]
+fn som_overlay_and_window_crop_and_context_work() {
+    let mut rgb = vec![0u8; 200 * 120 * 3];
+    let region = desktop_control::ScreenRect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 120,
+    };
+    let el = ui_automation::UiElement {
+        name: "Play".to_owned(),
+        control_type: "button".to_owned(),
+        automation_id: String::new(),
+        window_title: "Player".to_owned(),
+        x: 40,
+        y: 40,
+        width: 20,
+        height: 20,
+        is_password: false,
+        enabled: true,
+        patterns: Vec::new(),
+    };
+    let legend = desktop_control::draw_som_overlay(&mut rgb, 200, 120, region, &[el], 24);
+    assert!(legend.contains("[1] button \"Play\" (50,50)"));
+    assert!(rgb.iter().any(|&b| b != 0), "overlay should draw visible badge pixels");
+
+    assert!(desktop_control::should_crop_auto_screenshot_to_window("click_element"));
+    assert!(desktop_control::should_crop_auto_screenshot_to_window("keyboard_type"));
+    assert!(!desktop_control::should_crop_auto_screenshot_to_window("launch_app"));
+
+    let _ctx = desktop_control::desktop_context_summary(5);
+}

@@ -1101,3 +1101,104 @@ fn ensure_catalog_model_registers_uncataloged_openrouter_model() {
     ensure_catalog_model(&mut models, "unknownvendor/foo");
     assert!(models.0.catalog().resolve("unknownvendor/foo").is_err());
 }
+
+#[test]
+fn fast_commands_parse_and_reject_compound_or_questions() {
+    use crate::fast_commands::{FastCommand, parse_fast_command};
+
+    assert_eq!(
+        parse_fast_command("Jarvis, please pause music!"),
+        Some(FastCommand::Media {
+            action: "play_pause",
+            steps: 1,
+            reply: "Done, sir.",
+        })
+    );
+    assert_eq!(
+        parse_fast_command("Hey Jarvis skip track."),
+        Some(FastCommand::Media {
+            action: "next",
+            steps: 1,
+            reply: "Skipped to the next track.",
+        })
+    );
+    assert_eq!(
+        parse_fast_command("volume up"),
+        Some(FastCommand::Media {
+            action: "volume_up",
+            steps: 5,
+            reply: "Turned the volume up.",
+        })
+    );
+    assert_eq!(
+        parse_fast_command("open notepad"),
+        Some(FastCommand::LaunchApp {
+            target: "notepad".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_fast_command("switch to chrome"),
+        Some(FastCommand::FocusWindow {
+            query: "chrome".to_owned(),
+        })
+    );
+
+    assert!(parse_fast_command("open chrome and search for cats").is_none());
+    assert!(parse_fast_command("what song is playing?").is_none());
+    assert!(parse_fast_command("open notepad then write hello").is_none());
+    assert!(parse_fast_command("focus").is_none());
+}
+
+#[test]
+fn prune_old_screenshots_keeps_latest_two_images() {
+    use crate::agent_bridge::prune_old_screenshots;
+    use rig_core::completion::Message;
+    use rig_core::message::{CallId, ImageMediaType, ToolName, ToolResult, ToolResultContent, UserContent};
+    use std::sync::Arc;
+
+    let make_img_msg = |idx: u32| -> Arc<Message> {
+        let img = ToolResultContent::image_base64(
+            format!("b64-{idx}"),
+            Some(ImageMediaType::JPEG),
+            None,
+        );
+        let Ok(name) = ToolName::new("capture_screen") else {
+            return Arc::new(Message::user("fallback"));
+        };
+        let tr = ToolResult {
+            call: CallId::from_wire(format!("call-{idx}")),
+            name,
+            content: vec![ToolResultContent::text(format!("shot-{idx}")), img],
+            is_error: false,
+        };
+        Arc::new(Message::User {
+            content: vec![UserContent::ToolResult(tr)],
+        })
+    };
+
+    let mut history = vec![make_img_msg(1), make_img_msg(2), make_img_msg(3)];
+    let pruned = prune_old_screenshots(&mut history, 2);
+    assert_eq!(pruned, 1);
+
+    let count_images = |m: &Message| -> usize {
+        match m {
+            Message::User { content } => content
+                .iter()
+                .filter_map(|item| match item {
+                    UserContent::ToolResult(tr) => Some(
+                        tr.content
+                            .iter()
+                            .filter(|c| matches!(c, ToolResultContent::Image(_)))
+                            .count(),
+                    ),
+                    _ => None,
+                })
+                .sum(),
+            _ => 0,
+        }
+    };
+
+    assert_eq!(history.first().map(|m| count_images(m)), Some(0));
+    assert_eq!(history.get(1).map(|m| count_images(m)), Some(1));
+    assert_eq!(history.get(2).map(|m| count_images(m)), Some(1));
+}
