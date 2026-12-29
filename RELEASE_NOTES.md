@@ -1,4 +1,4 @@
-# J.A.R.V.I.S. IV v0.9.1
+# J.A.R.V.I.S. IV v0.9.2
 
 ## Highlights
 
@@ -7,4 +7,4 @@
 
 ## Upgrading
 
-Download `Jarvis-IV-v0.9.1-windows-x64.zip` from this release, extract it over your existing portable folder (keeping your `settings.toml`, `hud_state.toml`, `skills/`, and `models/`), and run `jarvis.exe`.
+Download `Jarvis-IV-v0.9.2-windows-x64.zip` from this release, extract it over your existing portable folder (keeping your `settings.toml`, `hud_state.toml`, `skills/`, and `models/`), and run `jarvis.exe`.
