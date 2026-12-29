@@ -178,7 +178,17 @@ pub(crate) fn is_quantized_int8_model(path: &Path) -> bool {
 /// with the per-session CPU arena allocator and memory-pattern hoarding disabled so
 /// activation buffers are returned to Windows after every inference.
 pub fn build_cpu_session(model_path: &Path, intra_threads: Option<usize>) -> Result<Session> {
-    build_cpu_session_impl(model_path, intra_threads, false)
+    build_cpu_session_impl(model_path, intra_threads, false, false)
+}
+
+/// Creates a CPU session for tiny always-on streaming models (Silero VAD, openWakeWord, <2 MB)
+/// with the CPU arena allocator and memory pattern enabled to eliminate per-frame OS heap
+/// allocation and planning overhead with bounded RAM.
+pub(crate) fn build_tiny_streaming_cpu_session(
+    model_path: &Path,
+    intra_threads: Option<usize>,
+) -> Result<Session> {
+    build_cpu_session_impl(model_path, intra_threads, true, true)
 }
 
 /// Creates a CPU session for Whisper's fixed-shape encoder with ONNX Runtime's memory
@@ -189,16 +199,19 @@ pub(crate) fn build_whisper_encoder_cpu_session(
     model_path: &Path,
     intra_threads: Option<usize>,
 ) -> Result<Session> {
-    build_cpu_session_impl(model_path, intra_threads, true)
+    build_cpu_session_impl(model_path, intra_threads, true, false)
 }
 
 fn build_cpu_session_impl(
     model_path: &Path,
     intra_threads: Option<usize>,
     memory_pattern: bool,
+    arena_allocator: bool,
 ) -> Result<Session> {
     let env = get_ort_env()?;
-    let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
+    let cpu_ep = ort::ep::CPU::default()
+        .with_arena_allocator(arena_allocator)
+        .build();
     let mut builder = Session::builder(env)
         .map_err(|e| anyhow::anyhow!("failed to create ORT session builder: {e}"))?
         .with_memory_pattern(memory_pattern)

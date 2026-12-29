@@ -431,11 +431,22 @@ fn query_windows_media_session() -> Option<MediaSessionInfo> {
     None
 }
 
+fn audd_http_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|err| format!("failed to build HTTP client for AudD: {err}"))
+        })
+        .as_ref()
+        .map_err(|msg| anyhow!("{msg}"))
+}
+
 fn recognize_with_audd(wav_bytes: &[u8], api_token: &str) -> Result<AuddOutcome> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| anyhow!("failed to build HTTP client for AudD: {err}"))?;
+    let client = audd_http_client()?;
 
     let part = reqwest::blocking::multipart::Part::bytes(wav_bytes.to_vec())
         .file_name("clip.wav")
@@ -459,6 +470,21 @@ fn recognize_with_audd(wav_bytes: &[u8], api_token: &str) -> Result<AuddOutcome>
         return Err(anyhow!("AudD returned HTTP {status}"));
     }
     parse_audd_response(&body)
+}
+
+/// Returns a zero-latency offline summary of the currently playing Windows media
+/// session (SMTC), if any app is exposing playback metadata.
+pub fn get_now_playing_summary() -> String {
+    match query_windows_media_session() {
+        Some(info) => {
+            let state = if info.is_playing { "Playing" } else { "Paused" };
+            match info.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(artist) => format!("{state}: {} — {artist}", info.title),
+                None => format!("{state}: {}", info.title),
+            }
+        }
+        None => "No active media session detected.".to_owned(),
+    }
 }
 
 /// Captures desktop audio via WASAPI loopback, fingerprints it with AudD,

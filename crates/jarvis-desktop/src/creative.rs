@@ -26,6 +26,8 @@ pub struct CanvasMapping {
     pub width: f64,
     pub height: f64,
     pub normalized: bool,
+    pub scale_x: f64,
+    pub scale_y: f64,
 }
 
 impl CanvasMapping {
@@ -33,7 +35,7 @@ impl CanvasMapping {
         if self.normalized {
             (self.x + px * self.width, self.y + py * self.height)
         } else {
-            (self.x + px, self.y + py)
+            (self.x + px * self.scale_x, self.y + py * self.scale_y)
         }
     }
 
@@ -41,7 +43,7 @@ impl CanvasMapping {
         if self.normalized {
             r * self.width.min(self.height)
         } else {
-            r
+            r * self.scale_x.min(self.scale_y)
         }
     }
 
@@ -49,7 +51,7 @@ impl CanvasMapping {
         if self.normalized {
             rx * self.width
         } else {
-            rx
+            rx * self.scale_x
         }
     }
 
@@ -57,7 +59,7 @@ impl CanvasMapping {
         if self.normalized {
             ry * self.height
         } else {
-            ry
+            ry * self.scale_y
         }
     }
 }
@@ -79,6 +81,8 @@ fn parse_canvas_mapping(args: &Value, default_w: Option<f64>, default_h: Option<
                 width,
                 height,
                 normalized,
+                scale_x: 1.0,
+                scale_y: 1.0,
             });
         }
     }
@@ -89,6 +93,8 @@ fn parse_canvas_mapping(args: &Value, default_w: Option<f64>, default_h: Option<
             width: w,
             height: h,
             normalized,
+            scale_x: 1.0,
+            scale_y: 1.0,
         });
     }
     None
@@ -449,8 +455,65 @@ pub fn shape_to_strokes(shape: &Value, map: Option<&CanvasMapping>) -> Result<Ve
     }
 }
 
+fn map_pt_with_args(pt: (f64, f64), map: Option<&CanvasMapping>, args: &Value) -> (f64, f64) {
+    match map {
+        Some(m) => m.map_point(pt.0, pt.1),
+        None => {
+            let (mx, my) = desktop_control::resolve_input_point_for_args(
+                pt.0.round() as i32,
+                pt.1.round() as i32,
+                args,
+            );
+            (f64::from(mx), f64::from(my))
+        }
+    }
+}
+
+fn scaled_canvas_mapping(args: &Value) -> Option<CanvasMapping> {
+    let mut m = parse_canvas_mapping(args, None, None)?;
+    let orig_w = m.width;
+    let orig_h = m.height;
+    let (x1, y1) =
+        desktop_control::resolve_input_point_for_args(m.x.round() as i32, m.y.round() as i32, args);
+    let (x2, y2) = desktop_control::resolve_input_point_for_args(
+        (m.x + m.width).round() as i32,
+        (m.y + m.height).round() as i32,
+        args,
+    );
+    let w = f64::from(x2.saturating_sub(x1));
+    let h = f64::from(y2.saturating_sub(y1));
+    if orig_w > 0.0 && orig_h > 0.0 && w > 0.0 && h > 0.0 {
+        m.scale_x = w / orig_w;
+        m.scale_y = h / orig_h;
+        m.x = f64::from(x1);
+        m.y = f64::from(y1);
+        m.width = w;
+        m.height = h;
+    }
+    Some(m)
+}
+
+fn check_stroke_policy(
+    pts: &[(i32, i32)],
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<()> {
+    if let Some(&(sx, sy)) = pts.first() {
+        desktop_control::check_point_policy(sx, sy, cfg)?;
+    }
+    if let Some(&(mx, my)) = pts.get(pts.len() / 2) {
+        desktop_control::check_point_policy(mx, my, cfg)?;
+    }
+    if let Some(&(ex, ey)) = pts.last() {
+        desktop_control::check_point_policy(ex, ey, cfg)?;
+    }
+    Ok(())
+}
+
 /// Draws one or more smooth freehand mouse strokes on screen (e.g. in Paint, Excalidraw, Figma).
-pub fn execute_draw_strokes(args: &Value) -> Result<String> {
+pub fn execute_draw_strokes(
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<String> {
     let raw_strokes = args
         .get("strokes")
         .and_then(Value::as_array)
@@ -465,9 +528,17 @@ pub fn execute_draw_strokes(args: &Value) -> Result<String> {
         .get("normalized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let map = parse_canvas_mapping(args, None, None);
+    let map = scaled_canvas_mapping(args);
     if normalized && map.is_none() {
         bail!("normalized: true requires a valid canvas_rect with positive width and height");
+    }
+    if let Some(m) = map.as_ref() {
+        let tx = m.x.round() as i32;
+        let ty = m.y.round() as i32;
+        let bx = ((m.x + m.width).round() as i32).saturating_sub(1).max(tx);
+        let by = ((m.y + m.height).round() as i32).saturating_sub(1).max(ty);
+        desktop_control::check_point_policy(tx, ty, cfg)?;
+        desktop_control::check_point_policy(bx, by, cfg)?;
     }
     let smooth = args.get("smooth").and_then(Value::as_bool).unwrap_or(true);
     let step_px = f64_field(args, "step_px", 4.0).clamp(1.0, 32.0);
@@ -481,7 +552,7 @@ pub fn execute_draw_strokes(args: &Value) -> Result<String> {
         }
         let mut pts: Vec<(f64, f64)> = parse_points_array(Some(stroke_val))
             .into_iter()
-            .map(|p| clamp_to_canvas(map_pt(p, map.as_ref()), map.as_ref()))
+            .map(|p| clamp_to_canvas(map_pt_with_args(p, map.as_ref(), args), map.as_ref()))
             .collect();
         if pts.len() < 2 {
             continue;
@@ -494,6 +565,7 @@ pub fn execute_draw_strokes(args: &Value) -> Result<String> {
         }
         let dense = resample_polyline(&pts, step_px);
         if dense.len() >= 2 {
+            check_stroke_policy(&dense, cfg)?;
             desktop_control::execute_mouse_stroke_path(&dense, step_delay_ms)?;
             drawn += 1;
             total_pts += dense.len();
@@ -503,7 +575,10 @@ pub fn execute_draw_strokes(args: &Value) -> Result<String> {
 }
 
 /// Draws declarative shapes (circles, rectangles, stars, curves, polygons) directly on screen.
-pub fn execute_draw_shapes(args: &Value) -> Result<String> {
+pub fn execute_draw_shapes(
+    args: &Value,
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<String> {
     let shapes = args
         .get("shapes")
         .and_then(Value::as_array)
@@ -515,9 +590,17 @@ pub fn execute_draw_shapes(args: &Value) -> Result<String> {
         .get("normalized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let map = parse_canvas_mapping(args, None, None);
+    let map = scaled_canvas_mapping(args);
     if normalized && map.is_none() {
         bail!("normalized: true requires a valid canvas_rect with positive width and height");
+    }
+    if let Some(m) = map.as_ref() {
+        let tx = m.x.round() as i32;
+        let ty = m.y.round() as i32;
+        let bx = ((m.x + m.width).round() as i32).saturating_sub(1).max(tx);
+        let by = ((m.y + m.height).round() as i32).saturating_sub(1).max(ty);
+        desktop_control::check_point_policy(tx, ty, cfg)?;
+        desktop_control::check_point_policy(bx, by, cfg)?;
     }
     let step_px = f64_field(args, "step_px", 4.0).clamp(1.0, 32.0);
     let step_delay_ms = f64_field(args, "step_delay_ms", 2.0).round().clamp(0.0, 25.0) as u64;
@@ -530,10 +613,18 @@ pub fn execute_draw_shapes(args: &Value) -> Result<String> {
         for stroke in shape_to_strokes(shape, map.as_ref())? {
             let clamped: Vec<(f64, f64)> = stroke
                 .into_iter()
-                .map(|p| clamp_to_canvas(p, map.as_ref()))
+                .map(|p| {
+                    let mapped = if map.is_some() {
+                        p
+                    } else {
+                        map_pt_with_args(p, None, args)
+                    };
+                    clamp_to_canvas(mapped, map.as_ref())
+                })
                 .collect();
             let dense = resample_polyline(&clamped, step_px);
             if dense.len() >= 2 {
+                check_stroke_policy(&dense, cfg)?;
                 desktop_control::execute_mouse_stroke_path(&dense, step_delay_ms)?;
                 strokes_drawn += 1;
                 if strokes_drawn >= MAX_STROKES {
@@ -1093,8 +1184,7 @@ pub fn execute_arrange_workspace(args: &Value, cfg: &DesktopControlConfig) -> Re
         if desktop_control::looks_like_url(app) {
             desktop_control::check_url_policy(app, cfg)?;
         } else {
-            desktop_control::check_app_policy(app, cfg)?;
-            desktop_control::check_window_policy(app, cfg)?;
+            desktop_control::check_app_denylist(app, cfg)?;
         }
 
         let mut matched_window = desktop_control::find_window_matching(app);
@@ -1103,7 +1193,7 @@ pub fn execute_arrange_workspace(args: &Value, cfg: &DesktopControlConfig) -> Re
         }
         let mut found = matched_window.is_some();
         if !found && launch_if_missing {
-            desktop_control::launch_app(app)?;
+            desktop_control::launch_app_with_policy(app, Some(cfg))?;
             for _ in 0..10 {
                 desktop_control::wait_if_paused()?;
                 if desktop_control::emergency_stop_requested() {

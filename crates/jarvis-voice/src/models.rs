@@ -370,7 +370,12 @@ pub fn ensure_portable_onnxruntime(home_root: &Path) -> Option<String> {
             return None;
         }
         let src = crate::ort_env::onnxruntime_dll_path()?;
-        if src == dest {
+        let same_file = src == dest
+            || std::fs::canonicalize(&src)
+                .ok()
+                .zip(std::fs::canonicalize(&dest).ok())
+                .is_some_and(|(a, b)| a == b);
+        if same_file {
             return None;
         }
         let _ = std::fs::create_dir_all(home_root);
@@ -646,6 +651,7 @@ async fn download_one_file(
     }
 
     let part_path = partial_download_path(&spec.dest);
+    let part_etag_path = part_path.with_extension("part.etag");
 
     for attempt in 0..2 {
         if cancel.load(Ordering::SeqCst) {
@@ -656,6 +662,12 @@ async fn download_one_file(
         let mut request = client.get(&spec.url);
         if existing > 0 && attempt == 0 {
             request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+            if let Ok(saved_etag) = std::fs::read_to_string(&part_etag_path) {
+                let etag = saved_etag.trim();
+                if !etag.is_empty() {
+                    request = request.header(reqwest::header::IF_RANGE, etag);
+                }
+            }
         }
 
         let response = request
@@ -666,11 +678,34 @@ async fn download_one_file(
         let status = response.status();
         let status_code = status.as_u16();
         let (start_offset, append) = if status_code == 206 && existing > 0 && attempt == 0 {
+            let expected_prefix = format!("bytes {existing}-");
+            let range_ok = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with(&expected_prefix));
+            if !range_ok {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let _ = tokio::fs::remove_file(&part_etag_path).await;
+                continue;
+            }
             (existing, true)
         } else if status_code == 200 {
+            if let Some(etag) = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = std::fs::write(&part_etag_path, format!("{etag}\n"));
+            } else {
+                let _ = tokio::fs::remove_file(&part_etag_path).await;
+            }
             (0u64, false)
         } else if status_code == 416 && existing > 0 && attempt == 0 {
             let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&part_etag_path).await;
             continue;
         } else {
             bail!(
@@ -710,13 +745,29 @@ async fn download_one_file(
 
         let mut hasher = if !append { Some(Sha256::new()) } else { None };
         let mut body = response.bytes_stream();
+        let mut stream_retry = false;
         while let Some(chunk_res) = body.next().await {
             if cancel.load(Ordering::SeqCst) {
                 drop(file);
                 bail!("download cancelled");
             }
-            let chunk = chunk_res
-                .with_context(|| format!("stream error while downloading {}", spec.label))?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    if attempt == 0 {
+                        tracing::warn!(
+                            error = %err,
+                            label = %spec.label,
+                            "transient stream error during model download; retrying"
+                        );
+                        stream_retry = true;
+                        break;
+                    }
+                    return Err(err).with_context(|| {
+                        format!("stream error while downloading {}", spec.label)
+                    });
+                }
+            };
             if let Some(h) = hasher.as_mut() {
                 h.update(&chunk);
             }
@@ -738,6 +789,9 @@ async fn download_one_file(
         }
         file.flush().await?;
         drop(file);
+        if stream_retry {
+            continue;
+        }
 
         if downloaded == 0 {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -775,6 +829,7 @@ async fn download_one_file(
             && hash != expected
         {
             let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&part_etag_path).await;
             if append && attempt == 0 {
                 continue;
             }
@@ -790,6 +845,7 @@ async fn download_one_file(
         tokio::fs::rename(&part_path, &spec.dest)
             .await
             .with_context(|| format!("failed moving {} into place", spec.dest.display()))?;
+        let _ = tokio::fs::remove_file(&part_etag_path).await;
         if let Err(err) = write_recorded_sha256(&spec.dest, &hash) {
             tracing::warn!(error = %err, dest = %spec.dest.display(), "failed writing sha256 sidecar");
         }
@@ -858,7 +914,12 @@ fn run_bundle_worker(
             let _ = tx.send(DownloadEvent::Cancelled);
             return Ok(());
         }
-        if src == dest {
+        let same_file = src == dest
+            || std::fs::canonicalize(src)
+                .ok()
+                .zip(std::fs::canonicalize(dest).ok())
+                .is_some_and(|(a, b)| a == b);
+        if same_file {
             let _ = tx.send(DownloadEvent::FileCompleted {
                 label: label.clone(),
                 completed_files: idx + 1,
@@ -908,7 +969,8 @@ fn collect_extra_model_files(
             }
             let wanted = lower.ends_with(".onnx")
                 || lower.ends_with(".json")
-                || lower.ends_with(".bin");
+                || lower.ends_with(".bin")
+                || lower.ends_with(".txt");
             if !wanted {
                 continue;
             }
@@ -942,45 +1004,53 @@ fn copy_one_file(
     let mut output = std::fs::File::create(&part_path)
         .with_context(|| format!("failed to create temp file {}", part_path.display()))?;
 
-    let mut copied = 0u64;
-    let mut last_reported = 0u64;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            drop(output);
-            let _ = std::fs::remove_file(&part_path);
-            bail!("bundle cancelled");
+    let copy_res = (|| -> Result<()> {
+        let mut copied = 0u64;
+        let mut last_reported = 0u64;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                bail!("bundle cancelled");
+            }
+            let read = input
+                .read(buf)
+                .with_context(|| format!("failed reading {}", src.display()))?;
+            if read == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..read) {
+                output
+                    .write_all(slice)
+                    .with_context(|| format!("failed writing {}", part_path.display()))?;
+            }
+            copied = copied.saturating_add(read as u64);
+            if copied.saturating_sub(last_reported) >= 256 * 1024 || total == Some(copied) {
+                last_reported = copied;
+                let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
+                    completed_files,
+                    total_files,
+                    current_label: label.to_owned(),
+                    file_downloaded: copied,
+                    file_total: total,
+                }));
+            }
         }
-        let read = input
-            .read(buf)
-            .with_context(|| format!("failed reading {}", src.display()))?;
-        if read == 0 {
-            break;
-        }
-        if let Some(slice) = buf.get(..read) {
-            output
-                .write_all(slice)
-                .with_context(|| format!("failed writing {}", part_path.display()))?;
-        }
-        copied = copied.saturating_add(read as u64);
-        if copied.saturating_sub(last_reported) >= 256 * 1024 || total == Some(copied) {
-            last_reported = copied;
-            let _ = tx.send(DownloadEvent::Progress(DownloadProgress {
-                completed_files,
-                total_files,
-                current_label: label.to_owned(),
-                file_downloaded: copied,
-                file_total: total,
-            }));
-        }
-    }
-    output.flush()?;
+        output.flush()?;
+        Ok(())
+    })();
     drop(output);
+    drop(input);
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
+    }
 
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
-    std::fs::rename(&part_path, dest)
-        .with_context(|| format!("failed moving {} into place", dest.display()))?;
+    if let Err(err) = std::fs::rename(&part_path, dest) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err).with_context(|| format!("failed moving {} into place", dest.display()));
+    }
     Ok(())
 }
 

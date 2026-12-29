@@ -64,6 +64,27 @@ impl EmergencyStop {
     }
 }
 
+/// Returns true if `name` is explicitly listed in `settings.auto_allow_tools`
+/// and NOT listed in `settings.extra_tier2_tools`.
+///
+/// NOTE: Auto-allow only skips interactive confirmation prompts for non-compound
+/// calls — it never bypasses [`EmergencyStop`] or inner-step inspection of
+/// `desktop_actions` / `spawn_background_task`.
+pub fn is_auto_allowed(name: &str, settings: &JarvisPolicySettings) -> bool {
+    let normalized_name = name.trim().to_ascii_lowercase();
+    if settings
+        .extra_tier2_tools
+        .iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(&normalized_name))
+    {
+        return false;
+    }
+    settings
+        .auto_allow_tools
+        .iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(&normalized_name))
+}
+
 /// Classifies a tool call and returns an optional human-readable risk reason.
 pub fn classify_tool_call(
     name: &str,
@@ -72,13 +93,6 @@ pub fn classify_tool_call(
 ) -> (ActionTier, Option<String>) {
     let normalized_name = name.trim().to_ascii_lowercase();
     let name = normalized_name.as_str();
-    if settings
-        .auto_allow_tools
-        .iter()
-        .any(|entry| entry.trim().eq_ignore_ascii_case(name))
-    {
-        return (ActionTier::Safe, None);
-    }
 
     if settings
         .extra_tier2_tools
@@ -102,14 +116,10 @@ pub fn classify_tool_call(
             | "find_files"
             | "list_timers"
             | "get_clipboard"
-            | "recognize_song"
+            | "get_now_playing"
             | "list_background_tasks"
             | "get_background_task"
-            | "remember_fact"
             | "recall_memories"
-            | "read"
-            | "list"
-            | "search"
     ) {
         return (ActionTier::Safe, None);
     }
@@ -289,7 +299,8 @@ pub fn app_list_refusal(
     if name == "launch_app"
         && (lower.starts_with("http://")
             || lower.starts_with("https://")
-            || lower.starts_with("www."))
+            || lower.starts_with("www.")
+            || lower.starts_with("mailto:"))
     {
         return None;
     }

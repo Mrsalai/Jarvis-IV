@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread::JoinHandle;
 
 /// Events emitted by the system tray icon and popup menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     OpenControlCenter,
     OpenSettings,
@@ -22,6 +22,7 @@ pub enum TrayEvent {
     ToggleEmergencyStop,
     HotkeySummon,
     HotkeyInterrupt,
+    Warning(String),
     Quit,
 }
 
@@ -451,13 +452,24 @@ mod win32_tray {
                 return;
             }
             // Register global Alt+J summon and Alt+Shift+J interrupt hotkeys (best effort).
-            let _ = RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, b'J' as u32);
-            let _ = RegisterHotKey(
+            if RegisterHotKey(hwnd, HOTKEY_SUMMON_ID, MOD_ALT | MOD_NOREPEAT, b'J' as u32) == 0 {
+                let _ = tx.send(TrayEvent::Warning(
+                    "[TRAY] Could not register global summon hotkey Alt+J (already in use?)"
+                        .to_owned(),
+                ));
+            }
+            if RegisterHotKey(
                 hwnd,
                 HOTKEY_INTERRUPT_ID,
                 MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
                 b'J' as u32,
-            );
+            ) == 0
+            {
+                let _ = tx.send(TrayEvent::Warning(
+                    "[TRAY] Could not register global interrupt hotkey Alt+Shift+J (already in use?)"
+                        .to_owned(),
+                ));
+            }
 
             let custom_icon = create_reactor_icon();
             let hicon = if custom_icon != 0 {

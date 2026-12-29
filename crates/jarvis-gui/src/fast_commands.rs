@@ -30,9 +30,16 @@ fn normalize_command(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    for prefix in ["hey jarvis,", "hey jarvis ", "jarvis,", "jarvis ", "please "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim().to_owned();
+    loop {
+        let mut stripped_any = false;
+        for prefix in ["hey jarvis,", "hey jarvis ", "jarvis,", "jarvis ", "please "] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim().to_owned();
+                stripped_any = true;
+            }
+        }
+        if !stripped_any {
+            break;
         }
     }
     while let Some(stripped) = s.strip_suffix('.').or_else(|| s.strip_suffix('!')) {
@@ -187,7 +194,9 @@ pub fn try_execute_fast_command(
 
     let mut effective_cfg = cfg.clone();
     effective_cfg.allow_risky_actions = true;
-    match desktop_control::execute_tool_with_config(tool_name, &args, &effective_cfg) {
+    let res = desktop_control::execute_tool_with_config(tool_name, &args, &effective_cfg);
+    desktop_control::end_action_watch_session();
+    match res {
         Ok(_) => Some((tool_name.to_owned(), reply)),
         Err(_) => None,
     }

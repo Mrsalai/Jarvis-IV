@@ -164,17 +164,35 @@ pub struct AutoLearnOutcome {
 /// Returns true when `text` looks like it contains a password, API key, or opaque token.
 pub fn contains_sensitive_secret(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    const PREFIXES: &[&str] = &[
+    const TOKEN_PREFIXES: &[&str] = &[
         "sk-",
         "ghp_",
         "gho_",
         "github_pat_",
         "xoxb-",
         "xoxp-",
-        "bearer ",
     ];
-    if PREFIXES.iter().any(|p| lower.contains(p)) {
-        return true;
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+        let tok_lower = trimmed.to_ascii_lowercase();
+        if TOKEN_PREFIXES
+            .iter()
+            .any(|p| tok_lower.starts_with(p) && tok_lower.len() >= p.len() + 8)
+        {
+            return true;
+        }
+    }
+    // Check "bearer <token>" on a word boundary.
+    if let Some(idx) = lower.find("bearer ") {
+        let preceded_ok = idx == 0
+            || !lower
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
+                .is_some_and(char::is_alphanumeric);
+        let after = lower.get(idx + 7..).unwrap_or("").trim_start();
+        if preceded_ok && !after.is_empty() {
+            return true;
+        }
     }
     // Require case-sensitive Google API key prefix ("AIza") on a token >= 30 chars
     // so ordinary names like "Faiza" never trigger false positives.
@@ -196,15 +214,32 @@ pub fn contains_sensitive_secret(text: &str) -> bool {
         "access token",
         "private key",
         "credit card",
-        "ssn",
     ];
     if LABELS.iter().any(|l| lower.contains(l)) {
         return true;
     }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "ssn")
+    {
+        return true;
+    }
 
     for token in text.split_whitespace() {
+        let tok_lower = token.to_ascii_lowercase();
+        if tok_lower.starts_with("http://")
+            || tok_lower.starts_with("https://")
+            || tok_lower.starts_with("file://")
+            || token.contains('/')
+            || token.contains('\\')
+        {
+            continue;
+        }
         let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
         if trimmed.len() >= 32
+            && trimmed.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '=')
+            })
             && trimmed.chars().any(|c| c.is_ascii_alphabetic())
             && trimmed.chars().any(|c| c.is_ascii_digit())
         {
@@ -557,6 +592,10 @@ impl JarvisMemory {
     fn bump_generation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.cached_embeddings = None;
+    }
+
+    fn bump_generation_keep_embeddings(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn ensure_embedder(&mut self) -> Option<&mut LocalEmbedder> {
@@ -1084,7 +1123,7 @@ impl JarvisMemory {
                 params![next, now_unix() as i64, id as i64],
             )
             .ok()?;
-        self.bump_generation();
+        self.bump_generation_keep_embeddings();
         Some(next != 0)
     }
 
@@ -1174,7 +1213,7 @@ impl JarvisMemory {
     fn learn_from_user_message(&mut self, user_text: &str) -> AutoLearnOutcome {
         let mut outcome = AutoLearnOutcome::default();
         let trimmed = user_text.trim();
-        if trimmed.is_empty() || contains_sensitive_secret(trimmed) {
+        if trimmed.is_empty() {
             return outcome;
         }
 
@@ -1186,7 +1225,7 @@ impl JarvisMemory {
                 return outcome;
             }
         }
-        if is_transient_phrase(&lower_full) {
+        if contains_sensitive_secret(trimmed) || is_transient_phrase(&lower_full) {
             return outcome;
         }
 

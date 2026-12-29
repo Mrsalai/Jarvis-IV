@@ -1,6 +1,6 @@
 //! Native Windows system utilities: vitals, clipboard, file search, timers, and power actions.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -87,7 +87,12 @@ pub fn cancel_timer(query: &str) -> usize {
     if trimmed.is_empty() {
         return 0;
     }
-    let query_id = trimmed.parse::<u64>().ok();
+    let query_id = trimmed
+        .strip_prefix('#')
+        .unwrap_or(trimmed)
+        .trim()
+        .parse::<u64>()
+        .ok();
     let lower = trimmed.to_ascii_lowercase();
     let Ok(mut store) = timer_store().lock() else {
         return 0;
@@ -333,9 +338,10 @@ pub fn set_clipboard_text(text: &str) -> Result<usize> {
     }
 }
 
-/// Searches the user's Desktop, Documents, and Downloads folders for files/dirs matching `query`.
+/// Searches the user's Desktop, Documents, and Downloads folders using BFS so deep
+/// subfolders in one root never starve top-level files in the other roots.
 pub fn find_user_files(query: &str, max_results: Option<usize>) -> Vec<PathBuf> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
@@ -351,84 +357,64 @@ pub fn find_user_files(query: &str, max_results: Option<usize>) -> Vec<PathBuf> 
     ];
 
     let mut matches = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = roots
+        .into_iter()
+        .map(|root| (root, 0usize))
+        .collect();
     const MAX_VISITED_ENTRIES: usize = 20_000;
     let mut visited = 0usize;
-    for root in &roots {
-        if matches.len() >= limit || visited >= MAX_VISITED_ENTRIES {
-            break;
-        }
-        search_dir_recursive(root, &needle, 0, limit, &mut visited, &mut matches);
-    }
-    matches
-}
 
-fn search_dir_recursive(
-    dir: &Path,
-    needle: &str,
-    depth: usize,
-    limit: usize,
-    visited: &mut usize,
-    matches: &mut Vec<PathBuf>,
-) {
-    const MAX_VISITED_ENTRIES: usize = 20_000;
-    if depth > MAX_SEARCH_DEPTH
-        || matches.len() >= limit
-        || *visited >= MAX_VISITED_ENTRIES
-        || crate::desktop_control::emergency_stop_requested()
-    {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    while let Some((dir, depth)) = queue.pop_front() {
         if matches.len() >= limit
-            || *visited >= MAX_VISITED_ENTRIES
+            || visited >= MAX_VISITED_ENTRIES
             || crate::desktop_control::emergency_stop_requested()
         {
-            return;
+            break;
         }
-        *visited = visited.saturating_add(1);
-        let name_os = entry.file_name();
-        let name = name_os.to_string_lossy();
-        if name.starts_with('.')
-            || name.eq_ignore_ascii_case("node_modules")
-            || name.eq_ignore_ascii_case("target")
-            || name.eq_ignore_ascii_case("venv")
-            || name.eq_ignore_ascii_case("__pycache__")
-            || name.eq_ignore_ascii_case("build")
-            || name.eq_ignore_ascii_case("dist")
-        {
+        if depth > MAX_SEARCH_DEPTH {
             continue;
         }
-        let is_match = contains_ascii_case_insensitive(&name, needle);
-        let should_recurse = matches.len() < limit
-            && depth < MAX_SEARCH_DEPTH
-            && entry
-                .file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
-        if is_match || should_recurse {
-            let path = entry.path();
-            if is_match {
-                matches.push(path.clone());
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if matches.len() >= limit
+                || visited >= MAX_VISITED_ENTRIES
+                || crate::desktop_control::emergency_stop_requested()
+            {
+                break;
             }
-            if should_recurse {
-                search_dir_recursive(&path, needle, depth.saturating_add(1), limit, visited, matches);
+            visited = visited.saturating_add(1);
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if name.starts_with('.')
+                || name.eq_ignore_ascii_case("node_modules")
+                || name.eq_ignore_ascii_case("target")
+                || name.eq_ignore_ascii_case("venv")
+                || name.eq_ignore_ascii_case("__pycache__")
+                || name.eq_ignore_ascii_case("build")
+                || name.eq_ignore_ascii_case("dist")
+            {
+                continue;
+            }
+            let is_match = name.to_lowercase().contains(&needle);
+            let should_recurse = matches.len() < limit
+                && depth < MAX_SEARCH_DEPTH
+                && entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+            if is_match || should_recurse {
+                let path = entry.path();
+                if is_match {
+                    matches.push(path.clone());
+                }
+                if should_recurse {
+                    queue.push_back((path, depth.saturating_add(1)));
+                }
             }
         }
     }
-}
-
-/// Zero-allocation ASCII case-insensitive substring check (`needle` must already be lowercase ASCII).
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    h.len() >= n.len()
-        && h.windows(n.len())
-            .any(|w| w.eq_ignore_ascii_case(n))
+    matches
 }
 
 /// Executes a Windows power action (`"lock"` or `"display_off"`).

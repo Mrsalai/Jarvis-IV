@@ -6,9 +6,9 @@ use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioDeviceChangeKind {
-    Input,
-    Output,
-    Any,
+    DefaultInput,
+    DefaultOutput,
+    EndpointChanged,
 }
 
 pub struct AudioDeviceWatcher {
@@ -80,21 +80,27 @@ fn run_windows_watcher(
 
         let mut callbacks = DeviceEventCallbacks::new();
         let cb_default = Arc::clone(&callback);
-        callbacks.set_default_device_callback(move |direction, _role, _id| {
+        callbacks.set_default_device_callback(move |direction, role, _id| {
+            if !matches!(role, wasapi::Role::Console | wasapi::Role::Multimedia) {
+                return;
+            }
             let kind = match direction {
-                Direction::Capture => AudioDeviceChangeKind::Input,
-                Direction::Render => AudioDeviceChangeKind::Output,
+                Direction::Capture => AudioDeviceChangeKind::DefaultInput,
+                Direction::Render => AudioDeviceChangeKind::DefaultOutput,
             };
             cb_default(kind);
         });
         let cb_added = Arc::clone(&callback);
-        callbacks
-            .set_device_added_callback(move |_id: String| cb_added(AudioDeviceChangeKind::Any));
+        callbacks.set_device_added_callback(move |_id: String| {
+            cb_added(AudioDeviceChangeKind::EndpointChanged)
+        });
         let cb_removed = Arc::clone(&callback);
-        callbacks
-            .set_device_removed_callback(move |_id: String| cb_removed(AudioDeviceChangeKind::Any));
-        callbacks
-            .set_device_state_callback(move |_id, _state| callback(AudioDeviceChangeKind::Any));
+        callbacks.set_device_removed_callback(move |_id: String| {
+            cb_removed(AudioDeviceChangeKind::EndpointChanged)
+        });
+        callbacks.set_device_state_callback(move |_id, _state| {
+            callback(AudioDeviceChangeKind::EndpointChanged)
+        });
         let _registration = enumerator
             .register_notification_callback(callbacks)
             .map_err(|e| {

@@ -15,7 +15,7 @@ use crate::config::DesktopControlConfig;
 use crate::desktop_control;
 
 /// Number of desktop tools registered when enabled.
-pub const DESKTOP_TOOL_COUNT: usize = 39;
+pub const DESKTOP_TOOL_COUNT: usize = 42;
 
 /// Registers every tool from [`desktop_control::tool_definitions_mcp`] on `world`
 /// using a live-updatable shared configuration.
@@ -28,6 +28,7 @@ pub fn register_desktop_tools_shared(
 ) -> usize {
     if let Ok(guard) = cfg.read() {
         crate::config::set_cursor_mode(guard.cursor_mode);
+        desktop_control::set_interrupt_keybind(&guard.interrupt_keybind);
     }
     let mut registered = 0usize;
 

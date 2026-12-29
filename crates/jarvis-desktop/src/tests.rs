@@ -113,6 +113,8 @@ fn creative_shape_to_strokes_and_render_picture_work() {
         width: 500.0,
         height: 400.0,
         normalized: true,
+        scale_x: 1.0,
+        scale_y: 1.0,
     };
     let star = serde_json::json!({ "type": "star", "cx": 0.5, "cy": 0.5, "outer_r": 0.4, "points": 5 });
     let strokes = creative::shape_to_strokes(&star, Some(&map)).ok();

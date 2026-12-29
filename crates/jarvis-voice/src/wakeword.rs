@@ -682,9 +682,9 @@ impl WakeWordDetector {
         cooldown_ms: u64,
         consecutive_required: usize,
     ) -> Result<Self> {
-        let mel_session = crate::ort_env::build_cpu_session(mel_path, Some(1))
+        let mel_session = crate::ort_env::build_tiny_streaming_cpu_session(mel_path, Some(1))
             .with_context(|| format!("failed to load melspectrogram {}", mel_path.display()))?;
-        let emb_session = crate::ort_env::build_cpu_session(emb_path, Some(1))
+        let emb_session = crate::ort_env::build_tiny_streaming_cpu_session(emb_path, Some(1))
             .with_context(|| format!("failed to load embedding model {}", emb_path.display()))?;
 
         let mel_input_name = mel_session
@@ -699,7 +699,7 @@ impl WakeWordDetector {
             .unwrap_or_else(|| "input_1".to_string());
 
         let load_classifier = |path: &Path, label: &str, threshold: f32| -> Result<WakeClassifier> {
-            let session = crate::ort_env::build_cpu_session(path, Some(1))
+            let session = crate::ort_env::build_tiny_streaming_cpu_session(path, Some(1))
                 .with_context(|| format!("failed to load wake-word classifier {}", path.display()))?;
             let input_name = session
                 .inputs()

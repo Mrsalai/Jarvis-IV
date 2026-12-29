@@ -1108,12 +1108,16 @@ impl DecodeOutcome {
 /// Used when the KV-cache decoder model is unavailable; still tracks confidence so the
 /// temperature fallback ladder can retry poor decodes.
 #[allow(clippy::too_many_arguments)]
+const WHISPER_MAX_TARGET_POSITIONS: usize = 448;
+
 fn decode_full_attempt(
     decoder: &mut Session,
     enc_tensor: &ort::value::DynValue,
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
+    max_tokens: usize,
     no_speech_token: Option<u32>,
     sot_index: usize,
     temperature: f32,
@@ -1125,17 +1129,25 @@ fn decode_full_attempt(
     }
     let mut tokens = prompt.to_vec();
     let pad_token = eot_token as i64;
-    let mut fixed_len = ONNX_DECODER_FIXED_LEN.max(tokens.len() + 16).next_power_of_two();
+    let mut fixed_len = ONNX_DECODER_FIXED_LEN
+        .max(tokens.len() + 16)
+        .next_power_of_two()
+        .min(WHISPER_MAX_TARGET_POSITIONS);
     let mut padded_ids = vec![pad_token; fixed_len];
     let mut state = GenerationState::new();
     let mut no_speech_prob = 0.0f32;
-    for step in 0..MAX_DECODE_TOKENS {
+    for step in 0..max_tokens {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(None);
         }
         let real_len = tokens.len();
+        if real_len >= WHISPER_MAX_TARGET_POSITIONS {
+            break;
+        }
         if real_len > fixed_len {
-            fixed_len = (real_len + 16).next_power_of_two();
+            fixed_len = (real_len + 16)
+                .next_power_of_two()
+                .min(WHISPER_MAX_TARGET_POSITIONS);
             padded_ids.resize(fixed_len, pad_token);
         }
         if let Some(dst) = padded_ids.get_mut(..real_len) {
@@ -1181,7 +1193,7 @@ fn decode_full_attempt(
             pos_slice,
             eot_token,
             suppress_mask,
-            step == 0,
+            suppress_blank && step == 0,
             temperature,
             rng,
         );
@@ -1203,6 +1215,7 @@ fn prefill_decoder_kv(
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
     no_speech_token: Option<u32>,
     sot_index: usize,
     temperature: f32,
@@ -1256,7 +1269,7 @@ fn prefill_decoder_kv(
                 start_slice,
                 eot_token,
                 suppress_mask,
-                true,
+                suppress_blank,
                 temperature,
                 rng,
             ));
@@ -1586,6 +1599,8 @@ fn decode_cached_attempt(
     prompt: &[i64],
     eot_token: u32,
     suppress_mask: &[bool],
+    suppress_blank: bool,
+    max_tokens: usize,
     no_speech_token: Option<u32>,
     sot_index: usize,
     temperature: f32,
@@ -1601,20 +1616,21 @@ fn decode_cached_attempt(
         prompt,
         eot_token,
         suppress_mask,
+        suppress_blank,
         no_speech_token,
         sot_index,
         temperature,
         rng,
     )?;
     let mut state = GenerationState::new();
-    for step in 0..MAX_DECODE_TOKENS {
+    for step in 0..max_tokens {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Ok(None);
         }
         if state.record(pick, eot_token) {
             break;
         }
-        if step + 1 >= MAX_DECODE_TOKENS {
+        if step + 1 >= max_tokens {
             break;
         }
         pick = decoder_step_with_past(
@@ -1685,6 +1701,8 @@ fn decode_with_fallback(
                     prompt,
                     eot_token,
                     suppress_mask,
+                    suppress_blank,
+                    max_tokens,
                     no_speech_token,
                     sot_index,
                     temperature,
@@ -1704,6 +1722,8 @@ fn decode_with_fallback(
                             prompt,
                             eot_token,
                             suppress_mask,
+                            suppress_blank,
+                            max_tokens,
                             no_speech_token,
                             sot_index,
                             temperature,
@@ -1719,6 +1739,8 @@ fn decode_with_fallback(
                     prompt,
                     eot_token,
                     suppress_mask,
+                    suppress_blank,
+                    max_tokens,
                     no_speech_token,
                     sot_index,
                     temperature,
@@ -1733,6 +1755,8 @@ fn decode_with_fallback(
                 prompt,
                 eot_token,
                 suppress_mask,
+                suppress_blank,
+                max_tokens,
                 no_speech_token,
                 sot_index,
                 temperature,
@@ -1977,7 +2001,7 @@ impl WhisperStt {
                 .with_context(|| {
                     format!("failed to load Parakeet preprocessor {}", pre_path.display())
                 })?;
-            let encoder = build_whisper_encoder_cpu_session(&enc_path, Some(optimal_cpu_threads()))
+            let encoder = crate::ort_env::build_cpu_session(&enc_path, Some(optimal_cpu_threads()))
                 .with_context(|| {
                     format!("failed to load Parakeet encoder {}", enc_path.display())
                 })?;
@@ -2425,26 +2449,44 @@ impl WhisperStt {
     pub fn warm_up(&mut self) {
         let arch = self.arch;
         let n_mels = self.config.num_mel_bins;
-        let num_heads = if arch == SttArch::Moonshine {
-            self.config
-                .decoder_num_key_value_heads
-                .max(self.config.decoder_attention_heads)
+        let (num_heads, head_dim) = if arch == SttArch::Moonshine {
+            let q_heads = self
+                .config
+                .decoder_attention_heads
                 .max(self.config.num_attention_heads)
-                .max(1)
+                .max(1);
+            let kv_heads = if self.config.decoder_num_key_value_heads > 0 {
+                self.config.decoder_num_key_value_heads
+            } else {
+                q_heads
+            };
+            let hd = if self.config.head_dim > 0 {
+                self.config.head_dim
+            } else {
+                (self.config.hidden_size.max(self.config.d_model) / q_heads).max(1)
+            };
+            (kv_heads, hd)
         } else {
-            self.config.decoder_attention_heads.max(1)
-        };
-        let head_dim = if arch == SttArch::Moonshine && self.config.head_dim > 0 {
-            self.config.head_dim
-        } else {
-            (self.config.hidden_size.max(self.config.d_model) / num_heads).max(1)
+            let nh = self.config.decoder_attention_heads.max(1);
+            let hd = (self.config.hidden_size.max(self.config.d_model) / nh).max(1);
+            (nh, hd)
         };
         let sot = self.sot_token;
         let eot = self.eot_token;
         let prefill_len =
             self.prompt_tokens.len() + 2 + if self.language_token.is_some() { 2 } else { 0 };
         let fixed_len = ONNX_DECODER_FIXED_LEN.max(self.prompt_tokens.len() + 16).next_power_of_two();
-        #[allow(irrefutable_let_patterns)]
+        if matches!(self.backend, WhisperBackend::ParakeetTdt { .. }) {
+            let started = std::time::Instant::now();
+            let silent: Vec<f32> = (0..8_000).map(|i| (i as f32 * 0.1).sin() * 0.02).collect();
+            if self.transcribe_cancellable(&silent, None).is_ok() {
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "warmed up Parakeet TDT ONNX sessions"
+                );
+            }
+            return;
+        }
         let WhisperBackend::Onnx {
             encoder,
             decoder,
@@ -2588,6 +2630,7 @@ impl WhisperStt {
                 &ids,
                 eot,
                 suppress_mask,
+                arch != SttArch::Moonshine,
                 None,
                 0,
                 0.0,
@@ -2683,7 +2726,7 @@ impl WhisperStt {
             let wav_len_tensor =
                 ort::value::Tensor::from_array(([1usize], vec![wav_len as i64]))
                     .map_err(|e| anyhow::anyhow!("failed to build Parakeet waveforms_lens: {e}"))?;
-            let pre_outputs = preprocessor
+            let mut pre_outputs = preprocessor
                 .run(ort::inputs![
                     "waveforms" => wav_tensor,
                     "waveforms_lens" => wav_len_tensor
@@ -2692,11 +2735,9 @@ impl WhisperStt {
             if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Ok(String::new());
             }
-            let (feat_shape, feat_slice) = pre_outputs
-                .get("features")
-                .ok_or_else(|| anyhow::anyhow!("Parakeet preprocessor missing `features` output"))?
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow::anyhow!("failed to extract Parakeet features: {e}"))?;
+            let feat_val = pre_outputs
+                .remove("features")
+                .ok_or_else(|| anyhow::anyhow!("Parakeet preprocessor missing `features` output"))?;
             let (_, feat_len_slice) = pre_outputs
                 .get("features_lens")
                 .ok_or_else(|| {
@@ -2704,19 +2745,15 @@ impl WhisperStt {
                 })?
                 .try_extract_tensor::<i64>()
                 .map_err(|e| anyhow::anyhow!("failed to extract Parakeet features_lens: {e}"))?;
-            let feat_dims: Vec<usize> = feat_shape.iter().map(|&d| d.max(0) as usize).collect();
-            let feat_vec = feat_slice.to_vec();
             let feat_len = feat_len_slice.first().copied().unwrap_or(0);
             drop(pre_outputs);
 
-            let feat_tensor = ort::value::Tensor::from_array((feat_dims, feat_vec))
-                .map_err(|e| anyhow::anyhow!("failed to build Parakeet audio_signal: {e}"))?;
             let len_tensor = ort::value::Tensor::from_array(([1usize], vec![feat_len]))
                 .map_err(|e| anyhow::anyhow!("failed to build Parakeet length: {e}"))?;
             let enc_started = std::time::Instant::now();
             let enc_outputs = encoder
                 .run(ort::inputs![
-                    "audio_signal" => feat_tensor,
+                    "audio_signal" => feat_val,
                     "length" => len_tensor
                 ])
                 .map_err(|e| anyhow::anyhow!("Parakeet ONNX encoder failed: {e}"))?;
@@ -2745,8 +2782,20 @@ impl WhisperStt {
                 .unwrap_or(0);
             let enc_len = (enc_len_slice.first().copied().unwrap_or(0).max(0) as usize)
                 .min(total_frames);
-            // Layout from encoder is [1, hidden, total_frames]; keep it contiguous.
-            let enc_vec = enc_slice.to_vec();
+            // Transpose [1, hidden, total_frames] -> [enc_len, hidden] once so every
+            // decode step borrows a contiguous slice via TensorRef with zero allocs.
+            let mut enc_by_frame = vec![0.0f32; enc_len.saturating_mul(hidden)];
+            for h in 0..hidden {
+                let src_base = h * total_frames;
+                for t in 0..enc_len {
+                    if let (Some(dst), Some(&val)) = (
+                        enc_by_frame.get_mut(t * hidden + h),
+                        enc_slice.get(src_base + t),
+                    ) {
+                        *dst = val;
+                    }
+                }
+            }
             drop(enc_outputs);
             let encoder_ms = enc_started.elapsed().as_millis();
 
@@ -2755,67 +2804,75 @@ impl WhisperStt {
             let state_shape = [*decoder_layers, 1usize, *decoder_hidden_size];
             let mut state_1 = vec![0.0f32; state_elems];
             let mut state_2 = vec![0.0f32; state_elems];
-            let mut frame_buf = vec![0.0f32; hidden];
             let mut tokens: Vec<usize> = Vec::new();
             let mut prev_token = *blank_idx;
-            let vocab_size = *blank_idx + 1;
+            let vocab_size = vocab.len().max(*blank_idx + 1);
             let mut pos = 0usize;
             let mut emitted = 0usize;
+            let target_len_i64 = [1i64];
+            let target_len_i32 = [1i32];
 
             while pos < enc_len {
                 if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return Ok(String::new());
                 }
-                for (h, dst) in frame_buf.iter_mut().enumerate() {
-                    *dst = enc_vec.get(h * total_frames + pos).copied().unwrap_or(0.0);
-                }
+                let frame_slice = enc_by_frame
+                    .get(pos * hidden..(pos + 1) * hidden)
+                    .unwrap_or(&[]);
                 let enc_frame_tensor =
-                    ort::value::Tensor::from_array(([1usize, hidden, 1usize], frame_buf.clone()))
+                    ort::value::TensorRef::from_array_view(([1usize, hidden, 1usize], frame_slice))
                         .map_err(|e| {
                             anyhow::anyhow!("failed to build Parakeet encoder_outputs: {e}")
                         })?;
+                let target_i64_buf = [prev_token as i64];
+                let target_i32_buf = [prev_token as i32];
                 let targets_val: SessionInputValue = if *targets_are_i64 {
                     SessionInputValue::from(
-                        ort::value::Tensor::from_array(([1usize, 1usize], vec![prev_token as i64]))
-                            .map_err(|e| anyhow::anyhow!("failed to build targets i64: {e}"))?,
+                        ort::value::TensorRef::from_array_view((
+                            [1usize, 1usize],
+                            target_i64_buf.as_slice(),
+                        ))
+                        .map_err(|e| anyhow::anyhow!("failed to build targets i64: {e}"))?,
                     )
                 } else {
                     SessionInputValue::from(
-                        ort::value::Tensor::from_array(([1usize, 1usize], vec![prev_token as i32]))
-                            .map_err(|e| anyhow::anyhow!("failed to build targets i32: {e}"))?,
+                        ort::value::TensorRef::from_array_view((
+                            [1usize, 1usize],
+                            target_i32_buf.as_slice(),
+                        ))
+                        .map_err(|e| anyhow::anyhow!("failed to build targets i32: {e}"))?,
                     )
                 };
                 let target_len_val: SessionInputValue = if *target_len_is_i64 {
                     SessionInputValue::from(
-                        ort::value::Tensor::from_array(([1usize], vec![1i64]))
-                            .map_err(|e| anyhow::anyhow!("failed to build target_length i64: {e}"))?,
+                        ort::value::TensorRef::from_array_view((
+                            [1usize],
+                            target_len_i64.as_slice(),
+                        ))
+                        .map_err(|e| anyhow::anyhow!("failed to build target_length i64: {e}"))?,
                     )
                 } else {
                     SessionInputValue::from(
-                        ort::value::Tensor::from_array(([1usize], vec![1i32]))
-                            .map_err(|e| anyhow::anyhow!("failed to build target_length i32: {e}"))?,
+                        ort::value::TensorRef::from_array_view((
+                            [1usize],
+                            target_len_i32.as_slice(),
+                        ))
+                        .map_err(|e| anyhow::anyhow!("failed to build target_length i32: {e}"))?,
                     )
                 };
-                let s1_tensor = ort::value::Tensor::from_array((state_shape, state_1.clone()))
-                    .map_err(|e| anyhow::anyhow!("failed to build input_states_1: {e}"))?;
-                let s2_tensor = ort::value::Tensor::from_array((state_shape, state_2.clone()))
-                    .map_err(|e| anyhow::anyhow!("failed to build input_states_2: {e}"))?;
+                let s1_tensor =
+                    ort::value::TensorRef::from_array_view((state_shape, state_1.as_slice()))
+                        .map_err(|e| anyhow::anyhow!("failed to build input_states_1: {e}"))?;
+                let s2_tensor =
+                    ort::value::TensorRef::from_array_view((state_shape, state_2.as_slice()))
+                        .map_err(|e| anyhow::anyhow!("failed to build input_states_2: {e}"))?;
 
-                let dec_inputs: Vec<(String, SessionInputValue)> = vec![
-                    (
-                        "encoder_outputs".to_owned(),
-                        SessionInputValue::from(enc_frame_tensor),
-                    ),
-                    ("targets".to_owned(), targets_val),
-                    ("target_length".to_owned(), target_len_val),
-                    (
-                        "input_states_1".to_owned(),
-                        SessionInputValue::from(s1_tensor),
-                    ),
-                    (
-                        "input_states_2".to_owned(),
-                        SessionInputValue::from(s2_tensor),
-                    ),
+                let dec_inputs = ort::inputs![
+                    "encoder_outputs" => enc_frame_tensor,
+                    "targets" => targets_val,
+                    "target_length" => target_len_val,
+                    "input_states_1" => s1_tensor,
+                    "input_states_2" => s2_tensor
                 ];
                 let dec_outputs = decoder_joint
                     .run(dec_inputs)
@@ -2831,12 +2888,14 @@ impl WhisperStt {
                 let best_token = token_logits
                     .iter()
                     .enumerate()
+                    .filter(|(_, v)| v.is_finite())
                     .max_by(|a, b| a.1.total_cmp(b.1))
                     .map(|(idx, _)| idx)
                     .unwrap_or(*blank_idx);
                 let step = dur_logits
                     .iter()
                     .enumerate()
+                    .filter(|(_, v)| v.is_finite())
                     .max_by(|a, b| a.1.total_cmp(b.1))
                     .map(|(idx, _)| idx)
                     .unwrap_or(0);
@@ -2955,16 +3014,20 @@ impl WhisperStt {
                         })?;
                     let encoder_ms = enc_started.elapsed().as_millis();
                     let dec_started = std::time::Instant::now();
-                    let num_heads = self
+                    let q_heads = self
                         .config
-                        .decoder_num_key_value_heads
-                        .max(self.config.decoder_attention_heads)
+                        .decoder_attention_heads
                         .max(self.config.num_attention_heads)
                         .max(1);
+                    let num_heads = if self.config.decoder_num_key_value_heads > 0 {
+                        self.config.decoder_num_key_value_heads
+                    } else {
+                        q_heads
+                    };
                     let head_dim = if self.config.head_dim > 0 {
                         self.config.head_dim
                     } else {
-                        (self.config.hidden_size.max(self.config.d_model) / num_heads).max(1)
+                        (self.config.hidden_size.max(self.config.d_model) / q_heads).max(1)
                     };
                     let prompt_i64 = [self.sot_token as i64];
                     let max_tokens =

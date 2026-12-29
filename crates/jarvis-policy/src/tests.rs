@@ -17,7 +17,7 @@ fn classifies_safe_reversible_and_risky_calls() {
     );
     assert_eq!(
         classify_tool_call("remember_fact", &empty, &settings).0,
-        ActionTier::Safe
+        ActionTier::Reversible
     );
     assert_eq!(
         classify_tool_call("recall_memories", &empty, &settings).0,
@@ -25,6 +25,10 @@ fn classifies_safe_reversible_and_risky_calls() {
     );
     assert_eq!(
         classify_tool_call("recognize_song", &empty, &settings).0,
+        ActionTier::Reversible
+    );
+    assert_eq!(
+        classify_tool_call("get_now_playing", &empty, &settings).0,
         ActionTier::Safe
     );
     assert_eq!(
@@ -63,14 +67,25 @@ fn classifies_safe_reversible_and_risky_calls() {
         extra_tier2_tools: vec!["launch_app".to_owned()],
         ..JarvisPolicySettings::default()
     };
+    // `auto_allow_tools` skips interactive confirmation via `is_auto_allowed`,
+    // without downgrading the inherent ActionTier (so EmergencyStop still blocks it).
+    assert!(is_auto_allowed("shell", &custom));
     assert_eq!(
         classify_tool_call("shell", &empty, &custom).0,
-        ActionTier::Safe
+        ActionTier::Risky
     );
     assert_eq!(
         classify_tool_call("launch_app", &empty, &custom).0,
         ActionTier::Risky
     );
+
+    let mut mailto = Map::new();
+    mailto.insert("target".to_owned(), json!("mailto:test@example.com"));
+    let allow_only_notepad = JarvisPolicySettings {
+        app_allowlist: vec!["notepad".to_owned()],
+        ..JarvisPolicySettings::default()
+    };
+    assert!(app_list_refusal("launch_app", &mailto, &allow_only_notepad).is_none());
 }
 
 #[test]
@@ -351,9 +366,10 @@ fn trims_tool_lists_and_prevents_workflow_multikey_smuggling() {
         ..JarvisPolicySettings::default()
     };
 
+    assert!(is_auto_allowed("focus_window", &settings));
     assert_eq!(
         classify_tool_call("focus_window", &Map::new(), &settings).0,
-        ActionTier::Safe
+        ActionTier::Reversible
     );
     assert_eq!(
         classify_tool_call("capture_screen", &Map::new(), &settings).0,

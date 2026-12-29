@@ -343,10 +343,26 @@ fn cap_title(title: &str, max_chars: usize) -> String {
 
 /// Returns a concise 1-line summary of the active window and open windows for Turn-1 LLM context.
 pub fn desktop_context_summary(max_windows: usize) -> String {
-    let fg = foreground_window_title();
+    desktop_context_summary_filtered(max_windows, &[])
+}
+
+/// Returns a concise 1-line summary of active and open windows, excluding any
+/// window titles matching `app_denylist` (case-insensitive substring match).
+pub fn desktop_context_summary_filtered(max_windows: usize, app_denylist: &[String]) -> String {
+    let is_denied = |title: &str| {
+        let lower = title.to_ascii_lowercase();
+        app_denylist.iter().any(|entry| {
+            let trimmed = entry.trim().to_ascii_lowercase();
+            !trimmed.is_empty() && lower.contains(&trimmed)
+        })
+    };
+    let fg = foreground_window_title().filter(|t| !is_denied(t));
     let windows = list_windows();
     let mut titles: Vec<String> = Vec::new();
     for w in &windows {
+        if is_denied(&w.title) {
+            continue;
+        }
         let t = cap_title(&w.title, 60);
         if !t.is_empty() && !titles.iter().any(|existing| existing == &t) {
             titles.push(t);
@@ -378,12 +394,262 @@ impl ActionActivityGuard {
     }
 }
 
+static INTERRUPT_KEYBIND_VKS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+static TAKEOVER_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static CURSOR_WATCH_SUPPRESSED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static FOCUS_WATCH_SUPPRESSED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static EXPECTED_FG_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static LAST_ACTION_ENDED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static LAST_AI_CURSOR: OnceLock<Mutex<Option<(i32, i32)>>> = OnceLock::new();
+static CLOUD_SCREENSHOT_GUARD: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables automatic post-action screenshot capture (used when
+/// `Very Safe` cloud-upload confirmation is active so tools never silently upload screenshots).
+pub fn set_cloud_screenshot_guard(enabled: bool) {
+    CLOUD_SCREENSHOT_GUARD.store(enabled, Ordering::Release);
+}
+
+/// Returns true when automatic post-action screenshots are suppressed by cloud guard.
+pub fn cloud_screenshot_guard_enabled() -> bool {
+    CLOUD_SCREENSHOT_GUARD.load(Ordering::Acquire)
+}
+
+/// Sets the key or `+`-separated shortcut that pauses active desktop actions.
+pub fn set_interrupt_keybind(spec: &str) {
+    let trimmed = spec.trim();
+    let parsed = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        match parse_key_combo(trimmed) {
+            Ok(vks) => vks,
+            Err(err) => {
+                tracing::warn!(keybind = %trimmed, error = %err, "invalid interrupt_keybind; disabling shortcut");
+                Vec::new()
+            }
+        }
+    };
+    let cell = INTERRUPT_KEYBIND_VKS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = parsed;
+    }
+}
+
+/// Temporarily suppresses cursor-movement takeover detection during AI cursor moves.
+pub fn suppress_cursor_watch(ms: u64) {
+    let cell = CURSOR_WATCH_SUPPRESSED_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let until = Instant::now() + Duration::from_millis(ms.max(1));
+        *guard = Some(guard.map_or(until, |existing| existing.max(until)));
+    }
+}
+
+/// Temporarily suppresses focus-switch takeover detection during AI window focuses/launches.
+pub fn suppress_focus_watch(ms: u64) {
+    let cell = FOCUS_WATCH_SUPPRESSED_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let until = Instant::now() + Duration::from_millis(ms.max(1));
+        *guard = Some(guard.map_or(until, |existing| existing.max(until)));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_suppressed(cell: &OnceLock<Mutex<Option<Instant>>>) -> bool {
+    let Some(lock) = cell.get() else {
+        return false;
+    };
+    let Ok(mut guard) = lock.lock() else {
+        return false;
+    };
+    match *guard {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            *guard = None;
+            false
+        }
+        None => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_jarvis_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("j.a.r.v.i.s.") || lower.contains("jarvis")
+}
+
+#[cfg(target_os = "windows")]
+fn window_title_of_hwnd(hwnd: isize) -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return None;
+        }
+        let title = buf
+            .get(..copied as usize)
+            .map(String::from_utf16_lossy)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        (!title.is_empty()).then_some(title)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn window_title_at_point(px: i32, py: i32) -> Option<String> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let hwnd = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+    if hwnd == 0 {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root != 0 { root } else { hwnd };
+    if window_class_name(target).eq_ignore_ascii_case("jarvisaicursoroverlay")
+        || window_class_name(hwnd).eq_ignore_ascii_case("jarvisaicursoroverlay")
+    {
+        return None;
+    }
+    window_title_of_hwnd(target)
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_takeover_watcher_started() {
+    if TAKEOVER_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawn = std::thread::Builder::new()
+        .name("jarvis-takeover-watcher".to_owned())
+        .spawn(|| {
+            let mut anchor_cursor: Option<(i32, i32)> = None;
+            let mut was_session_active = false;
+            let mut was_focus_suppressed = false;
+            loop {
+                // Auto-disarm leaked watch sessions (e.g. fast commands or MCP calls) after 8s idle,
+                // but only when NOT paused so a pending pause state is never stranded.
+                if WATCH_SESSION_ACTIVE.load(Ordering::Acquire)
+                    && !is_paused()
+                    && WATCH_ACTION_DEPTH.load(Ordering::Acquire) == 0
+                    && let Some(cell) = LAST_ACTION_ENDED_AT.get()
+                    && let Ok(guard) = cell.lock()
+                    && guard.is_some_and(|t| t.elapsed() >= Duration::from_secs(8))
+                {
+                    WATCH_SESSION_ACTIVE.store(false, Ordering::Release);
+                }
+                let active = WATCH_SESSION_ACTIVE.load(Ordering::Acquire)
+                    && !is_paused()
+                    && !emergency_stop_requested();
+                if !active {
+                    was_session_active = false;
+                    was_focus_suppressed = false;
+                    anchor_cursor = None;
+                    EXPECTED_FG_HWND.store(0, Ordering::Release);
+                    if let Some(cell) = LAST_AI_CURSOR.get()
+                        && let Ok(mut guard) = cell.lock()
+                    {
+                        *guard = None;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                if !was_session_active {
+                    was_session_active = true;
+                    anchor_cursor = get_real_cursor();
+                    let fg = current_foreground_window();
+                    if fg != 0
+                        && window_title_of_hwnd(fg).is_none_or(|t| !is_jarvis_title(&t))
+                    {
+                        EXPECTED_FG_HWND.store(fg, Ordering::Release);
+                    }
+                }
+                // 1. Interrupt keybind check
+                if let Some(cell) = INTERRUPT_KEYBIND_VKS.get()
+                    && let Ok(vks) = cell.lock()
+                    && !vks.is_empty()
+                    && is_key_combo_down(&vks)
+                {
+                    drop(vks);
+                    request_pause("interrupt shortcut pressed");
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                // 2. Physical mouse takeover check (only in Shared mode; works even during drags!)
+                if crate::config::cursor_mode() == crate::config::CursorMode::Shared {
+                    if let Some(cell) = LAST_AI_CURSOR.get()
+                        && let Ok(mut guard) = cell.lock()
+                        && let Some(ai_pt) = guard.take()
+                    {
+                        anchor_cursor = Some(ai_pt);
+                    }
+                    if !is_suppressed(&CURSOR_WATCH_SUPPRESSED_UNTIL)
+                        && let Some((cx, cy)) = get_real_cursor()
+                    {
+                        if let Some((ax, ay)) = anchor_cursor {
+                            let dx = (cx - ax).abs();
+                            let dy = (cy - ay).abs();
+                            if dx.saturating_add(dy) > 90 {
+                                request_pause("you moved the mouse");
+                                continue;
+                            }
+                        } else {
+                            anchor_cursor = Some((cx, cy));
+                        }
+                    }
+                } else {
+                    anchor_cursor = None;
+                    if let Some(cell) = LAST_AI_CURSOR.get()
+                        && let Ok(mut guard) = cell.lock()
+                    {
+                        *guard = None;
+                    }
+                }
+                // 3. Alt+Tab / focus switch takeover check (only between actions, never mid-action)
+                if WATCH_ACTION_DEPTH.load(Ordering::Acquire) > 0
+                    || is_suppressed(&FOCUS_WATCH_SUPPRESSED_UNTIL)
+                {
+                    was_focus_suppressed = true;
+                } else {
+                    let expected = EXPECTED_FG_HWND.load(Ordering::Acquire);
+                    let current = current_foreground_window();
+                    if was_focus_suppressed || expected == 0 {
+                        // Refresh baseline after an AI-driven window switch/launch settles so
+                        // the next user Alt+Tab is detected cleanly without self-pausing.
+                        if current != 0
+                            && window_title_of_hwnd(current).is_none_or(|t| !is_jarvis_title(&t))
+                        {
+                            EXPECTED_FG_HWND.store(current, Ordering::Release);
+                        }
+                        was_focus_suppressed = false;
+                    } else if current != 0 && current != expected {
+                        let title = foreground_window_title().unwrap_or_default();
+                        if !is_jarvis_title(&title) {
+                            request_pause("you switched windows");
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+    if spawn.is_err() {
+        TAKEOVER_WATCHER_STARTED.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct ActionActivityGuard;
 
 #[cfg(target_os = "windows")]
 impl ActionActivityGuard {
     fn enter() -> Self {
+        ensure_takeover_watcher_started();
         WATCH_ACTION_DEPTH.fetch_add(1, Ordering::AcqRel);
         WATCH_SESSION_ACTIVE.store(true, Ordering::Release);
         Self
@@ -393,6 +659,9 @@ impl ActionActivityGuard {
 #[cfg(target_os = "windows")]
 impl Drop for ActionActivityGuard {
     fn drop(&mut self) {
+        if let Ok(mut guard) = LAST_ACTION_ENDED_AT.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some(Instant::now());
+        }
         WATCH_ACTION_DEPTH.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -422,7 +691,8 @@ fn summarize_tool_args(name: &str, args: &Value) -> String {
     if let Some(obj) = args.as_object() {
         for key in [
             "title_query", "query", "window", "control_type", "edge", "direction", "button",
-            "combo", "target", "url", "x", "y", "width", "height", "delta", "double_click",
+            "combo", "target", "url", "mark", "press_enter", "coord_space", "x", "y", "width",
+            "height", "delta", "double_click",
         ] {
             if let Some(value) = obj.get(key) {
                 let rendered = match value {
@@ -528,12 +798,68 @@ pub fn check_app_policy(target: &str, cfg: &crate::config::DesktopControlConfig)
     check_named_rules("Application", target, &cfg.app_allowlist, &cfg.app_denylist)
 }
 
+/// Checks only `app_denylist` (used as a pre-check before alias resolution so allowlist
+/// entries matching an executable name like `code.exe` or `steam` are not rejected early).
+pub fn check_app_denylist(target: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
+    check_named_rules("Application", target, &[], &cfg.app_denylist)
+}
+
+/// Checks a group of aliases (e.g. display name + executable target) for one app:
+/// - **denylist**: rejects if *any* alias matches a deny rule.
+/// - **allowlist**: passes if *at least one* alias matches an allow rule.
+pub fn check_app_policy_aliases(
+    aliases: &[&str],
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<()> {
+    let deny: Vec<&str> = cfg
+        .app_denylist
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    for alias in aliases {
+        if let Some(rule) = deny.iter().find(|r| policy_rule_matches(alias, r)) {
+            bail!("Application '{alias}' is blocked by the desktop safety deny list ('{rule}')");
+        }
+    }
+    let allow: Vec<&str> = cfg
+        .app_allowlist
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !allow.is_empty()
+        && !aliases
+            .iter()
+            .any(|alias| allow.iter().any(|r| policy_rule_matches(alias, r)))
+    {
+        let label = aliases.first().copied().unwrap_or("");
+        bail!("Application '{label}' is not on the desktop safety allow list");
+    }
+    Ok(())
+}
+
 fn url_host(url: &str) -> String {
-    let trimmed = url.trim();
-    let without_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+    let trimmed = url.trim().trim_matches('"').trim();
+    if let Some(rest) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("mailto:"))
+        .and_then(|_| trimmed.get(7..))
+    {
+        let addr = rest.split(['?', '#', '/', '\\']).next().unwrap_or("");
+        let host = addr.rsplit_once('@').map(|(_, h)| h).unwrap_or(addr);
+        return host.trim().trim_end_matches('.').to_ascii_lowercase();
+    }
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://")
+        && !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        rest
+    } else {
+        trimmed
+    };
     let authority = without_scheme
         .split(['/', '\\', '?', '#'])
         .next()
@@ -563,17 +889,84 @@ fn url_rule_matches(host: &str, rule: &str) -> bool {
     host == rule || host.ends_with(&format!(".{rule}"))
 }
 
-pub fn check_url_policy(url: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
-    let host = url_host(url);
-    let target = if host.is_empty() { url } else { &host };
-    if cfg.url_denylist.iter().any(|r| url_rule_matches(target, r)) {
-        bail!("URL host '{target}' is blocked by the desktop safety deny list");
+fn mailto_recipient_hosts(url: &str) -> Vec<String> {
+    let trimmed = url.trim().trim_matches('"').trim();
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("mailto:"))
+        .and_then(|_| trimmed.get(7..))
+    else {
+        return Vec::new();
+    };
+    let (addr_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let query_no_frag = query_part.split('#').next().unwrap_or(query_part);
+    let mut raw_lists = vec![addr_part.split('#').next().unwrap_or(addr_part)];
+    for pair in query_no_frag.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if matches!(key.as_str(), "to" | "cc" | "bcc") {
+                raw_lists.push(v);
+            }
+        }
     }
+    let mut hosts = Vec::new();
+    for list in raw_lists {
+        for addr in list.split([',', ';']) {
+            let cleaned = addr.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            if let Some((_, domain)) = cleaned.rsplit_once('@') {
+                let host = domain
+                    .split(['/', '\\', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if !host.is_empty() {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+pub fn check_url_policy(url: &str, cfg: &crate::config::DesktopControlConfig) -> Result<()> {
     let allow: Vec<&String> = cfg
         .url_allowlist
         .iter()
         .filter(|r| !r.trim().is_empty())
         .collect();
+    let trimmed = url.trim().trim_matches('"').trim();
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+    {
+        let hosts = mailto_recipient_hosts(trimmed);
+        for h in &hosts {
+            if cfg.url_denylist.iter().any(|r| url_rule_matches(h, r)) {
+                bail!("URL host '{h}' is blocked by the desktop safety deny list");
+            }
+        }
+        if !allow.is_empty() {
+            if hosts.is_empty() {
+                bail!("URL host '{trimmed}' is not on the desktop safety allow list");
+            }
+            for h in &hosts {
+                if !allow.iter().any(|r| url_rule_matches(h, r)) {
+                    bail!("URL host '{h}' is not on the desktop safety allow list");
+                }
+            }
+        }
+        return Ok(());
+    }
+    let host = url_host(url);
+    let target = if host.is_empty() { url } else { &host };
+    if cfg.url_denylist.iter().any(|r| url_rule_matches(target, r)) {
+        bail!("URL host '{target}' is blocked by the desktop safety deny list");
+    }
     if !allow.is_empty() && !allow.iter().any(|r| url_rule_matches(target, r)) {
         bail!("URL host '{target}' is not on the desktop safety allow list");
     }
@@ -804,7 +1197,8 @@ const AUTO_SCREENSHOT_JPEG_QUALITY: u8 = 70;
 const EXPLICIT_SCREENSHOT_JPEG_QUALITY: u8 = 75;
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(Vec<u8>, Instant)>>> = OnceLock::new();
+static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(ScreenRect, Vec<u8>, Instant)>>> =
+    OnceLock::new();
 static LAST_SCREENSHOT_GEOMETRY: OnceLock<Mutex<Option<ScreenshotGeometry>>> = OnceLock::new();
 
 /// Dimensions and screen region of the most recent screenshot sent to the model.
@@ -848,7 +1242,14 @@ fn update_screenshot_geometry(img_w: u32, img_h: u32, region: ScreenRect) {
     }
 }
 
-fn resolve_input_point(x: i32, y: i32) -> (i32, i32) {
+pub(crate) fn resolve_input_point_for_args(x: i32, y: i32, args: &Value) -> (i32, i32) {
+    let coord_space = args
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if coord_space.as_deref() == Some("screen") {
+        return (x, y);
+    }
     let cell = LAST_SCREENSHOT_GEOMETRY.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cell.lock()
         && let Some(geom) = *guard
@@ -902,7 +1303,7 @@ pub fn screens_differ(prev: &[u8], next: &[u8]) -> bool {
     false
 }
 
-/// Clears the cached post-action screenshot fingerprint (for example on conversation reset).
+/// Clears the cached post-action screenshot fingerprint and cached Set-of-Mark badges.
 pub fn reset_screenshot_cache() {
     let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
@@ -912,27 +1313,47 @@ pub fn reset_screenshot_cache() {
     if let Ok(mut guard) = geom_cell.lock() {
         *guard = None;
     }
-}
-
-fn update_screenshot_cache(fp: Vec<u8>) {
-    let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = cell.lock() {
-        *guard = Some((fp, Instant::now()));
+    if let Some(som_cell) = LAST_SOM_MARKS.get()
+        && let Ok(mut guard) = som_cell.lock()
+    {
+        guard.clear();
     }
 }
 
-fn check_and_update_screenshot_cache(fp: Vec<u8>) -> bool {
+fn update_screenshot_cache(region: ScreenRect, fp: Vec<u8>) {
     let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
-        if let Some((cached, ts)) = guard.as_ref()
+        *guard = Some((region, fp, Instant::now()));
+    }
+}
+
+fn check_and_update_screenshot_cache(region: ScreenRect, fp: Vec<u8>) -> bool {
+    let cell = LAST_SCREENSHOT_FINGERPRINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if let Some((cached_region, cached, ts)) = guard.as_ref()
+            && *cached_region == region
             && ts.elapsed() < SCREENSHOT_CACHE_TTL
             && !screens_differ(cached, &fp)
         {
             return false;
         }
-        *guard = Some((fp, Instant::now()));
+        *guard = Some((region, fp, Instant::now()));
     }
     true
+}
+
+pub(crate) fn check_point_policy(
+    x: i32,
+    y: i32,
+    cfg: &crate::config::DesktopControlConfig,
+) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    if let Some(target_title) = window_title_at_point(x, y) {
+        check_window_policy(&target_title, cfg)?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (x, y, cfg);
+    Ok(())
 }
 
 /// Returns true for UI-changing desktop tools that benefit from an automatic post-action screenshot.
@@ -948,6 +1369,8 @@ pub fn should_auto_screenshot_tool(name: &str) -> bool {
             | "launch_app"
             | "focus_window"
             | "click_element"
+            | "click_mark"
+            | "type_mark"
             | "set_text"
             | "select_menu_item"
             | "snap_window"
@@ -993,6 +1416,8 @@ pub fn should_crop_auto_screenshot_to_window(name: &str) -> bool {
     matches!(
         name,
         "click_element"
+            | "click_mark"
+            | "type_mark"
             | "set_text"
             | "select_menu_item"
             | "keyboard_type"
@@ -1171,7 +1596,10 @@ pub fn draw_click_marker(
 }
 
 fn is_som_chrome_or_wrapper(el: &crate::ui_automation::UiElement) -> bool {
-    if matches!(el.control_type.as_str(), "document" | "pane" | "window") {
+    if matches!(
+        el.control_type.as_str(),
+        "document" | "pane" | "window" | "menu" | "menu_bar"
+    ) {
         return true;
     }
     matches!(
@@ -1180,9 +1608,29 @@ fn is_som_chrome_or_wrapper(el: &crate::ui_automation::UiElement) -> bool {
     )
 }
 
+static LAST_SOM_MARKS: OnceLock<Mutex<Vec<(crate::ui_automation::UiElement, Instant)>>> =
+    OnceLock::new();
+const SOM_MARK_TTL: Duration = Duration::from_secs(45);
+
+/// Looks up a previously annotated Set-of-Mark element by 1-based mark index,
+/// returning `None` if it has expired or been cleared.
+pub fn get_som_mark(mark: usize) -> Option<crate::ui_automation::UiElement> {
+    if mark == 0 {
+        return None;
+    }
+    LAST_SOM_MARKS
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|list| {
+            list.get(mark - 1)
+                .filter(|(_, captured_at)| captured_at.elapsed() <= SOM_MARK_TTL)
+                .map(|(el, _)| el.clone())
+        })
+}
+
 /// Draws numbered Set-of-Mark (SoM) badges onto an RGB screenshot buffer for interactive
 /// UI Automation elements inside `region`, returning a compact legend mapping each badge
-/// number to its element label and absolute screen center coordinates.
+/// number to its element label and image-pixel center coordinates (matching the ruler).
 pub fn draw_som_overlay(
     rgb: &mut [u8],
     img_w: u32,
@@ -1200,6 +1648,8 @@ pub fn draw_som_overlay(
     }
 
     let mut legend = Vec::new();
+    let captured_at = Instant::now();
+    let mut cached_marks: Vec<(crate::ui_automation::UiElement, Instant)> = Vec::new();
     let mut mark_num = 0usize;
     for el in elements {
         if mark_num >= max_marks {
@@ -1217,9 +1667,13 @@ pub fn draw_som_overlay(
             continue;
         }
         mark_num += 1;
+        cached_marks.push((el.clone(), captured_at));
         // Anchor near the top-left corner so badges do not obscure button text.
         let px = ((i64::from(el.x - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
         let py = ((i64::from(el.y - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
+        // Print image-pixel coordinates matching the screenshot ruler to avoid double-scaling.
+        let icx = ((i64::from(cx - region.x) * i64::from(img_w)) / i64::from(region.width)) as i32;
+        let icy = ((i64::from(cy - region.y) * i64::from(img_h)) / i64::from(region.height)) as i32;
         let label = mark_num.to_string();
         draw_number_badge(
             rgb,
@@ -1239,13 +1693,17 @@ pub fn draw_som_overlay(
             cap_title(&el.name, 28)
         };
         if name.is_empty() {
-            legend.push(format!("[{mark_num}] {} ({cx},{cy})", el.control_type));
+            legend.push(format!("[{mark_num}] {} ({icx},{icy})", el.control_type));
         } else {
             legend.push(format!(
-                "[{mark_num}] {} \"{name}\" ({cx},{cy})",
+                "[{mark_num}] {} \"{name}\" ({icx},{icy})",
                 el.control_type
             ));
         }
+    }
+    let cell = LAST_SOM_MARKS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = cached_marks;
     }
     legend.join(" | ")
 }
@@ -1261,6 +1719,53 @@ enum AutoScreenshotResult {
         som_legend: String,
     },
     Unchanged,
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_monitor_rect() -> Option<ScreenRect> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon == 0 {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    if unsafe { GetMonitorInfoW(hmon, &raw mut info) } == 0 {
+        return None;
+    }
+    let r = info.rcMonitor;
+    let width = r.right.saturating_sub(r.left);
+    let height = r.bottom.saturating_sub(r.top);
+    (width > 0 && height > 0).then_some(ScreenRect {
+        x: r.left,
+        y: r.top,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn root_hwnd_at_point(x: i32, y: i32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hwnd == 0 {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root == 0 { hwnd } else { root };
+    (target != 0).then_some(target)
 }
 
 #[cfg(target_os = "windows")]
@@ -1287,7 +1792,13 @@ fn capture_screen_if_changed(
     }
     let screen_w = screen_w_i as u32;
     let screen_h = screen_h_i as u32;
-    let full_area = u64::from(screen_w) * u64::from(screen_h);
+    let fallback_rect = foreground_monitor_rect().unwrap_or(ScreenRect {
+        x: 0,
+        y: 0,
+        width: screen_w_i,
+        height: screen_h_i,
+    });
+    let full_area = u64::from(fallback_rect.width as u32) * u64::from(fallback_rect.height as u32);
     let region = match crop_rect {
         Some(r)
             if r.width >= 240
@@ -1297,12 +1808,7 @@ fn capture_screen_if_changed(
         {
             r
         }
-        _ => ScreenRect {
-            x: 0,
-            y: 0,
-            width: screen_w_i,
-            height: screen_h_i,
-        },
+        _ => fallback_rect,
     };
     let (target_w, target_h) = downscale_dimensions(region.width as u32, region.height as u32, max_width);
     let mut rgb = capture_rgb_rect_scaled(
@@ -1314,13 +1820,18 @@ fn capture_screen_if_changed(
         target_h as i32,
     )?;
     let fp = compute_screen_fingerprint(&rgb, target_w, target_h);
-    if !check_and_update_screenshot_cache(fp) {
+    if !check_and_update_screenshot_cache(region, fp) {
         return Ok(AutoScreenshotResult::Unchanged);
     }
     let som_legend = if annotate {
         let els = crate::ui_automation::foreground_interactive_elements(24);
         draw_som_overlay(&mut rgb, target_w, target_h, region, &els, 24)
     } else {
+        if let Some(som_cell) = LAST_SOM_MARKS.get()
+            && let Ok(mut guard) = som_cell.lock()
+        {
+            guard.clear();
+        }
         String::new()
     };
     draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
@@ -1561,17 +2072,22 @@ pub fn capture_screen_jpeg_annotated(
         target_h as i32,
     )?;
     let fp = compute_screen_fingerprint(&rgb, target_w, target_h);
-    update_screenshot_cache(fp);
     let region = ScreenRect {
         x: 0,
         y: 0,
         width: screen_w_i,
         height: screen_h_i,
     };
+    update_screenshot_cache(region, fp);
     let som_legend = if annotate {
         let els = crate::ui_automation::foreground_interactive_elements(24);
         draw_som_overlay(&mut rgb, target_w, target_h, region, &els, 24)
     } else {
+        if let Some(som_cell) = LAST_SOM_MARKS.get()
+            && let Ok(mut guard) = som_cell.lock()
+        {
+            guard.clear();
+        }
         String::new()
     };
     draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
@@ -1654,6 +2170,11 @@ pub fn capture_region_jpeg(
     draw_coordinate_ruler(&mut rgb, target_w, target_h, clamped);
     let (jpeg, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
     update_screenshot_geometry(img_w, img_h, clamped);
+    if let Some(som_cell) = LAST_SOM_MARKS.get()
+        && let Ok(mut guard) = som_cell.lock()
+    {
+        guard.clear();
+    }
     Ok((jpeg, img_w, img_h, clamped))
 }
 
@@ -1679,8 +2200,8 @@ mod ai_cursor {
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, LWA_ALPHA, LWA_COLORKEY, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LWA_ALPHA, LWA_COLORKEY,
+        MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
         WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
@@ -1719,14 +2240,29 @@ mod ai_cursor {
         })
     }
 
+    static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    const WM_WAKE_OVERLAY: u32 = 0x8000 + 1;
+
     pub fn show_at(x: i32, y: i32) {
         set_pos(x, y);
         let _ = overlay_sender().send(OverlayCmd::ShowAt(x, y));
+        let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_WAKE_OVERLAY, 0, 0);
+            }
+        }
     }
 
     pub fn hide() {
         if let Some(tx) = OVERLAY_TX.get() {
             let _ = tx.send(OverlayCmd::Hide);
+            let hwnd = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+            if hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_WAKE_OVERLAY, 0, 0);
+                }
+            }
         }
     }
 
@@ -1818,6 +2354,7 @@ mod ai_cursor {
             if hwnd == 0 {
                 return;
             }
+            OVERLAY_HWND.store(hwnd, std::sync::atomic::Ordering::Release);
             let _ = SetLayeredWindowAttributes(
                 hwnd,
                 0x0000_0000 as COLORREF,
@@ -1829,55 +2366,75 @@ mod ai_cursor {
             let mut visible = false;
             let mut hide_at: Option<std::time::Instant> = None;
             loop {
-                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
-                }
-                let timeout = if visible {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(250)
-                };
-                match rx.recv_timeout(timeout) {
-                    Ok(mut cmd) => {
-                        // Coalesce consecutive ShowAt updates during fast strokes.
-                        while let Ok(next) = rx.try_recv() {
-                            cmd = next;
-                        }
-                        match cmd {
-                            OverlayCmd::ShowAt(x, y) => {
-                                let left = x - OVERLAY_SIZE / 2;
-                                let top = y - OVERLAY_SIZE / 2;
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    0,
-                                    left,
-                                    top,
-                                    0,
-                                    0,
-                                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-                                );
-                                visible = true;
-                                hide_at =
-                                    Some(std::time::Instant::now() + Duration::from_millis(AUTO_HIDE_MS));
-                            }
-                            OverlayCmd::Hide => {
+                let next_cmd = if visible {
+                    while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if hide_at.is_some_and(|t| std::time::Instant::now() >= t) {
                                 let _ = ShowWindow(hwnd, SW_HIDE);
                                 visible = false;
                                 hide_at = None;
                             }
+                            None
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    // Drain any command already queued before blocking on GetMessageW so the
+                    // very first show_at() call never hangs waiting for a second message.
+                    match rx.try_recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            if GetMessageW(&mut msg, 0, 0, 0) <= 0 {
+                                break;
+                            }
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
+                            match rx.try_recv() {
+                                Ok(cmd) => Some(cmd),
+                                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                            }
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if visible && hide_at.is_some_and(|t| std::time::Instant::now() >= t) {
+                };
+                if let Some(mut cmd) = next_cmd {
+                    // Coalesce consecutive ShowAt updates during fast strokes.
+                    while let Ok(next) = rx.try_recv() {
+                        cmd = next;
+                    }
+                    match cmd {
+                        OverlayCmd::ShowAt(x, y) => {
+                            let left = x - OVERLAY_SIZE / 2;
+                            let top = y - OVERLAY_SIZE / 2;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                0,
+                                left,
+                                top,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                            );
+                            visible = true;
+                            hide_at = Some(
+                                std::time::Instant::now() + Duration::from_millis(AUTO_HIDE_MS),
+                            );
+                        }
+                        OverlayCmd::Hide => {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                             visible = false;
                             hide_at = None;
                         }
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
+            OVERLAY_HWND.store(0, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1895,6 +2452,14 @@ fn set_real_cursor_in_bounds(x: i32, y: i32, bounds: Option<ScreenRect>) -> Resu
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
     };
+    suppress_cursor_watch(80);
+    let record_pos = |pos: (i32, i32)| {
+        if crate::config::cursor_mode() == crate::config::CursorMode::Shared
+            && let Ok(mut guard) = LAST_AI_CURSOR.get_or_init(|| Mutex::new(None)).lock()
+        {
+            *guard = Some(pos);
+        }
+    };
 
     if let Some(bounds) = bounds
         && bounds.width > 1
@@ -1902,9 +2467,17 @@ fn set_real_cursor_in_bounds(x: i32, y: i32, bounds: Option<ScreenRect>) -> Resu
     {
         let width_i64 = i64::from(bounds.width);
         let height_i64 = i64::from(bounds.height);
-        let nx = ((i64::from(x) - i64::from(bounds.x)) * 65_535 + width_i64 / 2)
+        let tx = x.clamp(
+            bounds.x,
+            bounds.x.saturating_add(bounds.width).saturating_sub(1),
+        );
+        let ty = y.clamp(
+            bounds.y,
+            bounds.y.saturating_add(bounds.height).saturating_sub(1),
+        );
+        let nx = ((i64::from(tx) - i64::from(bounds.x)) * 65_535 + width_i64 / 2)
             / (width_i64 - 1).max(1);
-        let ny = ((i64::from(y) - i64::from(bounds.y)) * 65_535 + height_i64 / 2)
+        let ny = ((i64::from(ty) - i64::from(bounds.y)) * 65_535 + height_i64 / 2)
             / (height_i64 - 1).max(1);
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -1921,6 +2494,9 @@ fn set_real_cursor_in_bounds(x: i32, y: i32, bounds: Option<ScreenRect>) -> Resu
         };
         let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         if sent == 1 {
+            // SendInput queues motion asynchronously; store the clamped target
+            // rather than reading a potentially stale GetCursorPos().
+            record_pos((tx, ty));
             return Ok(());
         }
     }
@@ -1930,6 +2506,7 @@ fn set_real_cursor_in_bounds(x: i32, y: i32, bounds: Option<ScreenRect>) -> Resu
     if ok == 0 {
         bail!("SetCursorPos({x}, {y}) failed");
     }
+    record_pos(get_real_cursor().unwrap_or((x, y)));
     Ok(())
 }
 
@@ -1963,6 +2540,12 @@ fn post_target_class_ignores_messages(class_lower: &str) -> bool {
         || class_lower.contains("applicationframewindow")
         || class_lower.contains("corewindow")
         || class_lower.contains("winuidesktop")
+        || class_lower.contains("desktopwindowxamlsource")
+        || class_lower.contains("hwndwrapper")
+        || class_lower.contains("qt5qwindow")
+        || class_lower.contains("qt6qwindow")
+        || class_lower.contains("sunawtframe")
+        || class_lower.contains("sdl_app")
         || class_lower.contains("electron")
         || class_lower.contains("mozillawindowclass")
 }
@@ -2257,11 +2840,11 @@ pub(crate) fn execute_mouse_stroke_path(points: &[(i32, i32)], step_delay_ms: u6
         return Ok(());
     };
 
-    if separate {
-        ai_cursor::show_at(sx, sy);
-        if post_mouse_stroke_path(points, step_delay_ms)? {
-            return Ok(());
+    if separate && post_mouse_stroke_path(points, step_delay_ms)? {
+        if let Some(&(ex, ey)) = points.last() {
+            ai_cursor::show_at(ex, ey);
         }
+        return Ok(());
     }
 
     let bounds = virtual_screen_rect().ok();
@@ -2383,20 +2966,21 @@ pub fn mouse_click(
     }
 
     if separate && let Some((px, py)) = target {
-        ai_cursor::show_at(px, py);
         if !double_click
             && matches!(button_key.as_str(), "" | "left")
             && crate::ui_automation::click_at_point_cursor_free(px, py).unwrap_or(false)
         {
+            ai_cursor::show_at(px, py);
             return Ok(());
         }
         if post_mouse_click(px, py, &button_key, double_click) {
+            ai_cursor::show_at(px, py);
             return Ok(());
         }
     }
 
     let saved = if separate { get_real_cursor() } else { None };
-    let _restore_guard = CursorRestoreGuard(saved);
+    let mut restore_guard = CursorRestoreGuard(saved);
 
     if let Some((px, py)) = target {
         if separate {
@@ -2410,15 +2994,18 @@ pub fn mouse_click(
     let mut click_res = Ok(());
     for i in 0..clicks {
         if let Err(err) = wait_if_paused() {
+            restore_guard.0 = None;
             click_res = Err(err);
             break;
         }
         if let Err(err) = send_mouse_input(down_flag, 0) {
+            restore_guard.0 = None;
             click_res = Err(err);
             break;
         }
         thread::sleep(Duration::from_millis(4));
         if let Err(err) = send_mouse_input(up_flag, 0) {
+            restore_guard.0 = None;
             click_res = Err(err);
             break;
         }
@@ -2427,7 +3014,7 @@ pub fn mouse_click(
         }
     }
 
-    if saved.is_some() {
+    if restore_guard.0.is_some() {
         thread::sleep(Duration::from_millis(4));
     }
 
@@ -2479,7 +3066,7 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
     let target = match (x, y) {
         (Some(px), Some(py)) => Some((px, py)),
         (Some(_), None) | (None, Some(_)) => {
-            bail!("mouse_click requires both 'x' and 'y' when specifying coordinates.");
+            bail!("mouse_scroll requires both 'x' and 'y' when specifying coordinates.");
         }
         (None, None) if separate => ai_cursor::get_pos(),
         (None, None) => None,
@@ -2488,11 +3075,12 @@ pub fn mouse_scroll(delta: i32, x: Option<i32>, y: Option<i32>) -> Result<()> {
         bail!("No AI cursor position available; specify x and y in Separate cursor mode.");
     }
 
-    if separate && let Some((px, py)) = target {
+    if separate
+        && let Some((px, py)) = target
+        && post_mouse_wheel(px, py, delta)
+    {
         ai_cursor::show_at(px, py);
-        if post_mouse_wheel(px, py, delta) {
-            return Ok(());
-        }
+        return Ok(());
     }
 
     let saved = if separate { get_real_cursor() } else { None };
@@ -4318,7 +4906,7 @@ pub(crate) fn launch_app_with_policy(
     {
         if let Some(mapped) = crate::app_index::resolve_mapped_app(&cleaned) {
             if let Some(cfg) = policy_cfg {
-                check_app_policy(&mapped.name, cfg)?;
+                check_app_policy_aliases(&[trimmed, mapped.name.as_str(), mapped.target.as_str()], cfg)?;
             }
             tracing::info!(
                 requested = %trimmed,
@@ -4335,9 +4923,10 @@ pub(crate) fn launch_app_with_policy(
         if let Some(resolved) = resolve_windows_app(&cleaned) {
             if let Some(cfg) = policy_cfg {
                 let resolved_str = resolved.to_string_lossy();
-                check_app_policy(&resolved_str, cfg)?;
                 if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str()) {
-                    check_app_policy(stem, cfg)?;
+                    check_app_policy_aliases(&[trimmed, resolved_str.as_ref(), stem], cfg)?;
+                } else {
+                    check_app_policy_aliases(&[trimmed, resolved_str.as_ref()], cfg)?;
                 }
             }
             tracing::info!(
@@ -4350,8 +4939,7 @@ pub(crate) fn launch_app_with_policy(
         }
         if let Some(game) = find_steam_game(&cleaned) {
             if let Some(cfg) = policy_cfg {
-                check_app_policy(&game.name, cfg)?;
-                check_app_policy("steam", cfg)?;
+                check_app_policy_aliases(&[trimmed, game.name.as_str(), "steam"], cfg)?;
             }
             let url = format!("steam://rungameid/{}", game.appid);
             tracing::info!(
@@ -4394,7 +4982,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "max_width": {
                         "type": "integer",
-                        "description": "Optional maximum image width in pixels (default 1024). Coordinates for mouse tools still use full screen pixels."
+                        "description": "Optional maximum image width in pixels (default 1024). Mouse tools default to image pixels matching the ruler; pass coord_space='screen' for absolute screen pixels."
                     },
                     "x": { "type": "integer", "description": "Optional left edge of a capture region in screen pixels." },
                     "y": { "type": "integer", "description": "Optional top edge of a capture region in screen pixels." },
@@ -4407,24 +4995,26 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "mouse_move",
-            description: "Move the mouse cursor to absolute screen pixel coordinates (x, y).",
+            description: "Move the mouse cursor to (x, y). By default coordinates inside the last screenshot are auto-scaled to screen space; set coord_space='screen' for absolute screen pixels.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "x": { "type": "integer", "description": "Horizontal screen coordinate in pixels." },
-                    "y": { "type": "integer", "description": "Vertical screen coordinate in pixels." }
+                    "x": { "type": "integer", "description": "Horizontal coordinate in pixels (image pixels by default when matching the last screenshot)." },
+                    "y": { "type": "integer", "description": "Vertical coordinate in pixels." },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto'). Use 'screen' for absolute coordinates returned by list_elements/find_element." }
                 },
                 "required": ["x", "y"]
             }),
         },
         ToolSpec {
             name: "mouse_click",
-            description: "Click a mouse button, optionally moving to screen coordinates (x, y) first.",
+            description: "Click a mouse button, optionally moving to (x, y) first. Set coord_space='screen' for absolute UIA coordinates.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "x": { "type": "integer", "description": "Optional horizontal screen coordinate in pixels." },
-                    "y": { "type": "integer", "description": "Optional vertical screen coordinate in pixels." },
+                    "x": { "type": "integer", "description": "Optional horizontal coordinate in pixels." },
+                    "y": { "type": "integer", "description": "Optional vertical coordinate in pixels." },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto')." },
                     "button": {
                         "type": "string",
                         "enum": ["left", "right", "middle"],
@@ -4444,10 +5034,11 @@ fn tool_specs() -> Vec<ToolSpec> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "x1": { "type": "integer", "description": "Start X coordinate in screen pixels." },
-                    "y1": { "type": "integer", "description": "Start Y coordinate in screen pixels." },
-                    "x2": { "type": "integer", "description": "End X coordinate in screen pixels." },
-                    "y2": { "type": "integer", "description": "End Y coordinate in screen pixels." }
+                    "x1": { "type": "integer", "description": "Start X coordinate in pixels." },
+                    "y1": { "type": "integer", "description": "Start Y coordinate in pixels." },
+                    "x2": { "type": "integer", "description": "End X coordinate in pixels." },
+                    "y2": { "type": "integer", "description": "End Y coordinate in pixels." },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto')." }
                 },
                 "required": ["x1", "y1", "x2", "y2"]
             }),
@@ -4460,7 +5051,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "delta": { "type": "integer", "description": "Scroll notches: positive = up, negative = down." },
                     "x": { "type": "integer", "description": "Optional X coordinate to move cursor to before scrolling." },
-                    "y": { "type": "integer", "description": "Optional Y coordinate to move cursor to before scrolling." }
+                    "y": { "type": "integer", "description": "Optional Y coordinate to move cursor to before scrolling." },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto')." }
                 },
                 "required": ["delta"]
             }),
@@ -4520,7 +5112,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "desktop_actions",
-            description: "Execute multiple desktop actions sequentially in a single tool call (much faster than separate calls). Each step object must have 'action' (mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_press, focus_window, launch_app, click_element, set_text, select_menu_item, resize_window, snap_window, maximize_window, minimize_window, move_window_to_monitor, draw_strokes, draw_shapes, wait) plus that action's fields ('wait' takes 'ms' clamped to 0..=3000).",
+            description: "Execute multiple desktop actions sequentially in a single tool call (much faster than separate calls). Each step object must have 'action' (mouse_move, mouse_click, mouse_drag, mouse_scroll, keyboard_type, keyboard_press, focus_window, launch_app, click_element, set_text, select_menu_item, click_mark, type_mark, resize_window, snap_window, maximize_window, minimize_window, move_window_to_monitor, draw_strokes, draw_shapes, wait) plus that action's fields ('wait' takes 'ms' clamped to 0..=3000).",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -4544,6 +5136,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                                         "click_element",
                                         "set_text",
                                         "select_menu_item",
+                                        "click_mark",
+                                        "type_mark",
                                         "resize_window",
                                         "snap_window",
                                         "maximize_window",
@@ -4850,6 +5444,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                             "height": { "type": "number" }
                         }
                     },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto'). Pass 'screen' for absolute screen pixels." },
                     "normalized": { "type": "boolean", "description": "Interpret coordinates in 0.0..=1.0 relative to canvas_rect." },
                     "smooth": { "type": "boolean", "description": "Apply Catmull-Rom spline smoothing (default true)." },
                     "step_px": { "type": "number", "description": "Interpolation spacing in pixels (1..=32, default 4)." },
@@ -4878,6 +5473,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                             "height": { "type": "number" }
                         }
                     },
+                    "coord_space": { "type": "string", "enum": ["auto", "image", "screen"], "description": "Coordinate space (default 'auto'). Pass 'screen' for absolute screen pixels." },
                     "normalized": { "type": "boolean", "description": "Interpret coordinates in 0.0..=1.0 relative to canvas_rect." },
                     "step_px": { "type": "number" },
                     "step_delay_ms": { "type": "integer" }
@@ -4897,7 +5493,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                     "background": { "description": "Hex color string ('#0B1220') or gradient object ({top, bottom} or {center, edge})." },
                     "layers": {
                         "type": "array",
-                        "description": "Ordered shapes (rect, circle, ellipse, line, polyline, polygon, star, arc, bezier) with fill, stroke, stroke_width, opacity.",
+                        "description": "Ordered shapes (rect, rounded_rect, circle, ellipse, line, polyline, polygon, star, arc, bezier) with fill, stroke, stroke_width, opacity.",
                         "items": { "type": "object" }
                     },
                     "filename": { "type": "string", "description": "Optional output filename." },
@@ -4948,6 +5544,40 @@ fn tool_specs() -> Vec<ToolSpec> {
                         "description": "Optional duration in seconds to listen to desktop audio (defaults to configured listen_seconds, clamped to 3..=15)."
                     }
                 }
+            }),
+        },
+        ToolSpec {
+            name: "click_mark",
+            description: "Click a numbered Set-of-Mark element from the most recent annotated screenshot by its 1-based mark number (immune to coordinate scaling drift).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mark": { "type": "integer", "minimum": 1, "description": "1-based mark badge number from the latest [Marks] legend." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
+                    "double_click": { "type": "boolean", "description": "Double-click the marked element (default false)." }
+                },
+                "required": ["mark"]
+            }),
+        },
+        ToolSpec {
+            name: "type_mark",
+            description: "Click a numbered Set-of-Mark input element from the latest annotated screenshot and type text into it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mark": { "type": "integer", "minimum": 1, "description": "1-based mark badge number from the latest [Marks] legend." },
+                    "text": { "type": "string", "description": "Text to type into the marked element." },
+                    "press_enter": { "type": "boolean", "description": "Press Enter after typing (default false)." }
+                },
+                "required": ["mark", "text"]
+            }),
+        },
+        ToolSpec {
+            name: "get_now_playing",
+            description: "Instantly check what song or media is currently playing or paused on Windows (offline SMTC query, zero audio recording or upload).",
+            parameters: json!({
+                "type": "object",
+                "properties": {}
             }),
         },
     ]
@@ -5030,7 +5660,7 @@ pub(crate) fn is_read_only_safe_tool(name: &str) -> bool {
             | "find_files"
             | "list_timers"
             | "get_clipboard"
-            | "recognize_song"
+            | "get_now_playing"
     )
 }
 
@@ -5067,11 +5697,6 @@ fn execute_tool_with_config_inner(
     }
     let _cancel_guard = CallCancelGuard::enter(expected_generation);
     let read_only = is_read_only_safe_tool(name);
-    let _activity_guard = if read_only {
-        None
-    } else {
-        Some(ActionActivityGuard::enter())
-    };
     if !read_only {
         wait_if_paused()?;
     }
@@ -5085,13 +5710,42 @@ fn execute_tool_with_config_inner(
         bail!("Desktop control is disabled in Settings.");
     }
     crate::config::set_cursor_mode(cfg.cursor_mode);
+    set_interrupt_keybind(&cfg.interrupt_keybind);
+    let _activity_guard = if read_only {
+        None
+    } else {
+        Some(ActionActivityGuard::enter())
+    };
+    if matches!(name, "launch_app" | "arrange_workspace") {
+        suppress_focus_watch(3000);
+    } else if matches!(
+        name,
+        "focus_window"
+            | "snap_window"
+            | "maximize_window"
+            | "minimize_window"
+            | "close_window"
+            | "resize_window"
+            | "move_window_to_monitor"
+            | "hide_other_windows"
+            | "mouse_click"
+            | "click_mark"
+            | "type_mark"
+            | "click_element"
+            | "set_text"
+            | "select_menu_item"
+            | "keyboard_press"
+            | "render_picture"
+    ) {
+        suppress_focus_watch(1200);
+    }
     match name {
         "launch_app" => {
             let target = req_str(args, "target")?;
             if looks_like_url(target) {
                 check_url_policy(target, cfg)?;
             } else {
-                check_app_policy(target, cfg)?;
+                check_app_denylist(target, cfg)?;
             }
         }
         "focus_window" | "snap_window" | "maximize_window" | "minimize_window" | "close_window"
@@ -5100,6 +5754,12 @@ fn execute_tool_with_config_inner(
                 check_window_policy(query, cfg)?;
                 if let Some(matched) = find_window_matching(query) {
                     check_window_policy(&matched.title, cfg)?;
+                }
+            } else if name == "hide_other_windows" {
+                if let Some(fg_title) = foreground_window_title() {
+                    check_window_policy(&fg_title, cfg)?;
+                } else if cfg.app_allowlist.iter().any(|s| !s.trim().is_empty()) {
+                    bail!("No foreground window found while app_allowlist is active.");
                 }
             }
             if matches!(name, "close_window" | "hide_other_windows") {
@@ -5120,12 +5780,58 @@ fn execute_tool_with_config_inner(
                 }
             } else if let Some(fg_title) = foreground_window_title() {
                 check_window_policy(&fg_title, cfg)?;
+            } else if cfg.app_allowlist.iter().any(|s| !s.trim().is_empty()) {
+                bail!("No foreground window found while app_allowlist is active.");
+            }
+        }
+        "mouse_move" | "mouse_click" | "mouse_drag" | "mouse_scroll" | "keyboard_type"
+        | "draw_strokes" | "draw_shapes" | "undo_last_action" | "click_mark" | "type_mark" => {
+            if let Some(fg_title) = foreground_window_title() {
+                check_window_policy(&fg_title, cfg)?;
+            } else if cfg.app_allowlist.iter().any(|s| !s.trim().is_empty()) {
+                bail!("No foreground window found while app_allowlist is active.");
+            }
+            #[cfg(target_os = "windows")]
+            if matches!(
+                name,
+                "mouse_move" | "mouse_click" | "mouse_drag" | "mouse_scroll"
+            ) {
+                if name == "mouse_drag" {
+                    for (xk, yk) in [("x1", "y1"), ("x2", "y2")] {
+                        if let (Some(x), Some(y)) = (opt_i32(args, xk), opt_i32(args, yk)) {
+                            let (px, py) = resolve_input_point_for_args(x, y, args);
+                            if let Some(target_title) = window_title_at_point(px, py) {
+                                check_window_policy(&target_title, cfg)?;
+                            }
+                        }
+                    }
+                } else {
+                    let coords = match (opt_i32(args, "x"), opt_i32(args, "y")) {
+                        (Some(x), Some(y)) => Some(resolve_input_point_for_args(x, y, args)),
+                        _ if matches!(name, "mouse_click" | "mouse_scroll")
+                            && crate::config::cursor_mode() == crate::config::CursorMode::Separate =>
+                        {
+                            ai_cursor::get_pos()
+                        }
+                        _ => None,
+                    };
+                    if let Some((px, py)) = coords
+                        && let Some(target_title) = window_title_at_point(px, py)
+                    {
+                        check_window_policy(&target_title, cfg)?;
+                    }
+                }
             }
         }
         "system_power" => {
             risky_action_allowed("system_power", cfg)?;
         }
         "keyboard_press" => {
+            if let Some(fg_title) = foreground_window_title() {
+                check_window_policy(&fg_title, cfg)?;
+            } else if cfg.app_allowlist.iter().any(|s| !s.trim().is_empty()) {
+                bail!("No foreground window found while app_allowlist is active.");
+            }
             let combo = req_str(args, "combo")?;
             if is_destructive_key_combo(combo) {
                 risky_action_allowed(&format!("keyboard_press '{combo}'"), cfg)?;
@@ -5139,6 +5845,7 @@ fn execute_tool_with_config_inner(
     }
     if let Ok(out) = res.as_mut()
         && allow_auto_screenshot
+        && !cloud_screenshot_guard_enabled()
         && cfg.auto_screenshot_after_action
         && out.image_base64.is_none()
         && should_auto_screenshot_tool(name)
@@ -5158,7 +5865,7 @@ fn execute_tool_with_config_inner(
         std::thread::sleep(Duration::from_millis(settle_ms));
         if !emergency_stop_requested() && !action_call_cancelled() {
             let auto_max_w = if cfg.screenshot_max_width > 0 {
-                cfg.screenshot_max_width.max(AUTO_SCREENSHOT_MAX_WIDTH)
+                cfg.screenshot_max_width.min(AUTO_SCREENSHOT_MAX_WIDTH)
             } else {
                 AUTO_SCREENSHOT_MAX_WIDTH
             };
@@ -5169,20 +5876,28 @@ fn execute_tool_with_config_inner(
             };
             let click_marker = if name == "mouse_click" {
                 match (opt_i32(args, "x"), opt_i32(args, "y")) {
-                    (Some(x), Some(y)) => Some(resolve_input_point(x, y)),
+                    (Some(x), Some(y)) => Some(resolve_input_point_for_args(x, y, args)),
                     _ => None,
                 }
+            } else if matches!(name, "click_mark" | "type_mark") {
+                opt_i32(args, "mark")
+                    .filter(|&m| m > 0)
+                    .and_then(|m| get_som_mark(m as usize))
+                    .map(|el| el.center())
             } else if name == "desktop_actions" {
                 args.get("steps")
                     .and_then(Value::as_array)
                     .and_then(|steps| {
-                        steps.iter().rev().find_map(|s| {
-                            (s.get("action").and_then(Value::as_str) == Some("mouse_click"))
-                                .then(|| match (opt_i32(s, "x"), opt_i32(s, "y")) {
-                                    (Some(x), Some(y)) => Some(resolve_input_point(x, y)),
-                                    _ => None,
-                                })
-                                .flatten()
+                        steps.iter().rev().find_map(|s| match s.get("action").and_then(Value::as_str) {
+                            Some("mouse_click") => match (opt_i32(s, "x"), opt_i32(s, "y")) {
+                                (Some(x), Some(y)) => Some(resolve_input_point_for_args(x, y, s)),
+                                _ => None,
+                            },
+                            Some("click_mark" | "type_mark") => opt_i32(s, "mark")
+                                .filter(|&m| m > 0)
+                                .and_then(|m| get_som_mark(m as usize))
+                                .map(|el| el.center()),
+                            _ => None,
                         })
                     })
             } else {
@@ -5233,7 +5948,7 @@ fn execute_tool_with_config_inner(
             }
         }
     }
-    let undoable = matches!(name, "keyboard_type" | "set_text");
+    let undoable = matches!(name, "keyboard_type" | "set_text" | "type_mark");
     match &res {
         Ok(out) => record_desktop_audit(name, args, &out.text, undoable),
         Err(err) => record_desktop_audit(name, args, &format!("error: {err:#}"), false),
@@ -5297,7 +6012,7 @@ fn execute_tool_inner(
             })
         }
         "mouse_move" => {
-            let (x, y) = resolve_input_point(req_i32(args, "x")?, req_i32(args, "y")?);
+            let (x, y) = resolve_input_point_for_args(req_i32(args, "x")?, req_i32(args, "y")?, args);
             mouse_move(x, y)?;
             Ok(ToolExecutionOutput {
                 text: format!("Moved mouse to ({x}, {y})."),
@@ -5308,7 +6023,7 @@ fn execute_tool_inner(
         "mouse_click" => {
             let (x, y) = match (opt_i32(args, "x"), opt_i32(args, "y")) {
                 (Some(px), Some(py)) => {
-                    let (sx, sy) = resolve_input_point(px, py);
+                    let (sx, sy) = resolve_input_point_for_args(px, py, args);
                     (Some(sx), Some(sy))
                 }
                 (px, py) => (px, py),
@@ -5338,8 +6053,10 @@ fn execute_tool_inner(
             })
         }
         "mouse_drag" => {
-            let (x1, y1) = resolve_input_point(req_i32(args, "x1")?, req_i32(args, "y1")?);
-            let (x2, y2) = resolve_input_point(req_i32(args, "x2")?, req_i32(args, "y2")?);
+            let (x1, y1) =
+                resolve_input_point_for_args(req_i32(args, "x1")?, req_i32(args, "y1")?, args);
+            let (x2, y2) =
+                resolve_input_point_for_args(req_i32(args, "x2")?, req_i32(args, "y2")?, args);
             mouse_drag(x1, y1, x2, y2)?;
             Ok(ToolExecutionOutput {
                 text: format!("Dragged mouse from ({x1}, {y1}) to ({x2}, {y2})."),
@@ -5351,7 +6068,7 @@ fn execute_tool_inner(
             let delta = req_i32(args, "delta")?;
             let (x, y) = match (opt_i32(args, "x"), opt_i32(args, "y")) {
                 (Some(px), Some(py)) => {
-                    let (sx, sy) = resolve_input_point(px, py);
+                    let (sx, sy) = resolve_input_point_for_args(px, py, args);
                     (Some(sx), Some(sy))
                 }
                 (px, py) => (px, py),
@@ -5449,9 +6166,10 @@ fn execute_tool_inner(
                     }
                     "mouse_move" | "mouse_click" | "mouse_drag" | "mouse_scroll"
                     | "keyboard_type" | "keyboard_press" | "focus_window" | "launch_app"
-                    | "click_element" | "set_text" | "select_menu_item" | "resize_window"
-                    | "snap_window" | "maximize_window" | "minimize_window"
-                    | "move_window_to_monitor" | "draw_strokes" | "draw_shapes" => {
+                    | "click_element" | "click_mark" | "type_mark" | "set_text"
+                    | "select_menu_item" | "resize_window" | "snap_window"
+                    | "maximize_window" | "minimize_window" | "move_window_to_monitor"
+                    | "draw_strokes" | "draw_shapes" => {
                         let current_gen = CALL_CANCEL_GENERATION.with(std::cell::Cell::get);
                         let out = execute_tool_with_config_inner(
                             action,
@@ -5547,12 +6265,12 @@ fn execute_tool_inner(
             })
         }
         "draw_strokes" => Ok(ToolExecutionOutput {
-            text: crate::creative::execute_draw_strokes(args)?,
+            text: crate::creative::execute_draw_strokes(args, cfg)?,
             image_base64: None,
             image_mime: None,
         }),
         "draw_shapes" => Ok(ToolExecutionOutput {
-            text: crate::creative::execute_draw_shapes(args)?,
+            text: crate::creative::execute_draw_shapes(args, cfg)?,
             image_base64: None,
             image_mime: None,
         }),
@@ -5655,7 +6373,9 @@ fn execute_tool_inner(
             else {
                 bail!("No recent desktop action to undo.");
             };
-            if !last.undoable || !matches!(last.tool.as_str(), "keyboard_type" | "set_text") {
+            if !last.undoable
+                || !matches!(last.tool.as_str(), "keyboard_type" | "set_text" | "type_mark")
+            {
                 bail!(
                     "The last desktop action ('{}') cannot be undone automatically.",
                     last.tool
@@ -5873,9 +6593,103 @@ fn execute_tool_inner(
         "recognize_song" => {
             let seconds = opt_i32(args, "seconds").map(|s| s.max(0) as u32);
             let text = crate::song_recognition::recognize_playing_song(seconds, cfg)?;
-            record_desktop_audit("recognize_song", args, "ok", false);
             Ok(ToolExecutionOutput {
                 text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "get_now_playing" => {
+            let text = crate::song_recognition::get_now_playing_summary();
+            Ok(ToolExecutionOutput {
+                text,
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "click_mark" => {
+            let mark = req_i32(args, "mark")?;
+            if mark <= 0 {
+                bail!("'mark' must be a positive 1-based badge number");
+            }
+            let el = get_som_mark(mark as usize)
+                .ok_or_else(|| anyhow!("No cached Set-of-Mark element #{mark}. Capture an annotated screenshot first."))?;
+            if !el.window_title.trim().is_empty() {
+                check_window_policy(&el.window_title, cfg)?;
+            }
+            let (cx, cy) = el.center();
+            #[cfg(target_os = "windows")]
+            if let Some(at_pt) = window_title_at_point(cx, cy) {
+                check_window_policy(&at_pt, cfg)?;
+            }
+            let button = args
+                .get("button")
+                .and_then(Value::as_str)
+                .unwrap_or("left");
+            let double_click = args
+                .get("double_click")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            mouse_click(Some(cx), Some(cy), button, double_click)?;
+            Ok(ToolExecutionOutput {
+                text: format!(
+                    "Clicked mark [{mark}] ({} \"{}\") at ({cx}, {cy}).",
+                    el.control_type,
+                    cap_title(&el.name, 40)
+                ),
+                image_base64: None,
+                image_mime: None,
+            })
+        }
+        "type_mark" => {
+            let mark = req_i32(args, "mark")?;
+            if mark <= 0 {
+                bail!("'mark' must be a positive 1-based badge number");
+            }
+            let text = req_str(args, "text")?;
+            let press_enter = args
+                .get("press_enter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let el = get_som_mark(mark as usize)
+                .ok_or_else(|| anyhow!("No cached Set-of-Mark element #{mark}. Capture an annotated screenshot first."))?;
+            if el.is_password {
+                bail!(
+                    "refusing to type into password/sensitive field '{}'",
+                    el.name
+                );
+            }
+            if !el.window_title.trim().is_empty() {
+                check_window_policy(&el.window_title, cfg)?;
+            }
+            let (cx, cy) = el.center();
+            #[cfg(target_os = "windows")]
+            if let Some(at_pt) = window_title_at_point(cx, cy) {
+                check_window_policy(&at_pt, cfg)?;
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = root_hwnd_at_point(cx, cy) {
+                focus_hwnd(hwnd);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            mouse_click(Some(cx), Some(cy), "left", false)?;
+            std::thread::sleep(Duration::from_millis(60));
+            if let Some(fg_title) = foreground_window_title() {
+                check_window_policy(&fg_title, cfg)?;
+            } else if cfg.app_allowlist.iter().any(|s| !s.trim().is_empty()) {
+                bail!("No foreground window found while app_allowlist is active.");
+            }
+            keyboard_type(text)?;
+            if press_enter {
+                keyboard_press("Enter")?;
+            }
+            Ok(ToolExecutionOutput {
+                text: format!(
+                    "Typed {} characters into mark [{mark}] ({} \"{}\").",
+                    text.chars().count(),
+                    el.control_type,
+                    cap_title(&el.name, 40)
+                ),
                 image_base64: None,
                 image_mime: None,
             })

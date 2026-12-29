@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,19 @@ struct AppIndexState {
 static APP_INDEX: OnceLock<RwLock<AppIndexState>> = OnceLock::new();
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static SCAN_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct ScanFlagGuard;
+
+impl Drop for ScanFlagGuard {
+    fn drop(&mut self) {
+        SCAN_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+fn scan_lock() -> &'static Mutex<()> {
+    SCAN_MUTEX.get_or_init(|| Mutex::new(()))
+}
 
 fn index_lock() -> &'static RwLock<AppIndexState> {
     APP_INDEX.get_or_init(|| RwLock::new(AppIndexState::default()))
@@ -346,9 +359,9 @@ fn scan_windows_start_apps() -> Vec<MappedApp> {
     parse_start_apps_json(&text)
 }
 
-/// Immediately scans all installed apps, updates the shared cache, and returns the mapped list.
-pub fn scan_installed_apps_now() -> Vec<MappedApp> {
+fn scan_installed_apps_unlocked() -> Vec<MappedApp> {
     SCAN_IN_PROGRESS.store(true, Ordering::Release);
+    let _flag_guard = ScanFlagGuard;
     let mut all = builtin_windows_apps();
     #[cfg(target_os = "windows")]
     {
@@ -362,20 +375,43 @@ pub fn scan_installed_apps_now() -> Vec<MappedApp> {
         guard.generation = guard.generation.saturating_add(1);
         guard.last_scanned = Some(Instant::now());
     }
-    SCAN_IN_PROGRESS.store(false, Ordering::Release);
     deduped
+}
+
+/// Immediately scans all installed apps, updates the shared cache, and returns the mapped list.
+pub fn scan_installed_apps_now() -> Vec<MappedApp> {
+    let _guard = scan_lock().lock().unwrap_or_else(|e| e.into_inner());
+    scan_installed_apps_unlocked()
+}
+
+fn ensure_populated_or_scan() -> Vec<MappedApp> {
+    let _guard = scan_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(guard) = index_lock().read()
+        && !guard.apps.is_empty()
+    {
+        return guard.apps.clone();
+    }
+    scan_installed_apps_unlocked()
+}
+
+/// Returns true while a background installed-apps scan is currently running.
+pub fn is_scanning() -> bool {
+    SCAN_IN_PROGRESS.load(Ordering::Acquire)
 }
 
 /// Triggers a non-blocking background rescan if one is not already running.
 pub fn trigger_rescan_async() {
-    if SCAN_IN_PROGRESS.load(Ordering::Acquire) {
+    if SCAN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name("jarvis-app-index-rescan".to_owned())
         .spawn(|| {
             let _ = scan_installed_apps_now();
         });
+    if spawn.is_err() {
+        SCAN_IN_PROGRESS.store(false, Ordering::Release);
+    }
 }
 
 /// Starts the single background watcher thread that keeps the installed-apps index fresh
@@ -384,10 +420,12 @@ pub fn ensure_watcher_started() {
     if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name("jarvis-app-index-watcher".to_owned())
         .spawn(|| {
-            let _ = scan_installed_apps_now();
+            if !SCAN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                let _ = scan_installed_apps_now();
+            }
             #[cfg(target_os = "windows")]
             let mut last_mtimes = start_menu_mtimes();
             let mut last_full_scan = Instant::now();
@@ -402,12 +440,15 @@ pub fn ensure_watcher_started() {
                         should_scan = true;
                     }
                 }
-                if should_scan && !SCAN_IN_PROGRESS.load(Ordering::Acquire) {
+                if should_scan && !SCAN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
                     let _ = scan_installed_apps_now();
                     last_full_scan = Instant::now();
                 }
             }
         });
+    if spawn.is_err() {
+        WATCHER_STARTED.store(false, Ordering::Release);
+    }
 }
 
 /// Fast generation counter so UI polling avoids cloning the full app list unnecessarily.
@@ -432,7 +473,8 @@ pub fn snapshot() -> AppIndexSnapshot {
     }
 }
 
-/// Resolves an app query against the auto-mapped index, scanning once if empty or stale on miss.
+/// Resolves an app query against the auto-mapped index. Once populated, misses
+/// trigger an asynchronous background refresh instead of blocking on PowerShell.
 pub fn resolve_mapped_app(query: &str) -> Option<MappedApp> {
     let (is_empty, stale) = match index_lock().read() {
         Ok(guard) => {
@@ -442,14 +484,17 @@ pub fn resolve_mapped_app(query: &str) -> Option<MappedApp> {
             let empty = guard.apps.is_empty();
             let stale = guard
                 .last_scanned
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
             (empty, stale)
         }
         Err(_) => (true, true),
     };
-    if is_empty || stale {
-        let refreshed = scan_installed_apps_now();
+    if is_empty {
+        let refreshed = ensure_populated_or_scan();
         return find_best_mapped_app(&refreshed, query);
+    }
+    if stale {
+        trigger_rescan_async();
     }
     None
 }

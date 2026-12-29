@@ -63,6 +63,7 @@ pub struct AudioPlayer {
     tx: mpsc::Sender<PlaybackCommand>,
     pending_plays: Arc<AtomicUsize>,
     play_generation: Arc<AtomicU64>,
+    state_lock: Arc<Mutex<()>>,
     pub is_speaking: Arc<AtomicBool>,
     device_sample_rate: Arc<AtomicU32>,
     join: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -320,6 +321,7 @@ struct EchoTapSource<S: Source<Item = f32>> {
     inner: S,
     tx: mpsc::SyncSender<EchoChunk>,
     volume_bits: Arc<AtomicU32>,
+    suppress_when: Option<Arc<AtomicBool>>,
     step: f64,
     phase: f64,
     acc: f32,
@@ -334,12 +336,14 @@ impl<S: Source<Item = f32>> EchoTapSource<S> {
         tx: mpsc::SyncSender<EchoChunk>,
         volume_bits: Arc<AtomicU32>,
         sink_rate: u32,
+        suppress_when: Option<Arc<AtomicBool>>,
     ) -> Self {
         let rate = sink_rate.max(1);
         Self {
             inner,
             tx,
             volume_bits,
+            suppress_when,
             step: rate as f64 / crate::audio::aec::AEC_SAMPLE_RATE as f64,
             phase: 0.0,
             acc: 0.0,
@@ -349,8 +353,18 @@ impl<S: Source<Item = f32>> EchoTapSource<S> {
         }
     }
 
+    fn is_suppressed(&self) -> bool {
+        self.suppress_when
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
     fn flush(&mut self) {
         if self.out_len == 0 {
+            return;
+        }
+        if self.is_suppressed() {
+            self.out_len = 0;
             return;
         }
         let block = EchoChunk {
@@ -395,12 +409,25 @@ impl<S: Source<Item = f32>> Iterator for EchoTapSource<S> {
                 return None;
             }
         };
+        if self.is_suppressed() {
+            self.out_len = 0;
+            self.acc = 0.0;
+            self.count = 0;
+            self.phase = 0.0;
+            return Some(sample);
+        }
         self.acc += sample;
         self.count += 1;
         self.phase += 1.0;
-        let avg = self.acc / self.count.max(1) as f32;
-        let vol = crate::audio::load_f32_atomic(&self.volume_bits);
+        let avg = if self.phase >= self.step {
+            self.acc / self.count.max(1) as f32
+        } else {
+            0.0
+        };
+        let mut vol_cached: Option<f32> = None;
         while self.phase >= self.step {
+            let vol = *vol_cached
+                .get_or_insert_with(|| crate::audio::load_f32_atomic(&self.volume_bits));
             let out_sample = if self.count > 0 {
                 let s = self.acc / self.count as f32;
                 self.acc = 0.0;
@@ -517,13 +544,19 @@ impl AudioPlayer {
         let (echo_tx, echo_rx) = mpsc::sync_channel::<EchoChunk>(128);
         let pending_plays = Arc::new(AtomicUsize::new(0));
         let play_generation = Arc::new(AtomicU64::new(0));
+        let state_lock = Arc::new(Mutex::new(()));
         let is_speaking = Arc::new(AtomicBool::new(false));
         let device_sample_rate = Arc::new(AtomicU32::new(0));
-        let initial_volume = initial_volume.clamp(0.0, 1.5);
+        let initial_volume = if initial_volume.is_finite() {
+            initial_volume.clamp(0.0, 1.5)
+        } else {
+            0.9
+        };
         let volume_bits = Arc::new(AtomicU32::new(initial_volume.to_bits()));
 
         let pending_plays_t = Arc::clone(&pending_plays);
         let play_generation_t = Arc::clone(&play_generation);
+        let state_lock_t = Arc::clone(&state_lock);
         let is_speaking_t = Arc::clone(&is_speaking);
         let output_level_t = Arc::clone(&output_level);
         let device_sample_rate_t = Arc::clone(&device_sample_rate);
@@ -578,11 +611,14 @@ impl AudioPlayer {
                         sink = None;
                         sink_sample_rate = 0;
                         device_sample_rate_t.store(0, Ordering::Release);
-                        if pending_plays_t.load(Ordering::Acquire) == 0 {
+                        active_until = None;
+                        envelope.clear();
+                        envelope_origin = None;
+                        store_f32_atomic(&output_level_t, 0.0);
+                        if let Ok(_g) = state_lock_t.lock()
+                            && pending_plays_t.load(Ordering::Acquire) == 0
+                        {
                             is_speaking_t.store(false, Ordering::Release);
-                            active_until = None;
-                            envelope.clear();
-                            store_f32_atomic(&output_level_t, 0.0);
                         }
                         next_open_attempt = Instant::now();
                         continue;
@@ -612,14 +648,25 @@ impl AudioPlayer {
                             envelope: prepared_envelope,
                             generation,
                         }) => {
-                            if generation == play_generation_t.load(Ordering::Acquire)
+                            let should_play = if let Ok(_g) = state_lock_t.lock() {
+                                if generation == play_generation_t.load(Ordering::Acquire)
+                                    && player.is_some()
+                                    && !samples.is_empty()
+                                {
+                                    is_speaking_t.store(true, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if should_play
                                 && let Some(player) = player.as_mut()
-                                && !samples.is_empty()
                             {
                                 let dur_secs = samples.len() as f32 / sample_rate.max(1) as f32;
                                 let rms = crate::audio::rms_level(&samples);
                                 store_f32_atomic(&output_level_t, (rms * 4.5).clamp(0.0, 1.0));
-                                is_speaking_t.store(true, Ordering::Release);
 
                                 let now = Instant::now();
                                 let frames = prepared_envelope;
@@ -650,6 +697,7 @@ impl AudioPlayer {
                                     echo_tx.clone(),
                                     Arc::clone(&volume_bits_t),
                                     sink_sample_rate,
+                                    None,
                                 );
                                 player.append(src);
                                 player.set_volume(volume);
@@ -662,9 +710,21 @@ impl AudioPlayer {
                             envelope: prepared_envelope,
                             generation,
                         }) => {
-                            if generation == play_generation_t.load(Ordering::Acquire)
+                            let should_play = if let Ok(_g) = state_lock_t.lock() {
+                                if generation == play_generation_t.load(Ordering::Acquire)
+                                    && player.is_some()
+                                    && !samples.is_empty()
+                                {
+                                    is_speaking_t.store(true, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if should_play
                                 && let Some(player) = player.as_mut()
-                                && !samples.is_empty()
                             {
                                 if !player.empty() {
                                     player.clear();
@@ -673,7 +733,6 @@ impl AudioPlayer {
                                 let dur_secs = samples.len() as f32 / sample_rate.max(1) as f32;
                                 let rms = crate::audio::rms_level(&samples);
                                 store_f32_atomic(&output_level_t, (rms * 4.5).clamp(0.0, 1.0));
-                                is_speaking_t.store(true, Ordering::Release);
 
                                 let now = Instant::now();
                                 envelope = prepared_envelope;
@@ -696,6 +755,7 @@ impl AudioPlayer {
                                     echo_tx.clone(),
                                     Arc::clone(&volume_bits_t),
                                     sink_sample_rate,
+                                    None,
                                 );
                                 player.append(src);
                                 player.set_volume(volume);
@@ -706,10 +766,12 @@ impl AudioPlayer {
                             samples,
                             sample_rate,
                         }) => {
-                            // Dedicated chime path: mix onto the output sink without clearing
-                            // active TTS or toggling `is_speaking` / `pending_plays`.
+                            // Dedicated chime path: pre-scale by TTS volume so it respects
+                            // volume/mute. Only tap into AEC when TTS is idle (otherwise two
+                            // EchoTapSources interleave sequentially in `echo_tx`).
                             if let Some(sink_ref) = sink.as_ref()
                                 && !samples.is_empty()
+                                && volume > 0.001
                             {
                                 let (out_samples, out_sr) = if sample_rate != sink_sample_rate {
                                     (
@@ -719,17 +781,26 @@ impl AudioPlayer {
                                 } else {
                                     (samples, sample_rate.max(1))
                                 };
-                                let sr = std::num::NonZeroU32::new(out_sr)
-                                    .unwrap_or(std::num::NonZeroU32::MIN);
-                                let vol = volume;
-                                let scaled: Vec<f32> = if (vol - 1.0).abs() > 0.01 {
-                                    out_samples.into_iter().map(|s| s * vol).collect()
+                                let scaled: Vec<f32> = if (volume - 1.0).abs() > 0.01 {
+                                    out_samples.into_iter().map(|s| s * volume).collect()
                                 } else {
                                     out_samples
                                 };
-                                sink_ref
-                                    .mixer()
-                                    .add(SamplesBuffer::new(NonZeroU16::MIN, sr, scaled));
+                                let sr = std::num::NonZeroU32::new(out_sr)
+                                    .unwrap_or(std::num::NonZeroU32::MIN);
+                                let buf = SamplesBuffer::new(NonZeroU16::MIN, sr, scaled);
+                                if !is_speaking_t.load(Ordering::Acquire) {
+                                    let unity_vol = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+                                    sink_ref.mixer().add(EchoTapSource::new(
+                                        buf,
+                                        echo_tx.clone(),
+                                        unity_vol,
+                                        sink_sample_rate,
+                                        Some(Arc::clone(&is_speaking_t)),
+                                    ));
+                                } else {
+                                    sink_ref.mixer().add(buf);
+                                }
                             }
                         }
                         Ok(PlaybackCommand::Stop) => {
@@ -743,16 +814,20 @@ impl AudioPlayer {
                             active_until = None;
                             envelope.clear();
                             envelope_origin = None;
-                            if pending_plays_t.load(Ordering::Acquire) == 0 {
+                            if let Ok(_g) = state_lock_t.lock()
+                                && pending_plays_t.load(Ordering::Acquire) == 0
+                            {
                                 is_speaking_t.store(false, Ordering::Release);
                             }
                             store_f32_atomic(&output_level_t, 0.0);
                         }
                         Ok(PlaybackCommand::SetVolume(v)) => {
-                            volume = v.clamp(0.0, 1.5);
-                            store_f32_atomic(&volume_bits_t, volume);
-                            if let Some(player) = player.as_ref() {
-                                player.set_volume(volume);
+                            if v.is_finite() {
+                                volume = v.clamp(0.0, 1.5);
+                                store_f32_atomic(&volume_bits_t, volume);
+                                if let Some(player) = player.as_ref() {
+                                    player.set_volume(volume);
+                                }
                             }
                         }
                         Ok(PlaybackCommand::ReopenDevice { preferred: new_pref }) => {
@@ -771,12 +846,14 @@ impl AudioPlayer {
                         device_sample_rate_t.store(0, Ordering::Release);
                         device_lost.store(false, Ordering::Release);
                         next_open_attempt = Instant::now();
-                        if pending_plays_t.load(Ordering::Acquire) == 0 {
+                        active_until = None;
+                        envelope.clear();
+                        envelope_origin = None;
+                        store_f32_atomic(&output_level_t, 0.0);
+                        if let Ok(_g) = state_lock_t.lock()
+                            && pending_plays_t.load(Ordering::Acquire) == 0
+                        {
                             is_speaking_t.store(false, Ordering::Release);
-                            active_until = None;
-                            envelope.clear();
-                            envelope_origin = None;
-                            store_f32_atomic(&output_level_t, 0.0);
                         }
                         continue;
                     }
@@ -793,7 +870,9 @@ impl AudioPlayer {
                                 player_ref.clear();
                                 player_ref.play();
                             }
-                            if pending_plays_t.load(Ordering::Acquire) == 0 {
+                            if let Ok(_g) = state_lock_t.lock()
+                                && pending_plays_t.load(Ordering::Acquire) == 0
+                            {
                                 is_speaking_t.store(false, Ordering::Release);
                                 active_until = None;
                                 envelope.clear();
@@ -812,7 +891,9 @@ impl AudioPlayer {
                             let prev = crate::audio::load_f32_atomic(&output_level_t);
                             store_f32_atomic(&output_level_t, prev * 0.35 + target * 0.65);
                         }
-                    } else if pending_plays_t.load(Ordering::Acquire) == 0 {
+                    } else if let Ok(_g) = state_lock_t.lock()
+                        && pending_plays_t.load(Ordering::Acquire) == 0
+                    {
                         is_speaking_t.store(false, Ordering::Release);
                         active_until = None;
                         envelope.clear();
@@ -828,6 +909,7 @@ impl AudioPlayer {
                 tx,
                 pending_plays,
                 play_generation,
+                state_lock,
                 is_speaking,
                 device_sample_rate,
                 join: Arc::new(Mutex::new(Some(handle))),
@@ -860,13 +942,13 @@ impl AudioPlayer {
     }
 
     fn send_with_pending(&self, command: PlaybackCommand, generation: u64) {
-        self.pending_plays.fetch_add(1, Ordering::AcqRel);
+        let Ok(_guard) = self.state_lock.lock() else {
+            return;
+        };
         if generation != self.play_generation.load(Ordering::Acquire) {
-            if self.pending_plays.fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.is_speaking.store(false, Ordering::Release);
-            }
             return;
         }
+        self.pending_plays.fetch_add(1, Ordering::AcqRel);
         self.is_speaking.store(true, Ordering::Release);
         if self.tx.send(command).is_err()
             && self.pending_plays.fetch_sub(1, Ordering::AcqRel) == 1
@@ -948,12 +1030,15 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
+        let _guard = self.state_lock.lock();
         self.play_generation.fetch_add(1, Ordering::AcqRel);
         self.is_speaking.store(false, Ordering::Release);
         let _ = self.tx.send(PlaybackCommand::Stop);
     }
 
     pub fn set_volume(&self, volume: f32) {
-        let _ = self.tx.send(PlaybackCommand::SetVolume(volume));
+        if volume.is_finite() {
+            let _ = self.tx.send(PlaybackCommand::SetVolume(volume.clamp(0.0, 1.5)));
+        }
     }
 }

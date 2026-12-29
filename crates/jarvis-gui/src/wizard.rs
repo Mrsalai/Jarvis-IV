@@ -393,7 +393,7 @@ fn view_welcome<'a>(
                         })
                         .size(12)
                     )
-                    .on_press(Message::FetchModels)
+                    .on_press_maybe((!llm.fetching_models).then_some(Message::FetchModels))
                     .padding([8, 12])
                     .style(ghost_button),
                 ]

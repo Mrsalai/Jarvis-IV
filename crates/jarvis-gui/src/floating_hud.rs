@@ -369,7 +369,9 @@ pub fn load_hud_placement(home: &PortableHome) -> HudPlacement {
     };
     let placement: HudPlacement = toml::from_str(&raw).unwrap_or_default();
     if let Some(pt) = placement.point()
-        && !is_point_on_any_monitor(pt.x, pt.y)
+        // Validate the visible orb center rather than the transparent top-left corner,
+        // because dragging near the left edge legitimately produces negative `pt.x`.
+        && !is_point_on_any_monitor(pt.x + 230.0, pt.y + 72.0)
     {
         return HudPlacement::default();
     }
@@ -379,10 +381,21 @@ pub fn load_hud_placement(home: &PortableHome) -> HudPlacement {
 #[cfg(target_os = "windows")]
 fn is_point_on_any_monitor(x: f32, y: f32) -> bool {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetDC, GetDeviceCaps, LOGPIXELSX, MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC,
+    };
+    let dc = unsafe { GetDC(0) };
+    let dpi = if dc != 0 {
+        let d = unsafe { GetDeviceCaps(dc, LOGPIXELSX as i32) };
+        unsafe { ReleaseDC(0, dc) };
+        d
+    } else {
+        96
+    };
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
     let pt = POINT {
-        x: x.round() as i32,
-        y: y.round() as i32,
+        x: (x * scale).round() as i32,
+        y: (y * scale).round() as i32,
     };
     // SAFETY: `MonitorFromPoint` is a read-only Win32 query accepting any `POINT`.
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) };

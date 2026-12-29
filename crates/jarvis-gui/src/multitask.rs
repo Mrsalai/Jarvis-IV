@@ -219,11 +219,7 @@ impl BackgroundTaskManager {
         let tasks = Arc::clone(&self.tasks);
         let evt_tx = self.evt_tx.clone();
         let provider = self.provider.get();
-        let desktop_cfg = self
-            .desktop_cfg
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let desktop_cfg_lock = Arc::clone(&self.desktop_cfg);
         let stop = self.emergency_stop.clone();
         let pictures_dir = self.pictures_dir.clone();
 
@@ -249,9 +245,15 @@ impl BackgroundTaskManager {
                             }
                         }
                         "desktop_workflow" => {
-                            let mut effective_cfg = desktop_cfg.clone();
-                            effective_cfg.allow_risky_actions = true;
-                            if stop.is_active() {
+                            let current_cfg = || {
+                                let mut c = desktop_cfg_lock
+                                    .read()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
+                                c.allow_risky_actions = true;
+                                c
+                            };
+                            let res = if stop.is_active() {
                                 Err("Emergency stop is active.".to_owned())
                             } else if let Some(steps) = payload.get("steps").and_then(Value::as_array)
                             {
@@ -264,6 +266,11 @@ impl BackgroundTaskManager {
                                     }
                                     if cancel.load(Ordering::Acquire) {
                                         outcome = Err("Cancelled.".to_owned());
+                                        break;
+                                    }
+                                    let effective_cfg = current_cfg();
+                                    if !effective_cfg.enabled {
+                                        outcome = Err("Desktop control is disabled in Settings.".to_owned());
                                         break;
                                     }
                                     let args = json!({ "steps": [step] });
@@ -283,6 +290,7 @@ impl BackgroundTaskManager {
                             } else if payload.get("steps").is_some() {
                                 Err("desktop_workflow 'steps' must be an array".to_owned())
                             } else if payload.get("slots").is_some() {
+                                let effective_cfg = current_cfg();
                                 if cancel.load(Ordering::Acquire) {
                                     Err("Cancelled.".to_owned())
                                 } else {
@@ -295,6 +303,7 @@ impl BackgroundTaskManager {
                                     .map_err(|e| format!("{e:#}"))
                                 }
                             } else if payload.get("shapes").is_some() {
+                                let effective_cfg = current_cfg();
                                 if cancel.load(Ordering::Acquire) {
                                     Err("Cancelled.".to_owned())
                                 } else {
@@ -307,6 +316,7 @@ impl BackgroundTaskManager {
                                     .map_err(|e| format!("{e:#}"))
                                 }
                             } else if payload.get("strokes").is_some() {
+                                let effective_cfg = current_cfg();
                                 if cancel.load(Ordering::Acquire) {
                                     Err("Cancelled.".to_owned())
                                 } else {
@@ -320,7 +330,9 @@ impl BackgroundTaskManager {
                                 }
                             } else {
                                 Err("desktop_workflow payload must include steps, slots, shapes, or strokes".to_owned())
-                            }
+                            };
+                            desktop_control::end_action_watch_session();
+                            res
                         }
                         "llm_subtask" => run_llm_subtask(&payload, &provider, Some(&cancel)),
                         _ => Err(format!("unsupported task kind '{normalized_kind}'")),
@@ -417,6 +429,12 @@ fn resolve_key(cfg: &LlmProviderConfig, expected_provider: &str, env_names: &[&s
             return Some(direct.to_owned());
         }
     }
+    if let Some(saved) = cfg.provider_api_keys.get(expected_provider) {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
     for name in env_names {
         if let Ok(val) = std::env::var(name) {
             let trimmed = val.trim();
@@ -426,6 +444,29 @@ fn resolve_key(cfg: &LlmProviderConfig, expected_provider: &str, env_names: &[&s
         }
     }
     None
+}
+
+async fn with_cancel<F, T>(cancel: Option<&AtomicBool>, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let Some(flag) = cancel else {
+        return fut.await;
+    };
+    if flag.load(Ordering::Acquire) {
+        return Err("Cancelled.".to_owned());
+    }
+    tokio::pin!(fut);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(50), &mut fut).await {
+            Ok(res) => return res,
+            Err(_) => {
+                if flag.load(Ordering::Acquire) {
+                    return Err("Cancelled.".to_owned());
+                }
+            }
+        }
+    }
 }
 
 fn save_decoded_image(
@@ -522,131 +563,180 @@ async fn generate_image_async(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let provider = cfg.normalized_provider();
+    if provider == "ollama" {
+        return Err(
+            "Image generation requires a cloud provider (OpenAI, Gemini, or OpenRouter); active provider is local Ollama. Switch to a cloud provider to generate images."
+                .to_owned(),
+        );
+    }
     let client = shared_http_client()?;
+    let has_saved = |p: &str| {
+        cfg.provider_api_keys
+            .get(p)
+            .is_some_and(|k| !k.trim().is_empty())
+    };
+    let candidates: [&str; 3] = match provider.as_str() {
+        "gemini" => ["gemini", "openai", "openrouter"],
+        "openrouter" => ["openrouter", "openai", "gemini"],
+        _ => ["openai", "gemini", "openrouter"],
+    };
 
-    if (provider == "openai" || provider == "auto")
-        && let Some(key) = resolve_key(cfg, "openai", &["OPENAI_API_KEY"])
-    {
-        let base = cfg.base_url.trim().trim_end_matches('/');
-        let endpoint = if !base.is_empty() && provider == "openai" {
-            format!("{base}/images/generations")
-        } else {
-            "https://api.openai.com/v1/images/generations".to_owned()
-        };
-        return generate_openai_image(
-            client,
-            OpenAiImageRequest {
-                endpoint: &endpoint,
-                api_key: &key,
-                prompt,
-                size,
-                pictures_dir,
-                raw_filename,
-                open_after,
-                cancel,
-            },
-        )
-        .await;
-    }
-
-    if (provider == "gemini" || provider == "auto")
-        && let Some(key) = resolve_key(cfg, "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-    {
-        let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent";
-        let body = json!({
-            "contents": [{ "parts": [{ "text": prompt }] }],
-            "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
-        });
-        let resp = client
-            .post(url)
-            .header("x-goog-api-key", &key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Gemini image request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(format!("Gemini image API error ({status}): {txt}"));
+    for candidate in candidates {
+        let eligible = provider == candidate
+            || provider == "auto"
+            || has_saved(candidate)
+            || !matches!(provider.as_str(), "openai" | "gemini" | "openrouter");
+        if !eligible {
+            continue;
         }
-        let json_val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Gemini image JSON parse failed: {e}"))?;
-        let parts = json_val
-            .pointer("/candidates/0/content/parts")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "Gemini response contained no image parts".to_owned())?;
-        for part in parts {
-            if let Some(inline) = part.get("inlineData")
-                && let Some(b64) = inline.get("data").and_then(Value::as_str)
-            {
-                let mime = inline
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png");
-                let ext = image_ext_from_mime(mime);
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("invalid base64 image from Gemini: {e}"))?;
-                let path = save_decoded_image(
-                    &bytes,
-                    pictures_dir,
-                    raw_filename,
-                    ext,
-                    open_after,
-                    cancel,
-                )?;
-                return Ok(format!("Generated image and saved to {}.", path.display()));
+        match candidate {
+            "openai" => {
+                let Some(key) = resolve_key(cfg, "openai", &["OPENAI_API_KEY"]) else {
+                    continue;
+                };
+                let base = cfg.base_url.trim().trim_end_matches('/');
+                let endpoint = if !base.is_empty() && provider == "openai" {
+                    format!("{base}/images/generations")
+                } else {
+                    "https://api.openai.com/v1/images/generations".to_owned()
+                };
+                return generate_openai_image(
+                    client,
+                    OpenAiImageRequest {
+                        endpoint: &endpoint,
+                        api_key: &key,
+                        prompt,
+                        size,
+                        pictures_dir,
+                        raw_filename,
+                        open_after,
+                        cancel,
+                    },
+                )
+                .await;
             }
+            "gemini" => {
+                let Some(key) =
+                    resolve_key(cfg, "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+                else {
+                    continue;
+                };
+                let url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent";
+                let body = json!({
+                    "contents": [{ "parts": [{ "text": prompt }] }],
+                    "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
+                });
+                let resp = with_cancel(cancel, async {
+                    client
+                        .post(url)
+                        .header("x-goog-api-key", &key)
+                        .json(&body)
+                        .send()
+                        .await
+                        .map_err(|e| format!("Gemini image request failed: {e}"))
+                })
+                .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let txt = with_cancel(cancel, async {
+                        Ok(resp.text().await.unwrap_or_default())
+                    })
+                    .await
+                    .unwrap_or_default();
+                    return Err(format!("Gemini image API error ({status}): {txt}"));
+                }
+                let json_val: Value = with_cancel(cancel, async {
+                    resp.json()
+                        .await
+                        .map_err(|e| format!("Gemini image JSON parse failed: {e}"))
+                })
+                .await?;
+                let parts = json_val
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "Gemini response contained no image parts".to_owned())?;
+                for part in parts {
+                    if let Some(inline) = part.get("inlineData")
+                        && let Some(b64) = inline.get("data").and_then(Value::as_str)
+                    {
+                        let mime = inline
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        let ext = image_ext_from_mime(mime);
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| format!("invalid base64 image from Gemini: {e}"))?;
+                        let path = save_decoded_image(
+                            &bytes,
+                            pictures_dir,
+                            raw_filename,
+                            ext,
+                            open_after,
+                            cancel,
+                        )?;
+                        return Ok(format!("Generated image and saved to {}.", path.display()));
+                    }
+                }
+                return Err("Gemini returned text only with no image data.".to_owned());
+            }
+            "openrouter" => {
+                let Some(key) = resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"]) else {
+                    continue;
+                };
+                let body = json!({
+                    "model": "google/gemini-2.5-flash-image-preview",
+                    "messages": [{ "role": "user", "content": prompt }],
+                    "modalities": ["image", "text"]
+                });
+                let resp = with_cancel(cancel, async {
+                    client
+                        .post("https://openrouter.ai/api/v1/chat/completions")
+                        .bearer_auth(&key)
+                        .json(&body)
+                        .send()
+                        .await
+                        .map_err(|e| format!("OpenRouter image request failed: {e}"))
+                })
+                .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let txt = with_cancel(cancel, async {
+                        Ok(resp.text().await.unwrap_or_default())
+                    })
+                    .await
+                    .unwrap_or_default();
+                    return Err(format!("OpenRouter image API error ({status}): {txt}"));
+                }
+                let json_val: Value = with_cancel(cancel, async {
+                    resp.json()
+                        .await
+                        .map_err(|e| format!("OpenRouter image JSON parse failed: {e}"))
+                })
+                .await?;
+                if let Some(data_url) = json_val
+                    .pointer("/choices/0/message/images/0/image_url/url")
+                    .and_then(Value::as_str)
+                    && let Some((header, b64)) = data_url.split_once(";base64,")
+                {
+                    let ext = image_ext_from_mime(header);
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("invalid base64 image from OpenRouter: {e}"))?;
+                    let path = save_decoded_image(
+                        &bytes,
+                        pictures_dir,
+                        raw_filename,
+                        ext,
+                        open_after,
+                        cancel,
+                    )?;
+                    return Ok(format!("Generated image and saved to {}.", path.display()));
+                }
+                return Err("OpenRouter response contained no image data.".to_owned());
+            }
+            _ => {}
         }
-        return Err("Gemini returned text only with no image data.".to_owned());
-    }
-
-    if (provider == "openrouter" || provider == "auto")
-        && let Some(key) = resolve_key(cfg, "openrouter", &["OPENROUTER_API_KEY"])
-    {
-        let body = json!({
-            "model": "google/gemini-2.5-flash-image-preview",
-            "messages": [{ "role": "user", "content": prompt }],
-            "modalities": ["image", "text"]
-        });
-        let resp = client
-            .post("https://openrouter.ai/api/v1/chat/completions")
-            .bearer_auth(&key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("OpenRouter image request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(format!("OpenRouter image API error ({status}): {txt}"));
-        }
-        let json_val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("OpenRouter image JSON parse failed: {e}"))?;
-        if let Some(data_url) = json_val
-            .pointer("/choices/0/message/images/0/image_url/url")
-            .and_then(Value::as_str)
-            && let Some((header, b64)) = data_url.split_once(";base64,")
-        {
-            let ext = image_ext_from_mime(header);
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| format!("invalid base64 image from OpenRouter: {e}"))?;
-            let path = save_decoded_image(
-                &bytes,
-                pictures_dir,
-                raw_filename,
-                ext,
-                open_after,
-                cancel,
-            )?;
-            return Ok(format!("Generated image and saved to {}.", path.display()));
-        }
-        return Err("OpenRouter response contained no image data.".to_owned());
     }
 
     Err(
@@ -703,16 +793,20 @@ async fn generate_openai_image(
         if !api_key.is_empty() {
             req = req.bearer_auth(api_key);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("image request failed: {e}"))?;
+        let resp = with_cancel(cancel, async {
+            req.send()
+                .await
+                .map_err(|e| format!("image request failed: {e}"))
+        })
+        .await?;
         let status = resp.status();
         if status.is_success() {
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("image response JSON error: {e}"))?;
+            let val: Value = with_cancel(cancel, async {
+                resp.json()
+                    .await
+                    .map_err(|e| format!("image response JSON error: {e}"))
+            })
+            .await?;
             if let Some(b64) = val.pointer("/data/0/b64_json").and_then(Value::as_str) {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
@@ -728,21 +822,27 @@ async fn generate_openai_image(
                 return Ok(format!("Generated image ({model}) and saved to {}.", path.display()));
             }
             if let Some(url) = val.pointer("/data/0/url").and_then(Value::as_str) {
-                let img_resp = client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("failed downloading generated image: {e}"))?;
+                let img_resp = with_cancel(cancel, async {
+                    client
+                        .get(url)
+                        .send()
+                        .await
+                        .map_err(|e| format!("failed downloading generated image: {e}"))
+                })
+                .await?;
                 if !img_resp.status().is_success() {
                     return Err(format!(
                         "failed downloading generated image: HTTP {}",
                         img_resp.status()
                     ));
                 }
-                let img_bytes = img_resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("failed reading image bytes: {e}"))?;
+                let img_bytes = with_cancel(cancel, async {
+                    img_resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("failed reading image bytes: {e}"))
+                })
+                .await?;
                 let path = save_decoded_image(
                     &img_bytes,
                     pictures_dir,
@@ -873,38 +973,171 @@ fn run_llm_subtask(
             } else {
                 raw_base.strip_suffix("/v1").unwrap_or(raw_base)
             };
-            let model = if cfg.model.trim().is_empty() {
-                "qwen3"
+            let raw_model = cfg.model.trim();
+            let stripped = raw_model.strip_prefix("ollama/").unwrap_or(raw_model);
+            let preset_default = crate::settings_io::provider_preset("ollama").default_model;
+            let model = if !stripped.is_empty() {
+                stripped
+            } else if !preset_default.is_empty() {
+                preset_default
             } else {
-                cfg.model.trim()
+                "llama3.2"
             };
-            let resp = client
-                .post(format!("{base}/api/chat"))
-                .json(&json!({
-                    "model": model,
-                    "stream": false,
-                    "messages": [
-                        { "role": "system", "content": system },
-                        { "role": "user", "content": prompt }
-                    ]
-                }))
-                .send()
-                .await
-                .map_err(|e| format!("Ollama subtask error: {e}"))?;
+            let resp = with_cancel(cancel, async {
+                client
+                    .post(format!("{base}/api/chat"))
+                    .json(&json!({
+                        "model": model,
+                        "stream": false,
+                        "messages": [
+                            { "role": "system", "content": system },
+                            { "role": "user", "content": prompt }
+                        ]
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Ollama subtask error: {e}"))
+            })
+            .await?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 return Err(format!("Ollama subtask HTTP {status}: {body}"));
             }
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("Ollama parse error: {e}"))?;
+            let val: Value = with_cancel(cancel, async {
+                resp.json()
+                    .await
+                    .map_err(|e| format!("Ollama parse error: {e}"))
+            })
+            .await?;
             return val
                 .pointer("/message/content")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_owned())
                 .ok_or_else(|| "Ollama subtask returned no content".to_owned());
+        }
+
+        if provider == "gemini" {
+            let key = resolve_key(cfg, "gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+                .ok_or_else(|| "Gemini API key not configured for background subtask.".to_owned())?;
+            let raw_model = cfg.model.trim();
+            let model = raw_model
+                .strip_prefix("gemini/")
+                .or_else(|| raw_model.strip_prefix("google/"))
+                .unwrap_or(raw_model);
+            let model = if model.is_empty() {
+                "gemini-2.5-flash"
+            } else {
+                model
+            };
+            let base_override = cfg.base_url.trim().trim_end_matches('/');
+            let url = if !base_override.is_empty() {
+                format!("{base_override}/models/{model}:generateContent")
+            } else {
+                format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                )
+            };
+            let resp = with_cancel(cancel, async {
+                client
+                    .post(&url)
+                    .header("x-goog-api-key", &key)
+                    .json(&json!({
+                        "systemInstruction": { "parts": [{ "text": system }] },
+                        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }]
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Gemini subtask request failed: {e}"))
+            })
+            .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("Gemini subtask HTTP {status}: {body}"));
+            }
+            let val: Value = with_cancel(cancel, async {
+                resp.json()
+                    .await
+                    .map_err(|e| format!("Gemini subtask JSON parse failed: {e}"))
+            })
+            .await?;
+            return val
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .and_then(|parts| {
+                    parts.iter().find_map(|p| {
+                        (p.get("thought").and_then(Value::as_bool) != Some(true))
+                            .then(|| p.get("text").and_then(Value::as_str))
+                            .flatten()
+                    })
+                })
+                .map(|s| s.trim().to_owned())
+                .ok_or_else(|| "Gemini subtask returned no text".to_owned());
+        }
+
+        if provider == "anthropic" {
+            let key = resolve_key(cfg, "anthropic", &["ANTHROPIC_API_KEY"]).ok_or_else(|| {
+                "Anthropic API key not configured for background subtask.".to_owned()
+            })?;
+            let raw_model = cfg.model.trim();
+            let model = raw_model.strip_prefix("anthropic/").unwrap_or(raw_model);
+            let model = if model.is_empty() {
+                "claude-sonnet-4-20250514"
+            } else {
+                model
+            };
+            let base_override = cfg.base_url.trim().trim_end_matches('/');
+            let url = if !base_override.is_empty() {
+                format!("{base_override}/messages")
+            } else {
+                "https://api.anthropic.com/v1/messages".to_owned()
+            };
+            let resp = with_cancel(cancel, async {
+                client
+                    .post(&url)
+                    .header("x-api-key", &key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&json!({
+                        "model": model,
+                        "max_tokens": 1024,
+                        "system": system,
+                        "messages": [{ "role": "user", "content": prompt }]
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Anthropic subtask request failed: {e}"))
+            })
+            .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(format!("Anthropic subtask HTTP {status}: {body}"));
+            }
+            let val: Value = with_cancel(cancel, async {
+                resp.json()
+                    .await
+                    .map_err(|e| format!("Anthropic subtask JSON parse failed: {e}"))
+            })
+            .await?;
+            let blocks = val.get("content").and_then(Value::as_array);
+            let text_block = blocks.and_then(|arr| {
+                arr.iter()
+                    .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|b| b.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+            let fallback_block = blocks.and_then(|arr| {
+                arr.iter()
+                    .find_map(|b| b.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+            return text_block
+                .or(fallback_block)
+                .map(str::to_owned)
+                .ok_or_else(|| "Anthropic subtask returned no text".to_owned());
         }
 
         let base_override = cfg.base_url.trim().trim_end_matches('/');
@@ -941,7 +1174,7 @@ fn run_llm_subtask(
                     if !base_override.is_empty() {
                         base_override
                     } else {
-                        "https://opencode.ai/zen/v1"
+                        "https://opencode.ai/inference/openai/v1"
                     }
                 ),
                 resolve_key(cfg, "opencode", &["OPENCODE_API_KEY"]),
@@ -952,7 +1185,7 @@ fn run_llm_subtask(
                     if !base_override.is_empty() {
                         base_override
                     } else {
-                        "https://opencode.ai/zen/go/v1"
+                        "https://opencode.ai/inference/go/openai/v1"
                     }
                 ),
                 resolve_key(cfg, "opencode-go", &["OPENCODE_API_KEY"]),
@@ -963,30 +1196,60 @@ fn run_llm_subtask(
                 ));
             }
         };
-        let model = cfg.model.trim();
+        let raw_model = cfg.model.trim();
+        let model = raw_model
+            .split_once('/')
+            .map(|(prefix, rest)| {
+                let is_own_prefix = prefix.eq_ignore_ascii_case(&provider)
+                    || (provider.starts_with("opencode")
+                        && (prefix.eq_ignore_ascii_case("opencode")
+                            || prefix.eq_ignore_ascii_case("opencode-go")
+                            || prefix.eq_ignore_ascii_case("opencode-free")));
+                if is_own_prefix {
+                    rest
+                } else {
+                    raw_model
+                }
+            })
+            .unwrap_or(raw_model);
+        let preset_default = crate::settings_io::provider_preset(&provider).default_model;
+        let default_model = if !preset_default.is_empty() {
+            preset_default
+        } else if provider == "openrouter" {
+            "openai/gpt-4o-mini"
+        } else {
+            "gpt-4o-mini"
+        };
         let mut req = client.post(&url).json(&json!({
-            "model": if model.is_empty() { "gpt-4o-mini" } else { model },
+            "model": if model.is_empty() { default_model } else { model },
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": prompt }
             ]
         }));
+        if provider == "opencode-go" {
+            req = req.header("x-opencode-session", format!("jarvis-subtask-{}", now_unix()));
+        }
         if let Some(k) = key_opt {
             req = req.bearer_auth(k);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("LLM subtask request failed: {e}"))?;
+        let resp = with_cancel(cancel, async {
+            req.send()
+                .await
+                .map_err(|e| format!("LLM subtask request failed: {e}"))
+        })
+        .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(format!("LLM subtask HTTP {status}: {body}"));
         }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("LLM subtask JSON parse failed: {e}"))?;
+        let val: Value = with_cancel(cancel, async {
+            resp.json()
+                .await
+                .map_err(|e| format!("LLM subtask JSON parse failed: {e}"))
+        })
+        .await?;
         val.pointer("/choices/0/message/content")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_owned())
@@ -1002,6 +1265,82 @@ pub fn register_multitask_tools(
     pictures_dir: PathBuf,
 ) -> usize {
     let mut registered = 0usize;
+
+    // 1. generate_image — spawn async directly on shared_http_rt to avoid
+    // calling `rt.block_on(...)` inside `spawn_blocking` (which panics in Tokio),
+    // and abort the HTTP task if the turn future is dropped/cancelled.
+    {
+        let prov = provider;
+        let dir = pictures_dir;
+        let stop_flag = manager.emergency_stop.clone();
+        let Ok(tool_name) = ToolName::new("generate_image") else {
+            return registered;
+        };
+        let description = "Generate a high-quality AI picture from a text prompt using the configured cloud AI provider (OpenAI, Gemini, OpenRouter, or custom endpoint), save it to pictures/, and open it. Falls back to recommending `render_picture` when offline.";
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string", "description": "Detailed visual prompt describing the image to generate." },
+                "size": { "type": "string", "description": "Image size such as '1024x1024', '1536x1024', or '1024x1536'." },
+                "filename": { "type": "string", "description": "Optional output filename." },
+                "open_after": { "type": "boolean", "description": "Open the image in the default viewer once saved (default true)." }
+            },
+            "required": ["prompt"]
+        });
+        let def = ToolDefinition::new(
+            tool_name.clone(),
+            description.to_owned(),
+            parameters.clone(),
+        );
+        let dynamic = DynamicTool::new_with_context(
+            tool_name,
+            description.to_owned(),
+            parameters,
+            move |_ctx: &mut ToolContext, args: Value| {
+                let prov = prov.clone();
+                let dir = dir.clone();
+                let stop_flag = stop_flag.clone();
+                Box::pin(async move {
+                    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+                    impl Drop for AbortOnDrop {
+                        fn drop(&mut self) {
+                            if let Some(h) = self.0.take() {
+                                h.abort();
+                            }
+                        }
+                    }
+                    let rt = shared_http_rt().map_err(ToolExecutionError::other)?;
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let stop_inner = stop_flag.0.clone();
+                    let handle = rt.spawn(async move {
+                        let cfg = prov.get();
+                        let res = generate_image_async(&args, &cfg, &dir, Some(&stop_inner)).await;
+                        let _ = tx.send(res);
+                    });
+                    let mut abort_guard = AbortOnDrop(Some(handle.abort_handle()));
+                    let out = rx
+                        .await
+                        .map_err(|_| ToolExecutionError::other("tool task cancelled"))?
+                        .map(ToolOutput::text)
+                        .map_err(ToolExecutionError::other);
+                    abort_guard.0 = None;
+                    out
+                }) as WasmBoxedFuture<'_, Result<ToolOutput, ToolExecutionError>>
+            },
+        );
+        if world
+            .spawn_tool(
+                def,
+                ErasedHandler::new(dynamic),
+                ToolOptions {
+                    footprint: Some(Touches::Writes(Scope::Anything)),
+                },
+            )
+            .is_some()
+        {
+            registered += 1;
+        }
+    }
 
     let mut spawn_fn = |name: &str,
                         description: &str,
@@ -1050,31 +1389,6 @@ pub fn register_multitask_tools(
             registered += 1;
         }
     };
-
-    // 1. generate_image
-    {
-        let prov = provider;
-        let dir = pictures_dir;
-        spawn_fn(
-            "generate_image",
-            "Generate a high-quality AI picture from a text prompt using the configured cloud AI provider (OpenAI, Gemini, OpenRouter, or custom endpoint), save it to pictures/, and open it. Falls back to recommending `render_picture` when offline.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "prompt": { "type": "string", "description": "Detailed visual prompt describing the image to generate." },
-                    "size": { "type": "string", "description": "Image size such as '1024x1024', '1536x1024', or '1024x1536'." },
-                    "filename": { "type": "string", "description": "Optional output filename." },
-                    "open_after": { "type": "boolean", "description": "Open the image in the default viewer once saved (default true)." }
-                },
-                "required": ["prompt"]
-            }),
-            Touches::Writes(Scope::Anything),
-            Arc::new(move |args| {
-                let cfg = prov.get();
-                generate_image_with_provider(&args, &cfg, &dir)
-            }),
-        );
-    }
 
     // 2. spawn_background_task
     {

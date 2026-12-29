@@ -201,17 +201,21 @@ mod windows_impl {
         IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
         TreeScope_Children, TreeScope_Descendants, UIA_AutomationIdPropertyId,
         UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-        UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+        UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+        UIA_DocumentControlTypeId,
         UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
         UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
         UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-        UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+        UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
+        UIA_SliderControlTypeId,
         UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId,
         UIA_ValuePatternId,
     };
     use windows::Win32::System::Variant::VARIANT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    };
     use windows::core::BSTR;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -318,10 +322,12 @@ mod windows_impl {
             UIA_NamePropertyId,
             UIA_AutomationIdPropertyId,
             UIA_ControlTypePropertyId,
+            UIA_ClassNamePropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_ProcessIdPropertyId,
         ] {
             if unsafe { cache.AddProperty(prop) }.is_err() {
                 return None;
@@ -478,6 +484,7 @@ mod windows_impl {
             UIA_ButtonControlTypeId,
             UIA_EditControlTypeId,
             UIA_MenuItemControlTypeId,
+            UIA_MenuControlTypeId,
             UIA_HyperlinkControlTypeId,
             UIA_TabItemControlTypeId,
             UIA_ListItemControlTypeId,
@@ -504,11 +511,20 @@ mod windows_impl {
         Some(combined)
     }
 
+    fn window_process_id(hwnd: isize) -> Option<u32> {
+        let mut pid: u32 = 0;
+        let tid = unsafe {
+            GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&raw mut pid))
+        };
+        (tid != 0 && pid != 0).then_some(pid)
+    }
+
     fn collect(
         session: &UiaSession,
         hwnd: Option<isize>,
         window_title: &str,
         max: usize,
+        filter_pid: Option<u32>,
     ) -> Result<Vec<Collected>> {
         let api = &session.api;
         let cache = create_cache_request(api);
@@ -557,6 +573,18 @@ mod windows_impl {
                     let Ok(child) = (unsafe { children.GetElement(i) }) else {
                         continue;
                     };
+                    if let Some(expected_pid) = filter_pid {
+                        let child_pid = unsafe {
+                            child
+                                .CachedProcessId()
+                                .or_else(|_| child.CurrentProcessId())
+                        }
+                        .ok()
+                        .and_then(|p| u32::try_from(p).ok());
+                        if child_pid != Some(expected_pid) {
+                            continue;
+                        }
+                    }
                     let ctrl_id = unsafe {
                         child
                             .CachedControlType()
@@ -564,7 +592,9 @@ mod windows_impl {
                     }
                     .map(|c| c.0)
                     .unwrap_or(0);
-                    let cls = bstr_to_string(unsafe { child.CurrentClassName() });
+                    let cls = bstr_to_string(unsafe {
+                        child.CachedClassName().or_else(|_| child.CurrentClassName())
+                    });
                     let is_popup_or_menu = ctrl_id == UIA_MenuControlTypeId.0
                         || ctrl_id == UIA_MenuBarControlTypeId.0
                         || cls == "#32768"
@@ -596,7 +626,7 @@ mod windows_impl {
         max: usize,
     ) -> Result<(isize, Vec<Collected>)> {
         let (hwnd, title) = resolve_window(window_query)?;
-        let collected = collect(session, Some(hwnd), &title, max)?;
+        let collected = collect(session, Some(hwnd), &title, max, None)?;
         Ok((hwnd, collected))
     }
 
@@ -642,7 +672,9 @@ mod windows_impl {
         let mut matches = filtered_infos(&batch, query, control_type, limit);
         if matches.is_empty() && window_query.is_none() {
             // Menus/popups can live under the desktop root rather than the focused window.
-            if let Ok(all) = collect(&session, None, "desktop", 2500) {
+            if let Some(pid) = window_process_id(hwnd)
+                && let Ok(all) = collect(&session, None, "desktop", 2500, Some(pid))
+            {
                 matches = filtered_infos(&all, query, control_type, limit);
             }
         }
@@ -756,7 +788,8 @@ mod windows_impl {
             return Ok((Some(hwnd), batch, idx));
         }
         if window_query.is_none()
-            && let Ok(all) = collect(session, None, "desktop", 2500)
+            && let Some(pid) = window_process_id(hwnd)
+            && let Ok(all) = collect(session, None, "desktop", 2500, Some(pid))
             && let Some(idx) = rank_ui_elements_by(&all, |c| &c.info, query, control_type)
                 .first()
                 .copied()
@@ -795,8 +828,32 @@ mod windows_impl {
         text: &str,
     ) -> Result<String> {
         let session = UiaSession::open()?;
-        let (hwnd, mut batch, idx) =
-            locate(&session, window_query, query, control_type.or(Some("edit")))?;
+        let (hwnd, mut batch, idx) = if control_type.is_some() {
+            locate(&session, window_query, query, control_type)?
+        } else {
+            // Collect once and prefer editable controls (edit/combobox/document) in memory
+            // so a "Search" button never steals focus from the "Search" input box.
+            let (hwnd, batch) = collect_for_window(&session, window_query, 1800)?;
+            let best_idx = ["edit", "combobox", "document"]
+                .into_iter()
+                .find_map(|ct| {
+                    rank_ui_elements_by(&batch, |c| &c.info, query, Some(ct))
+                        .first()
+                        .copied()
+                })
+                .or_else(|| {
+                    rank_ui_elements_by(&batch, |c| &c.info, query, None)
+                        .first()
+                        .copied()
+                });
+            if let Some(i) = best_idx {
+                (Some(hwnd), batch, i)
+            } else if window_query.is_none() {
+                locate(&session, None, query, None)?
+            } else {
+                bail!("no UI element matched '{query}'")
+            }
+        };
         let Some(target) = batch.get_mut(idx) else {
             bail!("no UI element matched '{query}'");
         };
@@ -847,7 +904,7 @@ mod windows_impl {
     pub fn select_menu_item(window_query: Option<&str>, query: &str) -> Result<String> {
         let session = UiaSession::open()?;
         // Single initial window scan covering both menu_item and menu controls.
-        let (_hwnd, mut batch) = collect_for_window(&session, window_query, 1800)?;
+        let (hwnd, mut batch) = collect_for_window(&session, window_query, 1800)?;
         let ranked = rank_ui_elements_by(&batch, |c| &c.info, query, None);
         if let Some(idx) = ranked.iter().copied().find(|&i| {
             batch
@@ -875,12 +932,16 @@ mod windows_impl {
             // Do not click the same menu a second time (which would collapse it).
             return Ok(menu_result);
         }
-        if window_query.is_none()
-            && let Ok((_, mut all, idx)) = locate(&session, None, query, Some("menu_item"))
-            && let Some(item) = all.get_mut(idx)
+        if let Some(pid) = window_process_id(hwnd)
+            && let Ok(mut popups) = collect(&session, None, "Desktop", 600, Some(pid))
         {
-            populate_patterns(&mut item.info);
-            return perform_click(&item.element, &item.info);
+            let popup_ranked = rank_ui_elements_by(&popups, |c| &c.info, query, Some("menu_item"));
+            if let Some(&pidx) = popup_ranked.first()
+                && let Some(item) = popups.get_mut(pidx)
+            {
+                populate_patterns(&mut item.info);
+                return perform_click(&item.element, &item.info);
+            }
         }
         bail!("no menu item matched '{query}'")
     }

@@ -64,6 +64,14 @@ fn settings_io_round_trip_writes_and_reads_jarvis_config() {
     assert_eq!(crate::settings_io::HudConfig::default().dismiss_keybind, "Escape");
     cfg.hud.dismiss_keybind = "F9".to_owned();
 
+    // Unconfigured wizard saves must keep `configured = false`.
+    cfg.configured = false;
+    let draft = save_gui_config(&home, &cfg);
+    assert!(draft.is_ok(), "draft save failed: {draft:?}");
+    assert!(!is_jarvis_configured(&home));
+    assert!(!load_gui_config(&home).configured);
+
+    cfg.configured = true;
     let saved = save_gui_config(&home, &cfg);
     assert!(saved.is_ok(), "save failed: {saved:?}");
     assert!(is_jarvis_configured(&home));
@@ -1053,12 +1061,14 @@ fn load_gui_config_recovers_from_bak_and_preserves_corrupt_file() {
 
     // Missing settings.toml should fall back to settings.toml.bak.
     let mut cfg = JarvisGuiConfig::default_for(&home);
+    cfg.configured = true;
     cfg.default_model = Some("openai/gpt-4o-mini".to_owned());
     assert!(save_gui_config(&home, &cfg).is_ok());
     let settings_path = home.settings();
     let backup_path = settings_path.with_file_name("settings.toml.bak");
     assert!(std::fs::rename(&settings_path, &backup_path).is_ok());
 
+    assert!(is_jarvis_configured(&home));
     let recovered = load_gui_config(&home);
     assert!(recovered.configured);
     assert_eq!(

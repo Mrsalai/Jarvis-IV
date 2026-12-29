@@ -217,6 +217,8 @@ impl EchoCanceller {
             let residual = *sample - predicted;
             if residual.is_finite() {
                 *sample = residual.clamp(-2.0, 2.0);
+            } else {
+                *sample = 0.0;
             }
             // Freeze adaptation while only subtracting the post-playback tail so a user
             // speaking over silence cannot corrupt the learned echo path.

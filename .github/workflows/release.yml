@@ -58,7 +58,6 @@ jobs:
           [jarvis_voice.stt]
           repo_id = "istupakov/parakeet-tdt-0.6b-v2-onnx"
           language = "en"
-          compute_device = "auto"
           low_latency = false
           custom_vocabulary = []
 
@@ -106,7 +105,7 @@ jobs:
 
           @"
           On first launch, the Setup Wizard automatically downloads local ONNX models
-          (openWakeWord, Silero VAD, INT8 quantized Whisper STT, and Piper/Kokoro TTS)
+          (openWakeWord, Silero VAD, Parakeet TDT 0.6B v2 STT, and Piper/Kokoro TTS)
           into this folder.
           "@ | Set-Content -Path "$stage\models\README.txt" -Encoding UTF8
 

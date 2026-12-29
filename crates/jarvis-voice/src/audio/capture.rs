@@ -53,9 +53,19 @@ impl BiquadLowPass {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        if !x.is_finite() {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            return 0.0;
+        }
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
+        if !y.is_finite() || !self.z1.is_finite() || !self.z2.is_finite() {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            return 0.0;
+        }
         y
     }
 }
@@ -81,6 +91,12 @@ impl DcBlocker {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        if !x.is_finite() {
+            self.prev_x = 0.0;
+            self.prev_y = 0.0;
+            self.initialized = false;
+            return 0.0;
+        }
         if !self.initialized {
             self.prev_x = x;
             self.prev_y = 0.0;
@@ -88,6 +104,12 @@ impl DcBlocker {
             return 0.0;
         }
         let y = self.r * (self.prev_y + x - self.prev_x);
+        if !y.is_finite() {
+            self.prev_x = 0.0;
+            self.prev_y = 0.0;
+            self.initialized = false;
+            return 0.0;
+        }
         self.prev_x = x;
         self.prev_y = y;
         y
@@ -306,7 +328,7 @@ impl AudioCapture {
                 &config,
                 channels,
                 in_rate,
-                |s| s,
+                |s| if s.is_finite() { s } else { 0.0 },
                 tx,
                 recycle_rx,
                 muted,

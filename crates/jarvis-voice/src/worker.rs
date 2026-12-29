@@ -23,7 +23,8 @@ use crate::tts::KokoroTts;
 use crate::vad::{UtteranceEvent, UtteranceRecorder, VAD_CHUNK_SAMPLES, VadDetector};
 use crate::wakeword::{
     CHUNK_SAMPLES, WakePhraseMatch, WakeWordDetector, is_interrupt_sleep_phrase_with_threshold,
-    is_sleep_phrase_with_threshold, is_standby_sleep_phrase_with_threshold, match_wake_phrase,
+    is_resume_phrase, is_sleep_phrase_with_threshold, is_standby_sleep_phrase_with_threshold,
+    match_wake_phrase,
 };
 
 /// Commands sent from Bevy ECS systems to the voice worker.
@@ -44,6 +45,9 @@ pub enum VoiceCommand {
     GoToStandby,
     /// Sensitivity threshold for goodbye / sleep phrase matching (`goodbye_threshold`).
     SetGoodbyeThreshold(f32),
+    /// Tells the voice worker whether desktop actions are currently paused so
+    /// saying "resume" / "carry on" hands-free emits [`VoiceEvent::Resume`].
+    SetPaused(bool),
     /// Tells the voice worker whether the HUD or an active turn is visible so
     /// natural goodbye/dismissal phrases are transcribed without requiring "Jarvis" first.
     SetHudActive(bool),
@@ -80,6 +84,10 @@ pub enum VoiceEvent {
     BargeIn { label: String },
     /// Transcribed user utterance ready for `MainAgent` or an open `Ask`.
     Utterance(String),
+    /// Intermediate partial transcript emitted during active listening for live captions.
+    PartialUtterance(String),
+    /// User spoke a resume phrase while paused.
+    Resume,
     /// Current speaking state changed.
     Speaking(bool),
     /// Active listening state changed (for example after a wake word or follow-up prompt).
@@ -96,6 +104,8 @@ pub struct VoiceHandle {
     speaking: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
     tts_pending: Arc<AtomicUsize>,
+    tts_enabled: bool,
+    tts_active_gen: Arc<AtomicU64>,
     input_level: Arc<AtomicU32>,
     output_level: Arc<AtomicU32>,
     tts_generation: Arc<AtomicU64>,
@@ -108,7 +118,11 @@ impl VoiceHandle {
     pub fn send(&self, cmd: VoiceCommand) {
         match &cmd {
             VoiceCommand::Speak(text) => {
+                if !self.tts_enabled {
+                    return;
+                }
                 let generation = self.tts_generation.load(Ordering::Acquire);
+                self.tts_active_gen.store(generation, Ordering::Release);
                 // Increment before send so the TTS thread can never pop and drop
                 // the job before we record it as pending.
                 self.tts_pending.fetch_add(1, Ordering::AcqRel);
@@ -139,10 +153,12 @@ impl VoiceHandle {
                 let _ = self.tts_tx.send(TtsJob::SetSpeed(*speed));
             }
             VoiceCommand::SetTtsVolume(vol) => {
-                let _ = self.tts_tx.send(TtsJob::SetVolume(*vol));
+                self.player.set_volume(*vol);
             }
             VoiceCommand::PlayChime(kind) => {
-                let _ = self.tts_tx.send(TtsJob::PlayChime(*kind));
+                let samples = crate::audio::chimes::render_chime(*kind);
+                self.player
+                    .play_chime(samples, crate::audio::chimes::CHIME_SAMPLE_RATE);
             }
             VoiceCommand::Shutdown => {
                 self.tts_generation.fetch_add(1, Ordering::AcqRel);
@@ -155,6 +171,7 @@ impl VoiceHandle {
             | VoiceCommand::CancelListening
             | VoiceCommand::SetFollowUp(_)
             | VoiceCommand::SetGoodbyeThreshold(_)
+            | VoiceCommand::SetPaused(_)
             | VoiceCommand::SetHudActive(_) => {
                 let _ = self.cmd_tx.send(cmd);
             }
@@ -175,9 +192,12 @@ impl VoiceHandle {
         self.muted.load(Ordering::Acquire)
     }
 
-    /// Returns whether TTS audio is currently playing or queued for synthesis.
+    /// Returns whether TTS audio is currently playing or actively synthesizing the current generation.
     pub fn is_speaking(&self) -> bool {
-        self.speaking.load(Ordering::Acquire) || self.tts_pending.load(Ordering::Acquire) > 0
+        self.speaking.load(Ordering::Acquire)
+            || (self.tts_pending.load(Ordering::Acquire) > 0
+                && self.tts_active_gen.load(Ordering::Acquire)
+                    == self.tts_generation.load(Ordering::Acquire))
     }
 
     /// Returns whether the voice worker is actively listening for an utterance.
@@ -230,8 +250,6 @@ enum TtsJob {
     Speak { text: String, generation: u64 },
     SwitchVoice(String),
     SetSpeed(f32),
-    SetVolume(f32),
-    PlayChime(crate::audio::chimes::ChimeKind),
     Shutdown,
 }
 
@@ -341,6 +359,8 @@ pub fn spawn_voice_worker(
     let muted = Arc::new(AtomicBool::new(false));
     let listening = Arc::new(AtomicBool::new(false));
     let tts_pending = Arc::new(AtomicUsize::new(0));
+    let tts_enabled = settings.tts.enabled;
+    let tts_active_gen = Arc::new(AtomicU64::new(0));
     let output_level = Arc::new(AtomicU32::new(0));
     let input_level = Arc::new(AtomicU32::new(0));
     let tts_generation = Arc::new(AtomicU64::new(0));
@@ -379,6 +399,7 @@ pub fn spawn_voice_worker(
     let audio_muted = Arc::clone(&muted);
     let audio_listening = Arc::clone(&listening);
     let audio_tts_pending = Arc::clone(&tts_pending);
+    let audio_tts_active_gen = Arc::clone(&tts_active_gen);
     let audio_input_level = Arc::clone(&input_level);
     let audio_evt_tx = evt_tx;
     let audio_wake = wake;
@@ -399,6 +420,7 @@ pub fn spawn_voice_worker(
                 audio_player,
                 audio_tts_gen,
                 audio_tts_pending,
+                audio_tts_active_gen,
                 audio_muted,
                 audio_listening,
                 audio_input_level,
@@ -417,6 +439,8 @@ pub fn spawn_voice_worker(
         speaking,
         listening,
         tts_pending,
+        tts_enabled,
+        tts_active_gen,
         input_level,
         output_level,
         tts_generation,
@@ -557,15 +581,6 @@ fn run_tts_loop(
                 if s.is_finite() {
                     speed = s.clamp(0.6, 1.8);
                 }
-            }
-            TtsJob::SetVolume(v) => {
-                if v.is_finite() {
-                    player.set_volume(v.clamp(0.0, 1.5));
-                }
-            }
-            TtsJob::PlayChime(kind) => {
-                let pcm = crate::audio::chimes::render_chime(kind);
-                player.play_chime(pcm, crate::audio::chimes::CHIME_SAMPLE_RATE);
             }
             TtsJob::SwitchVoice(voice) => {
                 if !settings.tts.enabled {
@@ -747,6 +762,7 @@ fn run_audio_loop(
     player: AudioPlayer,
     tts_generation: Arc<AtomicU64>,
     tts_pending: Arc<AtomicUsize>,
+    tts_active_gen: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
     listening_flag: Arc<AtomicBool>,
     input_level: Arc<AtomicU32>,
@@ -830,76 +846,76 @@ fn run_audio_loop(
                         score_pct,
                         epoch,
                     } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) && stt_hi_rx.is_empty() {
-                            peek_cancel_t.store(false, Ordering::Release);
-                            if let Ok(raw) =
+                        peek_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) && stt_hi_rx.is_empty()
+                            && let Ok(raw) =
                                 engine.transcribe_cancellable(&clip, Some(&peek_cancel_t))
-                                && !peek_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
-                            {
-                                let text = raw.trim();
-                                if !text.is_empty() {
-                                    let _ = stt_res_tx.send(SttResult::SoftVerify {
-                                        text: text.to_owned(),
-                                        label,
-                                        score_pct,
-                                        epoch,
-                                    });
-                                }
+                            && !peek_cancel_t.load(Ordering::SeqCst)
+                            && epoch == wake_epoch_t.load(Ordering::SeqCst)
+                            && stt_hi_rx.is_empty()
+                        {
+                            let text = raw.trim();
+                            if !text.is_empty() {
+                                let _ = stt_res_tx.send(SttResult::SoftVerify {
+                                    text: text.to_owned(),
+                                    label,
+                                    score_pct,
+                                    epoch,
+                                });
                             }
                         }
                     }
                     SttJob::StandbyPeek { clip, epoch } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) && stt_hi_rx.is_empty() {
-                            peek_cancel_t.store(false, Ordering::Release);
-                            if let Ok(raw) =
+                        peek_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) && stt_hi_rx.is_empty()
+                            && let Ok(raw) =
                                 engine.transcribe_cancellable(&clip, Some(&peek_cancel_t))
-                                && !peek_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
-                            {
-                                let text = raw.trim();
-                                if !text.is_empty() {
-                                    let _ = stt_res_tx.send(SttResult::StandbyPeek {
-                                        text: text.to_owned(),
-                                        epoch,
-                                    });
-                                }
+                            && !peek_cancel_t.load(Ordering::SeqCst)
+                            && epoch == wake_epoch_t.load(Ordering::SeqCst)
+                            && stt_hi_rx.is_empty()
+                        {
+                            let text = raw.trim();
+                            if !text.is_empty() {
+                                let _ = stt_res_tx.send(SttResult::StandbyPeek {
+                                    text: text.to_owned(),
+                                    epoch,
+                                });
                             }
                         }
                     }
                     SttJob::BargeInPeek { clip, epoch } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) && stt_hi_rx.is_empty() {
-                            peek_cancel_t.store(false, Ordering::Release);
-                            if let Ok(raw) =
+                        peek_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) && stt_hi_rx.is_empty()
+                            && let Ok(raw) =
                                 engine.transcribe_cancellable(&clip, Some(&peek_cancel_t))
-                                && !peek_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
-                            {
-                                let text = raw.trim();
-                                if !text.is_empty() {
-                                    let _ = stt_res_tx.send(SttResult::BargeInPeek {
-                                        text: text.to_owned(),
-                                        epoch,
-                                    });
-                                }
+                            && !peek_cancel_t.load(Ordering::SeqCst)
+                            && epoch == wake_epoch_t.load(Ordering::SeqCst)
+                            && stt_hi_rx.is_empty()
+                        {
+                            let text = raw.trim();
+                            if !text.is_empty() {
+                                let _ = stt_res_tx.send(SttResult::BargeInPeek {
+                                    text: text.to_owned(),
+                                    epoch,
+                                });
                             }
                         }
                     }
                     SttJob::ListenPeek { clip, epoch } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) && stt_hi_rx.is_empty() {
-                            peek_cancel_t.store(false, Ordering::Release);
-                            if let Ok(raw) =
+                        peek_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) && stt_hi_rx.is_empty()
+                            && let Ok(raw) =
                                 engine.transcribe_cancellable(&clip, Some(&peek_cancel_t))
-                                && !peek_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
-                            {
-                                let text = raw.trim();
-                                if !text.is_empty() {
-                                    let _ = stt_res_tx.send(SttResult::ListenPeek {
-                                        text: text.to_owned(),
-                                        epoch,
-                                    });
-                                }
+                            && !peek_cancel_t.load(Ordering::SeqCst)
+                            && epoch == wake_epoch_t.load(Ordering::SeqCst)
+                            && stt_hi_rx.is_empty()
+                        {
+                            let text = raw.trim();
+                            if !text.is_empty() {
+                                let _ = stt_res_tx.send(SttResult::ListenPeek {
+                                    text: text.to_owned(),
+                                    epoch,
+                                });
                             }
                         }
                     }
@@ -908,12 +924,12 @@ fn run_audio_loop(
                         already_woke_visually,
                         epoch,
                     } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) {
-                            final_cancel_t.store(false, Ordering::Release);
+                        final_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) {
                             if let Ok(raw) =
                                 engine.transcribe_cancellable(&audio, Some(&final_cancel_t))
-                                && !final_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
+                                && !final_cancel_t.load(Ordering::SeqCst)
+                                && epoch == wake_epoch_t.load(Ordering::SeqCst)
                             {
                                 let text = raw.trim();
                                 if !text.is_empty() || already_woke_visually {
@@ -924,7 +940,7 @@ fn run_audio_loop(
                                     });
                                 }
                             } else if already_woke_visually
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
+                                && epoch == wake_epoch_t.load(Ordering::SeqCst)
                             {
                                 let _ = stt_res_tx.send(SttResult::StandbyFinal {
                                     text: String::new(),
@@ -935,20 +951,19 @@ fn run_audio_loop(
                         }
                     }
                     SttJob::BargeInFinal { audio, epoch } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) {
-                            final_cancel_t.store(false, Ordering::Release);
-                            if let Ok(raw) =
+                        final_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst)
+                            && let Ok(raw) =
                                 engine.transcribe_cancellable(&audio, Some(&final_cancel_t))
-                                && !final_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
-                            {
-                                let text = raw.trim();
-                                if !text.is_empty() {
-                                    let _ = stt_res_tx.send(SttResult::BargeInFinal {
-                                        text: text.to_owned(),
-                                        epoch,
-                                    });
-                                }
+                            && !final_cancel_t.load(Ordering::SeqCst)
+                            && epoch == wake_epoch_t.load(Ordering::SeqCst)
+                        {
+                            let text = raw.trim();
+                            if !text.is_empty() {
+                                let _ = stt_res_tx.send(SttResult::BargeInFinal {
+                                    text: text.to_owned(),
+                                    epoch,
+                                });
                             }
                         }
                     }
@@ -957,13 +972,13 @@ fn run_audio_loop(
                         was_awaiting_wake_prompt,
                         epoch,
                     } => {
-                        if epoch == wake_epoch_t.load(Ordering::Acquire) {
-                            final_cancel_t.store(false, Ordering::Release);
+                        final_cancel_t.store(false, Ordering::SeqCst);
+                        if epoch == wake_epoch_t.load(Ordering::SeqCst) {
                             let text = engine
                                 .transcribe_cancellable(&audio, Some(&final_cancel_t))
                                 .map_err(|err| format!("{err:#}"));
-                            if !final_cancel_t.load(Ordering::Acquire)
-                                && epoch == wake_epoch_t.load(Ordering::Acquire)
+                            if !final_cancel_t.load(Ordering::SeqCst)
+                                && epoch == wake_epoch_t.load(Ordering::SeqCst)
                             {
                                 let _ = stt_res_tx.send(SttResult::ListenUtterance {
                                     text,
@@ -1054,7 +1069,8 @@ fn run_audio_loop(
         ((barge_in_vad_cfg.pre_roll_ms as usize) * 16).max(VAD_CHUNK_SAMPLES);
     let mut standby_peeks_done: u8 = 0;
     let mut standby_visual_wake_emitted = false;
-    let mut listen_peeks_done: u8 = 0;
+    let mut last_listen_peek_len: usize = 0;
+    let mut paused_mode = false;
     let mut barge_in_peeks_done: u8 = 0;
     let mut wake_prompt = WakePromptController::new();
     let mut last_wake_at: Option<Instant> = None;
@@ -1099,21 +1115,20 @@ fn run_audio_loop(
     };
     let mut last_mic_err_reported = capture.is_none();
     let mut last_capture_retry = Instant::now();
-    let input_device_dirty = Arc::new(AtomicBool::new(false));
-    let output_device_dirty = Arc::new(AtomicBool::new(false));
+    let default_input_dirty = Arc::new(AtomicBool::new(false));
+    let default_output_dirty = Arc::new(AtomicBool::new(false));
+    let endpoint_dirty = Arc::new(AtomicBool::new(false));
     let mut last_device_change_at: Option<Instant> = None;
     let mut _device_watcher = if settings.audio.auto_switch_devices {
-        let in_dirty = Arc::clone(&input_device_dirty);
-        let out_dirty = Arc::clone(&output_device_dirty);
+        let in_dirty = Arc::clone(&default_input_dirty);
+        let out_dirty = Arc::clone(&default_output_dirty);
+        let ep_dirty = Arc::clone(&endpoint_dirty);
         crate::audio::device_watch::AudioDeviceWatcher::start(move |kind| {
             use crate::audio::device_watch::AudioDeviceChangeKind;
             match kind {
-                AudioDeviceChangeKind::Input => in_dirty.store(true, Ordering::Release),
-                AudioDeviceChangeKind::Output => out_dirty.store(true, Ordering::Release),
-                AudioDeviceChangeKind::Any => {
-                    in_dirty.store(true, Ordering::Release);
-                    out_dirty.store(true, Ordering::Release);
-                }
+                AudioDeviceChangeKind::DefaultInput => in_dirty.store(true, Ordering::Release),
+                AudioDeviceChangeKind::DefaultOutput => out_dirty.store(true, Ordering::Release),
+                AudioDeviceChangeKind::EndpointChanged => ep_dirty.store(true, Ordering::Release),
             }
         })
     } else {
@@ -1145,7 +1160,7 @@ fn run_audio_loop(
 
     loop {
         while let Ok(res) = stt_res_rx.try_recv() {
-            let cur_speaking = player.is_speaking.load(Ordering::Acquire);
+            let cur_speaking = last_speaking || player.is_speaking.load(Ordering::Acquire);
             match res {
                 SttResult::SoftVerify {
                     text,
@@ -1161,8 +1176,8 @@ fn run_audio_loop(
                     }
                     let text = text.trim();
                     if is_standby_sleep_phrase_with_threshold(text, goodbye_threshold) {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
                         if let Some(det) = wake_detector.as_mut() {
                             det.reset();
                         }
@@ -1182,8 +1197,8 @@ fn run_audio_loop(
                             WakePhraseMatch::WakeWithCommand(cmd) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
                         )
                     {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
                         let now = Instant::now();
                         last_wake_at = Some(now);
                         if let Some(det) = wake_detector.as_mut() {
@@ -1206,7 +1221,7 @@ fn run_audio_loop(
                             &wake,
                         );
                         recorder.reset();
-                        listen_peeks_done = 0;
+                        last_listen_peek_len = 0;
                         recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
                         vad.reset_state();
                         follow_up_deadline =
@@ -1224,8 +1239,8 @@ fn run_audio_loop(
                     let sleep_hit = is_standby_sleep_phrase_with_threshold(text, goodbye_threshold)
                         || (hud_active && is_sleep_phrase_with_threshold(text, goodbye_threshold));
                     if sleep_hit {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
                         tts_generation.fetch_add(1, Ordering::AcqRel);
                         player.stop();
                         echo_reader.clear();
@@ -1244,7 +1259,7 @@ fn run_audio_loop(
                         standby_peeks_done = 0;
                         standby_visual_wake_emitted = false;
                         recorder.reset();
-                        listen_peeks_done = 0;
+                        last_listen_peek_len = 0;
                         wake_prompt.cancel();
                         vad.reset_state();
                         emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
@@ -1282,15 +1297,15 @@ fn run_audio_loop(
                     }
                     let text = text.trim();
                     if is_sleep_phrase_with_threshold(text, goodbye_threshold) {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
                         if let Some(det) = wake_detector.as_mut() {
                             det.reset();
                         }
                         wake_buf.clear();
                         vad_buf.clear();
                         recorder.reset();
-                        listen_peeks_done = 0;
+                        last_listen_peek_len = 0;
                         wake_prompt.cancel();
                         vad.reset_state();
                         set_listen_state(
@@ -1302,6 +1317,14 @@ fn run_audio_loop(
                             &wake,
                         );
                         emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
+                        continue;
+                    }
+                    if !text.is_empty() {
+                        emit(
+                            &evt_tx,
+                            &wake,
+                            VoiceEvent::PartialUtterance(text.to_owned()),
+                        );
                     }
                 }
                 SttResult::StandbyFinal {
@@ -1319,6 +1342,34 @@ fn run_audio_loop(
                     }
                     let text = text.trim();
                     let wake_match = match_wake_phrase(text);
+                    if paused_mode
+                        && (is_resume_phrase(text)
+                            || matches!(
+                                &wake_match,
+                                Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_resume_phrase(cmd)
+                            ))
+                    {
+                        paused_mode = false;
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
+                        vad.reset_state();
+                        wake_buf.clear();
+                        vad_buf.clear();
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
+                        if already_woke_visually {
+                            last_listening_emitted = false;
+                            listening_flag.store(false, Ordering::Release);
+                            emit(&evt_tx, &wake, VoiceEvent::Listening(false));
+                        }
+                        standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        emit(&evt_tx, &wake, VoiceEvent::Resume);
+                        continue;
+                    }
                     let sleep_hit = is_standby_sleep_phrase_with_threshold(text, goodbye_threshold)
                         || (hud_active && is_sleep_phrase_with_threshold(text, goodbye_threshold))
                         || matches!(
@@ -1326,9 +1377,9 @@ fn run_audio_loop(
                             Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
                         );
                     if sleep_hit {
-                        peek_cancel.store(true, Ordering::Release);
-                        final_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
                         tts_generation.fetch_add(1, Ordering::AcqRel);
                         player.stop();
                         echo_reader.clear();
@@ -1366,9 +1417,9 @@ fn run_audio_loop(
                         continue;
                     }
                     if let Some(wake_match) = wake_match {
-                        peek_cancel.store(true, Ordering::Release);
-                        final_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
                         let label = standby_wake_label(text);
                         let now = Instant::now();
                         last_wake_at = Some(now);
@@ -1443,8 +1494,12 @@ fn run_audio_loop(
                             Some(WakePhraseMatch::WakeWithCommand(ref cmd)) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
                         );
                     if sleep_hit {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
                         tts_generation.fetch_add(1, Ordering::AcqRel);
                         player.stop();
                         echo_reader.clear();
@@ -1458,6 +1513,8 @@ fn run_audio_loop(
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
                         recorder.reset();
                         wake_prompt.cancel();
                         set_listen_state(
@@ -1473,12 +1530,38 @@ fn run_audio_loop(
                 }
                 SttResult::BargeInFinal { text, epoch } => {
                     if epoch != wake_epoch.load(Ordering::Acquire)
-                        || (!cur_speaking && !hud_active)
+                        || (!cur_speaking && !hud_active && !paused_mode)
                     {
                         continue;
                     }
                     let text = text.trim();
                     let wake_match = match_wake_phrase(text);
+                    if paused_mode
+                        && (is_resume_phrase(text)
+                            || matches!(
+                                &wake_match,
+                                Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_resume_phrase(cmd)
+                            ))
+                    {
+                        paused_mode = false;
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
+                        vad.reset_state();
+                        wake_buf.clear();
+                        vad_buf.clear();
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
+                        barge_in_recorder.reset();
+                        barge_in_vad_buf.clear();
+                        barge_in_peeks_done = 0;
+                        standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
+                        emit(&evt_tx, &wake, VoiceEvent::Resume);
+                        continue;
+                    }
                     let sleep_hit = is_interrupt_sleep_phrase_with_threshold(text, goodbye_threshold)
                         || (!cur_speaking
                             && hud_active
@@ -1488,8 +1571,12 @@ fn run_audio_loop(
                             Some(WakePhraseMatch::WakeWithCommand(cmd)) if is_interrupt_sleep_phrase_with_threshold(cmd, goodbye_threshold)
                         );
                     if sleep_hit {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
                         tts_generation.fetch_add(1, Ordering::AcqRel);
                         player.stop();
                         echo_reader.clear();
@@ -1498,10 +1585,13 @@ fn run_audio_loop(
                         follow_up_deadline = None;
                         barge_in_recorder.reset();
                         barge_in_vad_buf.clear();
+                        barge_in_peeks_done = 0;
                         vad.reset_state();
                         wake_buf.clear();
                         vad_buf.clear();
                         standby_recorder.reset();
+                        standby_peeks_done = 0;
+                        standby_visual_wake_emitted = false;
                         recorder.reset();
                         wake_prompt.cancel();
                         set_listen_state(
@@ -1519,8 +1609,12 @@ fn run_audio_loop(
                         continue;
                     }
                     if let Some(wake_match) = wake_match {
-                        peek_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
+                        if let Some(det) = wake_detector.as_mut() {
+                            det.reset();
+                        }
                         let now = Instant::now();
                         last_wake_at = Some(now);
                         tts_generation.fetch_add(1, Ordering::AcqRel);
@@ -1588,7 +1682,7 @@ fn run_audio_loop(
                     match text {
                         Ok(raw) => {
                             let text = raw.trim();
-                            let re_prompt = |state: &mut ListenState,
+                            let mut re_prompt = |state: &mut ListenState,
                                              last_listening_emitted: &mut bool,
                                              recorder: &mut UtteranceRecorder,
                                              follow_up_deadline: &mut Option<Instant>| {
@@ -1602,6 +1696,9 @@ fn run_audio_loop(
                                 );
                                 recorder.reset();
                                 recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                                vad.reset_state();
+                                vad_buf.clear();
+                                last_listen_peek_len = 0;
                                 *follow_up_deadline = Some(
                                     Instant::now()
                                         + Duration::from_millis(vad_cfg.initial_wait_ms),
@@ -1634,6 +1731,14 @@ fn run_audio_loop(
                                 Some(WakePhraseMatch::WakeWithCommand(cmd)) => cmd,
                                 None => text.to_owned(),
                             };
+                            if paused_mode
+                                && (is_resume_phrase(text) || is_resume_phrase(&cleaned))
+                            {
+                                paused_mode = false;
+                                wake_prompt.cancel();
+                                emit(&evt_tx, &wake, VoiceEvent::Resume);
+                                continue;
+                            }
                             if is_sleep_phrase_with_threshold(text, goodbye_threshold)
                                 || is_sleep_phrase_with_threshold(&cleaned, goodbye_threshold)
                             {
@@ -1678,9 +1783,9 @@ fn run_audio_loop(
                     break;
                 }
                 VoiceCommand::StopSpeaking => {
-                    peek_cancel.store(true, Ordering::Release);
-                    final_cancel.store(true, Ordering::Release);
-                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    wake_epoch.fetch_add(1, Ordering::SeqCst);
+                    peek_cancel.store(true, Ordering::SeqCst);
+                    final_cancel.store(true, Ordering::SeqCst);
                     player.stop();
                     echo_reader.clear();
                     aec.reset_history();
@@ -1693,9 +1798,9 @@ fn run_audio_loop(
                     standby_visual_wake_emitted = false;
                 }
                 VoiceCommand::GoToStandby => {
-                    peek_cancel.store(true, Ordering::Release);
-                    final_cancel.store(true, Ordering::Release);
-                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    wake_epoch.fetch_add(1, Ordering::SeqCst);
+                    peek_cancel.store(true, Ordering::SeqCst);
+                    final_cancel.store(true, Ordering::SeqCst);
                     player.stop();
                     echo_reader.clear();
                     aec.reset_history();
@@ -1726,9 +1831,9 @@ fn run_audio_loop(
                     );
                 }
                 VoiceCommand::CancelListening => {
-                    peek_cancel.store(true, Ordering::Release);
-                    final_cancel.store(true, Ordering::Release);
-                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    wake_epoch.fetch_add(1, Ordering::SeqCst);
+                    peek_cancel.store(true, Ordering::SeqCst);
+                    final_cancel.store(true, Ordering::SeqCst);
                     arm_follow_up_after_speech = false;
                     follow_up_deadline = None;
                     wake_prompt.cancel();
@@ -1757,6 +1862,9 @@ fn run_audio_loop(
                 VoiceCommand::SetGoodbyeThreshold(threshold) => {
                     goodbye_threshold = threshold;
                 }
+                VoiceCommand::SetPaused(paused) => {
+                    paused_mode = paused;
+                }
                 VoiceCommand::SetHudActive(active) => {
                     hud_active = active;
                 }
@@ -1766,8 +1874,11 @@ fn run_audio_loop(
                     standby_peeks_done = 0;
                     standby_visual_wake_emitted = false;
                     if expect_reply || follow_up_enabled {
+                        let pending_same_gen = tts_pending.load(Ordering::Acquire) > 0
+                            && tts_active_gen.load(Ordering::Acquire)
+                                == tts_generation.load(Ordering::Acquire);
                         let tts_active = player.is_speaking.load(Ordering::Acquire)
-                            || tts_pending.load(Ordering::Acquire) > 0;
+                            || pending_same_gen;
                         if settings.tts.enabled && tts_active {
                             arm_follow_up_after_speech = true;
                         } else {
@@ -1791,9 +1902,9 @@ fn run_audio_loop(
                     }
                 }
                 VoiceCommand::ListenNow { timeout_ms } => {
-                    peek_cancel.store(true, Ordering::Release);
-                    final_cancel.store(true, Ordering::Release);
-                    wake_epoch.fetch_add(1, Ordering::AcqRel);
+                    wake_epoch.fetch_add(1, Ordering::SeqCst);
+                    peek_cancel.store(true, Ordering::SeqCst);
+                    final_cancel.store(true, Ordering::SeqCst);
                     wake_prompt.cancel();
                     standby_recorder.reset();
                     standby_peeks_done = 0;
@@ -1819,9 +1930,9 @@ fn run_audio_loop(
                 VoiceCommand::SetMuted(is_muted) => {
                     muted.store(is_muted, Ordering::Release);
                     if is_muted {
-                        peek_cancel.store(true, Ordering::Release);
-                        final_cancel.store(true, Ordering::Release);
-                        wake_epoch.fetch_add(1, Ordering::AcqRel);
+                        wake_epoch.fetch_add(1, Ordering::SeqCst);
+                        peek_cancel.store(true, Ordering::SeqCst);
+                        final_cancel.store(true, Ordering::SeqCst);
                         wake_prompt.cancel();
                         standby_recorder.reset();
                         standby_peeks_done = 0;
@@ -1860,40 +1971,59 @@ fn run_audio_loop(
             }
         }
         if should_shutdown {
-            peek_cancel.store(true, Ordering::Release);
-            final_cancel.store(true, Ordering::Release);
-            wake_epoch.fetch_add(1, Ordering::AcqRel);
+            wake_epoch.fetch_add(1, Ordering::SeqCst);
             let _ = stt_hi_tx.send(SttJob::Shutdown);
+            peek_cancel.store(true, Ordering::SeqCst);
+            final_cancel.store(true, Ordering::SeqCst);
             if let Ok(h) = stt_thread {
                 let _ = h.join();
             }
             return;
         }
 
-        if input_device_dirty.load(Ordering::Acquire) || output_device_dirty.load(Ordering::Acquire)
+        if default_input_dirty.load(Ordering::Acquire)
+            || default_output_dirty.load(Ordering::Acquire)
+            || endpoint_dirty.load(Ordering::Acquire)
         {
             let now = Instant::now();
             if last_device_change_at.is_none() {
                 last_device_change_at = Some(now);
             }
-            if last_device_change_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(300))
+            if last_device_change_at
+                .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(300))
             {
                 last_device_change_at = None;
-                if output_device_dirty.swap(false, Ordering::AcqRel)
-                    && settings.audio.output_device.is_none()
-                {
-                    player.reload_device(None);
+                let def_in = default_input_dirty.swap(false, Ordering::AcqRel);
+                let def_out = default_output_dirty.swap(false, Ordering::AcqRel);
+                let ep_changed = endpoint_dirty.swap(false, Ordering::AcqRel);
+
+                let reload_out = (def_out && settings.audio.output_device.is_none())
+                    || (ep_changed
+                        && settings.audio.output_device.is_some()
+                        && player.device_sample_rate().is_none());
+                let reload_in = (def_in && settings.audio.input_device.is_none())
+                    || (ep_changed
+                        && settings.audio.input_device.is_some()
+                        && capture.is_none());
+
+                if reload_out {
+                    player.reload_device(settings.audio.output_device.clone());
+                    aec.reset();
+                    echo_reader.clear();
                 }
-                if input_device_dirty.swap(false, Ordering::AcqRel)
-                    && settings.audio.input_device.is_none()
-                {
+                if reload_in {
                     drop(capture.take());
-                    last_capture_retry = now - Duration::from_secs(2);
+                    aec.reset();
+                    echo_reader.clear();
+                    last_capture_retry = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
                 }
             }
         }
 
-        let is_speaking = player.is_speaking.load(Ordering::Acquire);
+        let playback_active = player.is_speaking.load(Ordering::Acquire);
+        let pending_same_gen = tts_pending.load(Ordering::Acquire) > 0
+            && tts_active_gen.load(Ordering::Acquire) == tts_generation.load(Ordering::Acquire);
+        let is_speaking = playback_active || (last_speaking && pending_same_gen);
         if is_speaking != last_speaking {
             last_speaking = is_speaking;
             barge_in_recorder.reset();
@@ -1907,9 +2037,8 @@ fn run_audio_loop(
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
             } else {
-                let pending = tts_pending.load(Ordering::Acquire);
                 let should_listen =
-                    pending == 0 && (arm_follow_up_after_speech || state == ListenState::Listening);
+                    !pending_same_gen && (arm_follow_up_after_speech || state == ListenState::Listening);
                 if should_listen {
                     arm_follow_up_after_speech = false;
                     // The UI moved to Speaking while audio played; force a fresh
@@ -1931,10 +2060,7 @@ fn run_audio_loop(
                 }
             }
         }
-        if arm_follow_up_after_speech
-            && !is_speaking
-            && tts_pending.load(Ordering::Acquire) == 0
-        {
+        if arm_follow_up_after_speech && !is_speaking && !pending_same_gen {
             arm_follow_up_after_speech = false;
             last_listening_emitted = false;
             set_listen_state(
@@ -2066,9 +2192,9 @@ fn run_audio_loop(
                 detector.process_samples(&wake_chunk)
             };
             if let Ok(Some(event)) = result {
-                peek_cancel.store(true, Ordering::Release);
-                final_cancel.store(true, Ordering::Release);
-                wake_epoch.fetch_add(1, Ordering::AcqRel);
+                wake_epoch.fetch_add(1, Ordering::SeqCst);
+                peek_cancel.store(true, Ordering::SeqCst);
+                final_cancel.store(true, Ordering::SeqCst);
                 let score_pct = (event.score.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let now = Instant::now();
                 last_wake_at = Some(now);
@@ -2115,7 +2241,7 @@ fn run_audio_loop(
                 // Always start `recorder` clean after the wake phrase so "Hey Jarvis"
                 // is never transcribed and sent to the AI as a user prompt.
                 recorder.reset();
-                listen_peeks_done = 0;
+                last_listen_peek_len = 0;
                 vad_buf.clear();
                 recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
                 vad.reset_state();
@@ -2172,11 +2298,11 @@ fn run_audio_loop(
                             if crate::audio::rms_level(&audio) < 0.004 {
                                 continue;
                             }
-                            peek_cancel.store(true, Ordering::Release);
                             let _ = stt_hi_tx.send(SttJob::BargeInFinal {
                                 audio,
-                                epoch: wake_epoch.load(Ordering::Acquire),
+                                epoch: wake_epoch.load(Ordering::SeqCst),
                             });
+                            peek_cancel.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -2234,7 +2360,9 @@ fn run_audio_loop(
         }
 
         if state == ListenState::Standby {
-            if (settings.wake_word.enabled || hud_active) && stt_ready.load(Ordering::Acquire) {
+            if (settings.wake_word.enabled || hud_active || paused_mode)
+                && stt_ready.load(Ordering::Acquire)
+            {
                 let soft_candidate_present = soft_candidate.is_some();
                 vad_buf.extend(samples.iter().copied());
                 while vad_buf.len() >= VAD_CHUNK_SAMPLES {
@@ -2247,7 +2375,12 @@ fn run_audio_loop(
                         None => {
                             if !standby_recorder.is_recording() {
                                 standby_peeks_done = 0;
-                                standby_visual_wake_emitted = false;
+                                if standby_visual_wake_emitted {
+                                    standby_visual_wake_emitted = false;
+                                    last_listening_emitted = false;
+                                    listening_flag.store(false, Ordering::Release);
+                                    emit(&evt_tx, &wake, VoiceEvent::Listening(false));
+                                }
                             } else {
                                 if soft_candidate_present {
                                     standby_recorder.mark_candidate();
@@ -2276,7 +2409,12 @@ fn run_audio_loop(
                         }
                         Some(UtteranceEvent::TimedOutNoSpeech) => {
                             standby_peeks_done = 0;
-                            standby_visual_wake_emitted = false;
+                            if standby_visual_wake_emitted {
+                                standby_visual_wake_emitted = false;
+                                last_listening_emitted = false;
+                                listening_flag.store(false, Ordering::Release);
+                                emit(&evt_tx, &wake, VoiceEvent::Listening(false));
+                            }
                             vad.reset_state();
                         }
                         Some(UtteranceEvent::Completed(audio)) => {
@@ -2287,17 +2425,22 @@ fn run_audio_loop(
                             vad.reset_state();
                             // Background speech/TV with no openWakeWord candidate must
                             // never invoke STT when idle; allow it while the HUD/turn is active.
-                            if (!candidate_heard && !hud_active)
+                            if (!candidate_heard && !hud_active && !paused_mode)
                                 || crate::audio::rms_level(&audio) < 0.001
                             {
+                                if already_woke_visually {
+                                    last_listening_emitted = false;
+                                    listening_flag.store(false, Ordering::Release);
+                                    emit(&evt_tx, &wake, VoiceEvent::Listening(false));
+                                }
                                 continue;
                             }
-                            peek_cancel.store(true, Ordering::Release);
                             let _ = stt_hi_tx.send(SttJob::StandbyFinal {
                                 audio,
                                 already_woke_visually,
-                                epoch: wake_epoch.load(Ordering::Acquire),
+                                epoch: wake_epoch.load(Ordering::SeqCst),
                             });
+                            peek_cancel.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -2321,16 +2464,25 @@ fn run_audio_loop(
             match event {
                 None => {
                     if !recorder.is_recording() {
-                        listen_peeks_done = 0;
-                    } else if listen_peeks_done < 1 && !stt_busy.load(Ordering::Acquire) {
-                        let target = listen_pre_roll_samples + 8_000;
-                        let max_len = listen_pre_roll_samples + 20_000;
+                        last_listen_peek_len = 0;
+                    } else if !stt_busy.load(Ordering::Acquire) {
                         let partial = recorder.current_audio();
-                        if partial.len() >= target && partial.len() <= max_len {
-                            listen_peeks_done = listen_peeks_done.saturating_add(1);
-                            if crate::audio::rms_level(partial) >= 0.001 {
+                        if partial.len() < last_listen_peek_len {
+                            last_listen_peek_len = 0;
+                        }
+                        let first_target = listen_pre_roll_samples + 8_000;
+                        let should_peek = if last_listen_peek_len == 0 {
+                            partial.len() >= first_target
+                        } else {
+                            partial.len().saturating_sub(last_listen_peek_len) >= 12_000
+                        };
+                        if should_peek {
+                            last_listen_peek_len = partial.len();
+                            let start = partial.len().saturating_sub(48_000);
+                            let clip_slice = partial.get(start..).unwrap_or(partial);
+                            if crate::audio::rms_level(clip_slice) >= 0.001 {
                                 let _ = stt_lo_tx.send(SttJob::ListenPeek {
-                                    clip: partial.to_vec(),
+                                    clip: clip_slice.to_vec(),
                                     epoch: wake_epoch.load(Ordering::Acquire),
                                 });
                             }
@@ -2338,7 +2490,7 @@ fn run_audio_loop(
                     }
                 }
                 Some(UtteranceEvent::TimedOutNoSpeech) => {
-                    listen_peeks_done = 0;
+                    last_listen_peek_len = 0;
                     wake_prompt.cancel();
                     set_listen_state(
                         &mut state,
@@ -2354,7 +2506,7 @@ fn run_audio_loop(
                     break;
                 }
                 Some(UtteranceEvent::Completed(audio)) => {
-                    listen_peeks_done = 0;
+                    last_listen_peek_len = 0;
                     let was_awaiting_wake_prompt = wake_prompt.take_awaiting_transcript();
                     set_listen_state(
                         &mut state,
@@ -2367,12 +2519,12 @@ fn run_audio_loop(
                     follow_up_deadline = None;
                     vad.reset_state();
                     vad_buf.clear();
-                    peek_cancel.store(true, Ordering::Release);
                     let _ = stt_hi_tx.send(SttJob::ListenUtterance {
                         audio,
                         was_awaiting_wake_prompt,
-                        epoch: wake_epoch.load(Ordering::Acquire),
+                        epoch: wake_epoch.load(Ordering::SeqCst),
                     });
+                    peek_cancel.store(true, Ordering::SeqCst);
                 }
             }
         }

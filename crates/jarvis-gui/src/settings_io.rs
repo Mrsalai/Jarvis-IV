@@ -58,6 +58,12 @@ impl PortableHome {
         self.root.join("logs")
     }
 
+    /// Cross-process sentinel file created while Emergency Stop is engaged so
+    /// child processes such as `--mcp-desktop` immediately halt desktop actions.
+    pub fn emergency_stop_flag(&self) -> PathBuf {
+        self.logs_dir().join("emergency_stop.flag")
+    }
+
     /// Path to the portable `memory/` folder.
     pub fn memory_dir(&self) -> PathBuf {
         self.root.join("memory")
@@ -430,6 +436,10 @@ pub fn describe_cloud_tool_context(tool_name: &str) -> Option<(&'static str, &'s
             "Local file search",
             "Searches Desktop, Documents, and Downloads and sends matching file paths to the cloud LLM.",
         )),
+        "recognize_song" => Some((
+            "Desktop audio recognition",
+            "Sends a short clip of desktop audio to AudD to identify the song currently playing.",
+        )),
         "generate_image" => Some((
             "AI image generation",
             "Sends your image-generation prompt to the configured cloud image provider.",
@@ -448,10 +458,6 @@ pub fn describe_cloud_tool_call(
         return Some(desc);
     }
     match tool_name {
-        "recognize_song" => Some((
-            "Desktop audio recognition",
-            "Sends a short clip of desktop audio to AudD to identify the song currently playing.",
-        )),
         "spawn_background_task" => {
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             match kind.trim().to_ascii_lowercase().as_str() {
@@ -998,10 +1004,16 @@ impl ModelHealth {
     }
 }
 
-/// True if portable `settings.toml` exists and has `configured = true`.
+/// True if portable `settings.toml` (or `.bak` fallback) exists and has `configured = true`.
 pub fn is_jarvis_configured(home: &PortableHome) -> bool {
-    let Ok(raw) = std::fs::read_to_string(home.settings()) else {
-        return false;
+    let settings_path = home.settings();
+    let backup_path = settings_path.with_file_name("settings.toml.bak");
+    let raw = match std::fs::read_to_string(&settings_path) {
+        Ok(raw) => raw,
+        Err(_) => match std::fs::read_to_string(&backup_path) {
+            Ok(raw) => raw,
+            Err(_) => return false,
+        },
     };
     toml::from_str::<PortableSettingsFile>(&raw).is_ok_and(|f| f.configured)
 }
@@ -1099,7 +1111,7 @@ pub fn save_gui_config(home: &PortableHome, cfg: &JarvisGuiConfig) -> Result<Pat
     });
 
     let file = PortableSettingsFile {
-        configured: true,
+        configured: cfg.configured,
         model: ModelSection {
             default: synced_default,
         },

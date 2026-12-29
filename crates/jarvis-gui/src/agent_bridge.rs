@@ -15,7 +15,7 @@ use bevy_ecs::prelude::*;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jarvis_desktop::config::DesktopControlConfig;
 use jarvis_desktop::desktop_control;
-use jarvis_persona::{JarvisPersonaSettings, VoiceMode, select_prompt};
+use jarvis_persona::{JarvisPersonaSettings, VoiceMode};
 use jarvis_policy::{ActionTier, EmergencyStop, JarvisPolicySettings, app_list_refusal, classify_tool_call};
 use rig_core::catalog::ModelSpec;
 use rig_core::providers::registry::{ConnectOptions, ProviderId};
@@ -62,7 +62,11 @@ pub fn filter_opencode_free_models(ids: Vec<String>) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub enum AgentCommand {
     /// Send a user prompt (typed or spoken) to the main JARVIS agent.
-    SendMessage { text: String, turn_id: u64 },
+    SendMessage {
+        text: String,
+        turn_id: u64,
+        is_voice: bool,
+    },
     /// Cancel the active agent turn (for barge-in or emergency stop).
     StopTurn,
     /// Reset conversation history on both embedded `rig-ecs` and `agy` backends.
@@ -112,6 +116,7 @@ pub enum AgentEvent {
         ok: bool,
         summary: String,
         turn_id: u64,
+        was_started: bool,
     },
     /// The active assistant turn finished.
     TurnFinished { turn_id: u64 },
@@ -271,6 +276,8 @@ fn compose_full_prompt(
     memory: &SharedMemory,
     mem_cfg: &MemoryConfig,
     latest_query: &str,
+    desktop_cfg: Option<&DesktopControlConfig>,
+    confirm_cloud: bool,
 ) -> String {
     let mut parts = vec![base.to_owned()];
     if mem_cfg.enabled && mem_cfg.auto_learn {
@@ -288,9 +295,14 @@ fn compose_full_prompt(
             parts.push(mem_block);
         }
     }
-    let ctx = desktop_control::desktop_context_summary(10);
-    if !ctx.is_empty() {
-        parts.push(ctx);
+    if let Some(cfg) = desktop_cfg
+        && cfg.enabled
+        && !confirm_cloud
+    {
+        let ctx = desktop_control::desktop_context_summary_filtered(10, &cfg.app_denylist);
+        if !ctx.is_empty() {
+            parts.push(ctx);
+        }
     }
     parts.join("\n\n")
 }
@@ -319,6 +331,8 @@ pub fn prompt_benefits_from_turn1_screenshot(text: &str) -> bool {
         "on the screen",
         "this screen",
         "my screen",
+        "this window",
+        "this page",
         "what is this",
         "what's this",
         "what do you see",
@@ -331,26 +345,49 @@ pub fn prompt_benefits_from_turn1_screenshot(text: &str) -> bool {
         "click",
         "scroll",
         "drag",
-        "type ",
-        "write ",
-        "reply ",
-        "message ",
         "send an email",
         "send email",
         "compose",
         "go to ",
-        "open ",
         "launch ",
         "switch to ",
         "focus ",
-        "close ",
         "minimize",
         "maximize",
         "snap ",
         "arrange ",
         "draw ",
     ];
-    CUES.iter().any(|cue| lower.contains(cue))
+    if CUES.iter().any(|cue| lower.contains(cue)) {
+        return true;
+    }
+    // Generic verbs ("write", "type", "open", "close", "reply", "message") only benefit from
+    // a screenshot when paired with explicit UI/window/screen context.
+    const AMBIGUOUS_VERBS: &[&str] = &["type ", "write ", "reply ", "message ", "open ", "close "];
+    const UI_CONTEXT: &[&str] = &[
+        "screen",
+        "window",
+        "page",
+        "tab",
+        "button",
+        "browser",
+        "desktop",
+        "field",
+        "box",
+        "dialog",
+        "popup",
+        "menu",
+        "in paint",
+        "in notepad",
+        "in chrome",
+        "in edge",
+        "in discord",
+        "in slack",
+        "in code",
+        "in vscode",
+    ];
+    AMBIGUOUS_VERBS.iter().any(|v| lower.contains(v))
+        && UI_CONTEXT.iter().any(|ctx| lower.contains(ctx))
 }
 
 /// Trims oldest entries from `history` down to roughly `max_messages`, always cutting on a
@@ -476,11 +513,17 @@ fn run_agent_loop(
     let desktop_cfg = Arc::new(RwLock::new(cfg.desktop.clone()));
     let skills_prompt = load_skills_prompt(&home.skills_dir());
     let mut persona_prompt = compose_full_prompt(
-        select_prompt(&cfg.persona, VoiceMode(true)),
+        jarvis_persona::select_prompt_for_capabilities(
+            &cfg.persona,
+            VoiceMode(true),
+            cfg.desktop.enabled,
+        ),
         &skills_prompt,
         &shared_memory,
         &cfg.memory,
         "",
+        Some(&cfg.desktop),
+        cfg.llm.confirm_cloud_uploads,
     );
     let mut agy_backend: Option<AgyBackend> = None;
     let emergency_stop = EmergencyStop::default();
@@ -613,15 +656,19 @@ fn run_agent_loop(
 
         app.update();
 
-        let turn_active = app
+        let (turn_active, has_approvals) = app
             .world()
             .get_resource::<BridgeState>()
-            .is_some_and(|s| s.was_active);
-        // Poll active turns and freshly dispatched prompts at ~250 Hz so `Incoming` ->
-        // `ActiveTurn` -> HTTP request and streaming deltas experience minimal delay.
-        let wait = if turn_active || fast_poll_ticks > 0 {
+            .map_or((false, false), |s| {
+                (s.was_active, !s.pending_approvals.is_empty())
+            });
+        let wait = if has_approvals {
+            Duration::from_millis(50)
+        } else if fast_poll_ticks > 0 {
             fast_poll_ticks = fast_poll_ticks.saturating_sub(1);
             Duration::from_millis(4)
+        } else if turn_active {
+            Duration::from_millis(16)
         } else {
             Duration::from_millis(250)
         };
@@ -723,6 +770,9 @@ fn apply_llm_config(
                     boundary.is_cloud = true;
                     boundary.confirm_cloud_uploads = llm.confirm_cloud_uploads;
                     boundary.destination = reference.clone();
+                    desktop_control::set_cloud_screenshot_guard(
+                        boundary.is_cloud && boundary.confirm_cloud_uploads,
+                    );
                 }
                 let _ = evt_tx.send(AgentEvent::Connected(reference));
                 let _ = evt_tx.send(AgentEvent::Status(
@@ -857,6 +907,9 @@ fn apply_llm_config(
                     == crate::settings_io::ExecutionBoundary::Cloud;
                 boundary.confirm_cloud_uploads = llm.confirm_cloud_uploads;
                 boundary.destination = reference.clone();
+                desktop_control::set_cloud_screenshot_guard(
+                    boundary.is_cloud && boundary.confirm_cloud_uploads,
+                );
             }
             let _ = evt_tx.send(AgentEvent::Connected(reference));
         }
@@ -900,10 +953,11 @@ fn handle_command(
             }
             false
         }
-        AgentCommand::SendMessage { text, turn_id } => {
-            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
-                state.current_turn_id = turn_id;
-            }
+        AgentCommand::SendMessage {
+            text,
+            turn_id,
+            is_voice,
+        } => {
             if let Some(mut q) = world.get_resource_mut::<LatestUserQuery>() {
                 q.0 = text.clone();
             }
@@ -948,6 +1002,7 @@ fn handle_command(
                     ok: true,
                     summary: reply.clone(),
                     turn_id,
+                    was_started: true,
                 });
                 let _ = evt_tx.send(AgentEvent::TextDelta {
                     text: reply,
@@ -969,13 +1024,26 @@ fn handle_command(
                                 world.get_resource::<SharedMemoryResource>(),
                             )
                         {
-                            let base = select_prompt(&persona.settings, persona.voice_mode);
+                            let confirm_cloud = world
+                                .get_resource::<CloudBoundaryState>()
+                                .is_some_and(|b| b.confirm_cloud_uploads);
+                            let desktop_cfg = world
+                                .get_resource::<DesktopConfigResource>()
+                                .and_then(|r| r.0.read().ok().map(|g| g.clone()));
+                            let desktop_enabled = desktop_cfg.as_ref().is_none_or(|c| c.enabled);
+                            let base = jarvis_persona::select_prompt_for_capabilities(
+                                &persona.settings,
+                                persona.voice_mode,
+                                desktop_enabled,
+                            );
                             let updated = compose_full_prompt(
                                 base,
                                 &skills.0,
                                 &mem_res.0,
                                 &mem_cfg,
                                 &text,
+                                desktop_cfg.as_ref(),
+                                confirm_cloud,
                             );
                             *persona_prompt = updated.clone();
                             backend.set_persona_prompt(updated);
@@ -989,19 +1057,40 @@ fn handle_command(
                     }
                 }
                 ActiveBackend::Rig => {
+                    if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                        state.current_turn_id = turn_id;
+                    }
                     let confirm_cloud = world
                         .get_resource::<CloudBoundaryState>()
                         .is_some_and(|b| b.is_cloud && b.confirm_cloud_uploads);
+                    desktop_control::set_cloud_screenshot_guard(confirm_cloud);
                     let desktop_cfg = world
                         .get_resource::<DesktopConfigResource>()
                         .and_then(|r| r.0.read().ok().map(|g| g.clone()));
-                    // Append dynamic per-turn context (active window & relevant memories) to the
-                    // outgoing user message so the system prompt prefix stays static for KV caching.
+                    // Append dynamic per-turn context (active window, style hint, & relevant memories)
+                    // to the outgoing user message so the system prompt prefix stays static for KV caching.
                     let mut user_text = text.clone();
-                    let ctx = desktop_control::desktop_context_summary(10);
-                    if !ctx.is_empty() {
-                        user_text.push_str("\n\n");
-                        user_text.push_str(&ctx);
+                    if !is_voice
+                        && world
+                            .get_resource::<PersonaPromptConfig>()
+                            .is_some_and(|p| p.settings.voice_concise)
+                    {
+                        user_text.push_str(
+                            "\n\n[Note: typed in Control Center — brief markdown/code formatting is fine.]",
+                        );
+                    }
+                    if let Some(cfg) = desktop_cfg.as_ref()
+                        && cfg.enabled
+                        && !confirm_cloud
+                    {
+                        let ctx = desktop_control::desktop_context_summary_filtered(
+                            10,
+                            &cfg.app_denylist,
+                        );
+                        if !ctx.is_empty() {
+                            user_text.push_str("\n\n");
+                            user_text.push_str(&ctx);
+                        }
                     }
                     if mem_cfg.enabled
                         && let Some(mem_res) = world.get_resource::<SharedMemoryResource>()
@@ -1021,7 +1110,11 @@ fn handle_command(
                     if attach_screen
                         && let Some(cfg) = desktop_cfg
                         && let Ok((jpeg, img_w, img_h, screen_w, screen_h)) =
-                            desktop_control::capture_screen_jpeg(cfg.screenshot_max_width.max(1280))
+                            desktop_control::capture_screen_jpeg(if cfg.screenshot_max_width > 0 {
+                                cfg.screenshot_max_width.min(1280)
+                            } else {
+                                1280
+                            })
                     {
                         use base64::Engine as _;
                         use rig_core::message::{ImageMediaType, UserContent};
@@ -1062,6 +1155,10 @@ fn handle_command(
                 backend.cancel();
             }
             clear_pending_approvals(world, evt_tx);
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.was_active = false;
+                state.current_turn_id = 0;
+            }
             world.trigger(StopTurn::new(agent));
             true
         }
@@ -1073,6 +1170,10 @@ fn handle_command(
                 backend.reset_conversation();
             }
             clear_pending_approvals(world, evt_tx);
+            if let Some(mut state) = world.get_resource_mut::<BridgeState>() {
+                state.was_active = false;
+                state.current_turn_id = 0;
+            }
             world.trigger(StopTurn::new(agent));
             if let Some(mut conv) = world.get_mut::<Conversation>(agent) {
                 *conv = Conversation::default();
@@ -1134,6 +1235,7 @@ fn handle_command(
         AgentCommand::UpdateCloudConfirm(confirm) => {
             if let Some(mut res) = world.get_resource_mut::<CloudBoundaryState>() {
                 res.confirm_cloud_uploads = confirm;
+                desktop_control::set_cloud_screenshot_guard(res.is_cloud && confirm);
             }
             true
         }
@@ -1144,6 +1246,7 @@ fn handle_command(
                 *guard = desktop.clone();
             }
             jarvis_desktop::config::set_cursor_mode(desktop.cursor_mode);
+            desktop_control::set_interrupt_keybind(&desktop.interrupt_keybind);
             bg_manager.update_desktop_cfg(desktop.clone());
             let already_registered = world
                 .get_resource::<DesktopToolsState>()
@@ -1173,18 +1276,38 @@ fn handle_command(
             if let Some(mut persona) = world.get_resource_mut::<PersonaPromptConfig>() {
                 persona.settings = settings;
             }
-            if let (Some(persona), Some(skills), Some(mem_res), Some(mem_cfg)) = (
-                world.get_resource::<PersonaPromptConfig>(),
-                world.get_resource::<SkillsPrompt>(),
-                world.get_resource::<SharedMemoryResource>(),
-                world.get_resource::<MemoryConfigResource>(),
-            ) {
-                let base = select_prompt(&persona.settings, persona.voice_mode);
+            if agy_backend.is_some()
+                && let (Some(persona), Some(skills), Some(mem_res), Some(mem_cfg)) = (
+                    world.get_resource::<PersonaPromptConfig>(),
+                    world.get_resource::<SkillsPrompt>(),
+                    world.get_resource::<SharedMemoryResource>(),
+                    world.get_resource::<MemoryConfigResource>(),
+                )
+            {
+                let confirm_cloud = world
+                    .get_resource::<CloudBoundaryState>()
+                    .is_some_and(|b| b.confirm_cloud_uploads);
+                let desktop_cfg = world
+                    .get_resource::<DesktopConfigResource>()
+                    .and_then(|r| r.0.read().ok().map(|g| g.clone()));
+                let desktop_enabled = desktop_cfg.as_ref().is_none_or(|c| c.enabled);
+                let base = jarvis_persona::select_prompt_for_capabilities(
+                    &persona.settings,
+                    persona.voice_mode,
+                    desktop_enabled,
+                );
                 let query = world
                     .get_resource::<LatestUserQuery>()
                     .map_or("", |q| q.0.as_str());
-                let updated =
-                    compose_full_prompt(base, &skills.0, &mem_res.0, &mem_cfg.0, query);
+                let updated = compose_full_prompt(
+                    base,
+                    &skills.0,
+                    &mem_res.0,
+                    &mem_cfg.0,
+                    query,
+                    desktop_cfg.as_ref(),
+                    confirm_cloud,
+                );
                 *persona_prompt = updated.clone();
                 if let Some(backend) = agy_backend.as_mut() {
                     backend.set_persona_prompt(updated);
@@ -1196,17 +1319,37 @@ fn handle_command(
             if let Some(mut res) = world.get_resource_mut::<SkillsPrompt>() {
                 res.0 = skills_prompt.clone();
             }
-            if let (Some(persona), Some(mem_res), Some(mem_cfg)) = (
-                world.get_resource::<PersonaPromptConfig>(),
-                world.get_resource::<SharedMemoryResource>(),
-                world.get_resource::<MemoryConfigResource>(),
-            ) {
-                let base = select_prompt(&persona.settings, persona.voice_mode);
+            if agy_backend.is_some()
+                && let (Some(persona), Some(mem_res), Some(mem_cfg)) = (
+                    world.get_resource::<PersonaPromptConfig>(),
+                    world.get_resource::<SharedMemoryResource>(),
+                    world.get_resource::<MemoryConfigResource>(),
+                )
+            {
+                let confirm_cloud = world
+                    .get_resource::<CloudBoundaryState>()
+                    .is_some_and(|b| b.confirm_cloud_uploads);
+                let desktop_cfg = world
+                    .get_resource::<DesktopConfigResource>()
+                    .and_then(|r| r.0.read().ok().map(|g| g.clone()));
+                let desktop_enabled = desktop_cfg.as_ref().is_none_or(|c| c.enabled);
+                let base = jarvis_persona::select_prompt_for_capabilities(
+                    &persona.settings,
+                    persona.voice_mode,
+                    desktop_enabled,
+                );
                 let query = world
                     .get_resource::<LatestUserQuery>()
                     .map_or("", |q| q.0.as_str());
-                let updated =
-                    compose_full_prompt(base, &skills_prompt, &mem_res.0, &mem_cfg.0, query);
+                let updated = compose_full_prompt(
+                    base,
+                    &skills_prompt,
+                    &mem_res.0,
+                    &mem_cfg.0,
+                    query,
+                    desktop_cfg.as_ref(),
+                    confirm_cloud,
+                );
                 *persona_prompt = updated.clone();
                 if let Some(backend) = agy_backend.as_mut() {
                     backend.set_persona_prompt(updated);
@@ -1285,6 +1428,7 @@ fn apply_jarvis_persona(
     persona: Res<PersonaPromptConfig>,
     skills: Res<SkillsPrompt>,
     mem_cfg: Res<MemoryConfigResource>,
+    desktop_cfg: Option<Res<DesktopConfigResource>>,
     latest_query: Res<LatestUserQuery>,
     reasoning: Res<ReasoningStrengthResource>,
     state: Res<BridgeState>,
@@ -1292,8 +1436,16 @@ fn apply_jarvis_persona(
     if calls.is_empty() {
         return;
     }
+    let desktop_enabled = desktop_cfg
+        .as_deref()
+        .and_then(|r| r.0.read().ok().map(|g| g.enabled))
+        .unwrap_or(true);
     // Keep the system prompt 100% static across turns so provider KV prompt caching hits.
-    let base = select_prompt(&persona.settings, persona.voice_mode);
+    let base = jarvis_persona::select_prompt_for_capabilities(
+        &persona.settings,
+        persona.voice_mode,
+        desktop_enabled,
+    );
     let mut parts = vec![base.to_owned()];
     if mem_cfg.0.enabled && mem_cfg.0.auto_learn {
         parts.push(
@@ -1315,9 +1467,14 @@ fn apply_jarvis_persona(
         {
             prompt.role = combined.clone();
         }
-        let desired_reasoning = reasoning
-            .0
-            .resolve_for_turn(&latest_query.0, &call.request.chat_history);
+        // In rig-ecs PrepareSystems::Compose, the real history lives in `call.history`
+        // (and `call.request.chat_history` is empty until `Adapted::start()` runs).
+        let mut msgs = call
+            .history
+            .take()
+            .map(|h| h.into_messages())
+            .unwrap_or_else(|| std::mem::take(&mut call.request_mut().chat_history));
+        let desired_reasoning = reasoning.0.resolve_for_turn(&latest_query.0, &msgs);
         if call.request.options.reasoning != desired_reasoning {
             call.request_mut().options.reasoning = desired_reasoning;
         }
@@ -1325,12 +1482,13 @@ fn apply_jarvis_persona(
             call.request_mut().options.cache =
                 Some(rig_core::completion::options::CacheRetention::Short);
         }
-        if call.request.chat_history.len() > 20 {
-            let _ = trim_old_chat_history(&mut call.request_mut().chat_history, 20);
+        if msgs.len() > 20 {
+            let _ = trim_old_chat_history(&mut msgs, 20);
         }
-        if call.request.chat_history.len() > 1 {
-            let _ = prune_old_screenshots(&mut call.request_mut().chat_history, 1);
+        if msgs.len() > 1 {
+            let _ = prune_old_screenshots(&mut msgs, 1);
         }
+        call.request_mut().chat_history = msgs;
     }
 }
 
@@ -1385,12 +1543,30 @@ fn gate_tool_calls(
             continue;
         }
 
-        let cloud_prompt = if cloud_boundary.is_cloud && cloud_boundary.confirm_cloud_uploads {
+        let is_external_cloud_tool = matches!(name, "recognize_song" | "generate_image")
+            || (name == "spawn_background_task"
+                && args
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|k| {
+                        k.trim().eq_ignore_ascii_case("generate_image")
+                            || (cloud_boundary.is_cloud
+                                && k.trim().eq_ignore_ascii_case("llm_subtask"))
+                    }));
+        let cloud_prompt = if cloud_boundary.confirm_cloud_uploads
+            && (cloud_boundary.is_cloud || is_external_cloud_tool)
+        {
             crate::settings_io::describe_cloud_tool_call(name, args)
         } else {
             None
         };
-        let needs_risky_confirm = tier == ActionTier::Risky && !policy.0.allow_risky_actions;
+        let is_compound = matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "desktop_actions" | "spawn_background_task"
+        );
+        let needs_risky_confirm = tier == ActionTier::Risky
+            && !policy.0.allow_risky_actions
+            && !(!is_compound && jarvis_policy::is_auto_allowed(name, &policy.0));
 
         if cloud_prompt.is_some() || needs_risky_confirm {
             if state
@@ -1400,20 +1576,32 @@ fn gate_tool_calls(
             {
                 continue;
             }
+            let is_bg_image_gen = name == "spawn_background_task"
+                && args
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("generate_image"));
+            let effective_dest = if name == "recognize_song" {
+                "AudD"
+            } else if name == "generate_image" || is_bg_image_gen {
+                "Cloud Image API"
+            } else if !cloud_boundary.is_cloud && is_external_cloud_tool {
+                "Cloud Service"
+            } else {
+                cloud_boundary.destination.as_str()
+            };
             let (title, body) = match (cloud_prompt, needs_risky_confirm) {
                 (Some((label, desc)), true) => (
                     format!("Confirm {name} + Cloud Upload: {label}"),
                     format!(
-                        "{}\n\nDestination: {} (Cloud)\nLeaving this PC: {desc}",
+                        "{}\n\nDestination: {effective_dest} (Cloud)\nLeaving this PC: {desc}",
                         reason.unwrap_or_else(|| format!("Approve `{name}`?")),
-                        cloud_boundary.destination
                     ),
                 ),
                 (Some((label, desc)), false) => (
                     format!("Cloud Upload: {label}"),
                     format!(
-                        "Destination: {} (Cloud)\nLeaving this PC: {desc}",
-                        cloud_boundary.destination
+                        "Destination: {effective_dest} (Cloud)\nLeaving this PC: {desc}",
                     ),
                 ),
                 (None, true) => (
@@ -1477,7 +1665,7 @@ fn format_tool_args_compact(args: &serde_json::Map<String, serde_json::Value>) -
 
 fn observe_tool_activity(
     started: Query<&ToolRequest, (Added<Started>, ToolCalls)>,
-    settled: Query<(&ToolRequest, Option<&Outcome>), (Added<Settled>, ToolCalls)>,
+    settled: Query<(&ToolRequest, Option<&Outcome>, Option<&Started>), (Added<Settled>, ToolCalls)>,
     memory: Res<SharedMemoryResource>,
     mem_cfg: Res<MemoryConfigResource>,
     state: Res<BridgeState>,
@@ -1491,7 +1679,7 @@ fn observe_tool_activity(
             .evt_tx
             .send(AgentEvent::ToolStarted { name, args, turn_id });
     }
-    for (req, outcome) in &settled {
+    for (req, outcome, started_marker) in &settled {
         let name = req.call.function.name.as_str().to_owned();
         let (ok, summary) = match outcome {
             Some(Outcome(Ok(_))) => (true, "completed".to_owned()),
@@ -1513,6 +1701,7 @@ fn observe_tool_activity(
             ok,
             summary,
             turn_id,
+            was_started: started_marker.is_some(),
         });
     }
 }

@@ -7,7 +7,9 @@ use std::io::{BufRead, Write};
 
 use jarvis_desktop::config::DesktopControlConfig;
 use jarvis_desktop::desktop_control;
-use jarvis_policy::{ActionTier, JarvisPolicySettings, app_list_refusal, classify_tool_call};
+use jarvis_policy::{
+    ActionTier, JarvisPolicySettings, app_list_refusal, classify_tool_call, is_auto_allowed,
+};
 use serde_json::{Map, Value, json};
 
 /// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.
@@ -118,7 +120,7 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
                     }
                 })
             }
-            "tools/call" => handle_tools_call(id_val, &params, cfg, policy),
+            "tools/call" => handle_tools_call(id_val, &params, home, &gui_cfg, cfg, policy),
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
@@ -139,6 +141,8 @@ pub fn run_stdio_mcp_server(home: &crate::settings_io::PortableHome) -> std::io:
 fn handle_tools_call(
     id: Value,
     params: &Value,
+    home: &crate::settings_io::PortableHome,
+    gui_cfg: &crate::settings_io::JarvisGuiConfig,
     cfg: &DesktopControlConfig,
     policy: &JarvisPolicySettings,
 ) -> Value {
@@ -170,7 +174,29 @@ fn handle_tools_call(
     }
 
     let (tier, reason) = classify_tool_call(name, &args_map, policy);
-    if tier == ActionTier::Risky && !policy.allow_risky_actions {
+    if tier != ActionTier::Safe && home.emergency_stop_flag().exists() {
+        return tool_error_result(
+            id,
+            "Emergency stop is active in J.A.R.V.I.S. Clear emergency stop to re-enable desktop actions."
+                .to_owned(),
+        );
+    }
+    if gui_cfg.llm.confirm_cloud_uploads
+        && let Some((label, desc)) = crate::settings_io::describe_cloud_tool_call(name, &args_map)
+    {
+        return tool_error_result(
+            id,
+            format!(
+                "Blocked by Very Safe cloud-upload guard ({label}): {desc} Switch out of Very Safe mode or run this action from the J.A.R.V.I.S. Control Center to approve it."
+            ),
+        );
+    }
+    let is_compound = matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "desktop_actions" | "spawn_background_task"
+    );
+    let auto_allowed = !is_compound && is_auto_allowed(name, policy);
+    if tier == ActionTier::Risky && !policy.allow_risky_actions && !auto_allowed {
         let msg = reason.unwrap_or_else(|| format!("Tool `{name}` requires approval."));
         return tool_error_result(
             id,
@@ -181,7 +207,10 @@ fn handle_tools_call(
     let mut effective_cfg = cfg.clone();
     // Policy already verified Risky/auto_allow_tools above.
     effective_cfg.allow_risky_actions = true;
-    match desktop_control::execute_tool_with_config(name, &args, &effective_cfg) {
+    desktop_control::set_cloud_screenshot_guard(gui_cfg.llm.confirm_cloud_uploads);
+    let exec_res = desktop_control::execute_tool_with_config(name, &args, &effective_cfg);
+    desktop_control::end_action_watch_session();
+    match exec_res {
         Ok(output) => {
             let mut content = vec![json!({
                 "type": "text",

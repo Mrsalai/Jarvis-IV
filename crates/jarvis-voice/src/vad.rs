@@ -40,7 +40,7 @@ impl VadDetector {
     }
 
     fn try_load_silero(model_path: &Path) -> Result<Self> {
-        let session = crate::ort_env::build_cpu_session(model_path, Some(1))
+        let session = crate::ort_env::build_tiny_streaming_cpu_session(model_path, Some(1))
             .map_err(|e| anyhow::anyhow!("failed to load Silero VAD {}: {e}", model_path.display()))?;
 
         let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();

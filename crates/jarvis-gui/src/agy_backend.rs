@@ -186,49 +186,51 @@ pub fn fetch_agy_models(custom_path: &str) -> Result<Vec<String>, String> {
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("Failed to run `agy models`: {err}"))?;
-    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
-    let waiter_stdout = child.stdout.take();
-    let waiter_stderr = child.stderr.take();
-    let wait_res = thread::Builder::new()
-        .name("jarvis-agy-models".to_owned())
-        .spawn(move || {
-            let stdout_thread = waiter_stdout.map(|mut stream| {
-                thread::spawn(move || {
-                    let mut buf = String::new();
-                    let _ = stream.read_to_string(&mut buf);
-                    buf
-                })
-            });
-            let stderr_thread = waiter_stderr.map(|mut stream| {
-                thread::spawn(move || {
-                    let mut buf = String::new();
-                    let _ = stream.read_to_string(&mut buf);
-                    buf
-                })
-            });
-            let status = child.wait();
-            let stdout = stdout_thread
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let stderr = stderr_thread
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let _ = done_tx.send(());
-            (status, stdout, stderr)
+    let stdout_thread = child.stdout.take().map(|mut stream| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
         })
-        .map_err(|err| format!("Failed to spawn `agy models` waiter: {err}"))?;
-    if done_rx
-        .recv_timeout(std::time::Duration::from_secs(8))
-        .is_err()
-    {
-        // Best-effort kill isn't possible after moving `child` into the waiter thread,
-        // so detach and return a clear timeout error without polling sleep.
-        drop(wait_res);
-        return Err("`agy models` timed out. Run `agy login` if needed.".to_owned());
-    }
-    let (status_res, stdout, stderr) = wait_res
-        .join()
-        .map_err(|_| "`agy models` waiter thread panicked.".to_owned())?;
+    });
+    let stderr_thread = child.stderr.take().map(|mut stream| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let status_res = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_thread {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_thread {
+                        let _ = h.join();
+                    }
+                    return Err("`agy models` timed out. Run `agy login` if needed.".to_owned());
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(err);
+            }
+        }
+    };
+    let stdout = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let status = status_res.map_err(|err| format!("Failed waiting for `agy models`: {err}"))?;
     let models = parse_agy_models_output(&stdout);
     if !models.is_empty() {
@@ -471,6 +473,7 @@ impl AgyBackend {
                                         ok: true,
                                         summary: "completed".to_owned(),
                                         turn_id: ui_turn_id,
+                                        was_started: true,
                                     });
                                 } else if state.eq_ignore_ascii_case("ERROR")
                                     || state.eq_ignore_ascii_case("FAILED")
@@ -481,6 +484,7 @@ impl AgyBackend {
                                         ok: false,
                                         summary: state.to_ascii_lowercase(),
                                         turn_id: ui_turn_id,
+                                        was_started: true,
                                     });
                                 }
                             }

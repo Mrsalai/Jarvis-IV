@@ -18,7 +18,7 @@ base64 = { workspace = true }
 image = { workspace = true, features = ["png", "jpeg"] }
 jarvis-policy = { workspace = true }
 open = { workspace = true }
-reqwest = { workspace = true, features = ["blocking", "json", "multipart", "rustls", "system-proxy"] }
+reqwest = { workspace = true, features = ["blocking", "multipart", "rustls", "system-proxy"] }
 rig-core = { workspace = true }
 rig-ecs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
