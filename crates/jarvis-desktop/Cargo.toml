@@ -24,6 +24,7 @@ rig-ecs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+webp = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = { workspace = true }

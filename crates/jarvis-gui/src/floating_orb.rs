@@ -301,14 +301,15 @@ impl OrbAnimState {
 
         // Fast-attack, crisp-release voice envelope shared between user mic and Jarvis TTS.
         // Shapes normal speaking RMS levels into a wide, expressive breathing range.
+        // Jarvis speech uses the TTS output level; the user's microphone drives the orb
+        // in every other phase (Listening, and Standby while the HUD is open).
         let raw_voice = match phase {
             ReactorPhase::Speaking => (out_level.clamp(0.0, 1.0) * 2.5).clamp(0.0, 1.0).powf(0.65),
-            ReactorPhase::Listening => ((in_level.clamp(0.0, 1.0) - 0.012).max(0.0) * 3.4)
+            _ => ((in_level.clamp(0.0, 1.0) - 0.012).max(0.0) * 3.4)
                 .clamp(0.0, 1.0)
                 .powf(0.65),
-            _ => 0.0,
         };
-        let env_rate = if raw_voice > self.voice_pulse { 16.0 } else { 7.5 };
+        let env_rate = if raw_voice > self.voice_pulse { 32.0 } else { 13.0 };
         let k_env = 1.0 - (-dt * env_rate).exp();
         self.voice_pulse += (raw_voice - self.voice_pulse) * k_env;
 
@@ -323,9 +324,11 @@ impl OrbAnimState {
 
         let t_act = 0.55 + target_energy.clamp(0.0, 1.0) * 0.25;
         self.activity += (t_act - self.activity) * k_smooth;
-        self.energy += (target_energy - self.energy) * (1.0 - (-dt * 10.0).exp());
+        self.energy += (target_energy - self.energy) * (1.0 - (-dt * 16.0).exp());
 
-        let voice_target = if matches!(phase, ReactorPhase::Speaking | ReactorPhase::Listening) {
+        let voice_target = if matches!(phase, ReactorPhase::Speaking | ReactorPhase::Listening)
+            || raw_voice > 0.02
+        {
             1.0
         } else {
             0.0
@@ -367,6 +370,14 @@ impl OrbAnimState {
     }
 }
 
+/// Uniform voice-driven contraction/expansion factor for the orb sphere.
+/// Rests at `1.0` when not voice-driven, contracts slightly (~0.96x) in quiet
+/// gaps, and expands (~1.14x) on vocal peaks for both user mic and Jarvis TTS.
+pub fn orb_voice_scale(voice_active: f32, voice_pulse: f32) -> f32 {
+    1.0 + voice_active.clamp(0.0, 1.0)
+        * (-0.04 + voice_pulse.clamp(0.0, 1.0) * 0.18)
+}
+
 /// Pre-builds the cached sphere topologies so the first visible frame never stalls.
 pub fn warm_up() {
     let _ = full_topology();
@@ -399,8 +410,8 @@ pub fn draw_floating_orb(
     let max_radius = half * 0.90;
     let bob = (time * 1.55).sin() * 1.15 * presence;
     let center = Point::new(width * 0.5, height * 0.5 + bob);
-    // Gentle uniform contraction during quiet pauses (~0.965x) and clean expansion on vocal peaks (~1.09x).
-    let speech_scale = 1.0 + anim.voice_active.clamp(0.0, 1.0) * (-0.035 + anim.voice_pulse.clamp(0.0, 1.0) * 0.125);
+    // Voice-reactive contraction during quiet pauses (~0.96x) and expansion on vocal peaks (~1.14x).
+    let speech_scale = orb_voice_scale(anim.voice_active, anim.voice_pulse);
     let presence_scale = orb_presence_radius_factor(presence, appearing);
     let radius = (base_radius * presence_scale * speech_scale).clamp(1.0, max_radius);
     let (primary, secondary, hot_core) = anim.palette_colors();
@@ -573,12 +584,13 @@ fn draw_matrix(
     let rot_z = (spin_phase * 0.17).cos() * 0.15;
     let fov = 3.2;
 
+    let speech_expand = voice_active * anim.voice_pulse.clamp(0.0, 1.0) * 0.12;
     let scan_y = (spin_phase * 1.15).sin() * 0.95;
 
     let outer_len = topo.outer_verts.len().min(MAX_OUTER_VERTS);
     let mut projected_outer_buf = [Projected::ZERO; MAX_OUTER_VERTS];
     let mut outer_scan_buf = [0.0f32; MAX_OUTER_VERTS];
-    let breathe = 1.0 + 0.012 * (time * 2.2).sin();
+    let breathe = 1.0 + speech_expand + 0.012 * (time * 2.2).sin();
     for (idx, v) in topo.outer_verts.iter().take(outer_len).enumerate() {
         let scaled = Vec3::new(v.x * breathe, v.y * breathe, v.z * breathe)
             .rotate_y(rot_y)
@@ -645,7 +657,7 @@ fn draw_matrix(
 
     // Layer 3: Three tilted 3D orbital HUD gyro rings (full LOD).
     if is_full {
-        let gyro_scale = 1.0;
+        let gyro_scale = 1.0 + speech_expand * 0.55;
         draw_gyro_ring(
             frame,
             center,
@@ -694,7 +706,7 @@ fn draw_matrix(
     }
 
     // Layer 4: Inner molten plasma core, holographic star flare & counter-rotating icosahedron.
-    let core_pulse = 0.95 + 0.04 * (time * 3.0).sin() + e * 0.10;
+    let core_pulse = 0.92 + 0.08 * (time * 3.8).sin() + e * 0.22;
     frame.stroke(
         &Path::circle(center, radius * 0.34 * core_pulse),
         Stroke::default()
@@ -892,8 +904,8 @@ fn draw_matrix(
                 + (frac * TAU * 13.0 + time * 5.2).sin().abs() * 0.45;
             let harmonic_wave = (frac * TAU * 9.0 + time * 2.9).cos().abs();
             let wave = primary_wave * 0.72 + harmonic_wave * 0.28;
-            let bar_len = radius * (0.018 + wave * (0.022 + e * 0.025));
-            let r_in = inner_r;
+            let bar_len = radius * (0.020 + wave * (0.028 + e * 0.11));
+            let r_in = (inner_r - wave * e * radius * 0.022).max(radius * 0.98);
             let r_out = (inner_r + bar_len).min(max_bar_r);
             let (s, c) = angle.sin_cos();
             let p0 = Point::new(center.x + c * r_in, center.y + s * r_in);

@@ -30,6 +30,7 @@ pub use floating_hud::{
     hud_placement_path, load_hud_placement, orb_open_ease_back, orb_presence_radius_factor,
     orb_reveal_alpha, save_hud_placement, speaking_scale_factor,
 };
+pub use floating_orb::orb_voice_scale;
 pub use settings_io::{
     HudConfig, JarvisGuiConfig, LLM_PROVIDERS, LlmProviderConfig, ModelCheck, ModelHealth,
     PortableHome, ProviderPreset, ReasoningStrength, auto_detect_model, default_home,

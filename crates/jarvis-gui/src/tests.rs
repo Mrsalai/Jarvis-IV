@@ -183,6 +183,39 @@ fn floating_hud_curves_stay_in_expected_bounds() {
 }
 
 #[test]
+fn orb_expands_and_contracts_with_user_voice_and_jarvis_speech() {
+    use crate::floating_orb::OrbAnimState;
+
+    // Quiet standby rests at the baseline size.
+    let mut idle = OrbAnimState::new(ReactorPhase::Standby);
+    for _ in 0..60 {
+        idle.update(1.0 / 60.0, ReactorPhase::Standby, 0.0, 0.0);
+    }
+    assert!((orb_voice_scale(idle.voice_active, idle.voice_pulse) - 1.0).abs() < 1e-4);
+
+    // User voice while the HUD is open in standby expands the orb.
+    let mut user = OrbAnimState::new(ReactorPhase::Standby);
+    for _ in 0..30 {
+        user.update(1.0 / 60.0, ReactorPhase::Standby, 0.5, 0.0);
+    }
+    assert!(orb_voice_scale(user.voice_active, user.voice_pulse) > 1.08);
+
+    // Quiet pauses while listening contract below the baseline.
+    let mut listening = OrbAnimState::new(ReactorPhase::Listening);
+    for _ in 0..120 {
+        listening.update(1.0 / 60.0, ReactorPhase::Listening, 0.0, 0.0);
+    }
+    assert!(orb_voice_scale(listening.voice_active, listening.voice_pulse) < 0.98);
+
+    // Jarvis TTS still drives expansion from the output level.
+    let mut speaking = OrbAnimState::new(ReactorPhase::Speaking);
+    for _ in 0..30 {
+        speaking.update(1.0 / 60.0, ReactorPhase::Speaking, 0.0, 0.5);
+    }
+    assert!(orb_voice_scale(speaking.voice_active, speaking.voice_pulse) > 1.08);
+}
+
+#[test]
 fn hud_placement_round_trip() {
     let dir = temp_home("hud-placement");
     let home = PortableHome::at(dir.path());

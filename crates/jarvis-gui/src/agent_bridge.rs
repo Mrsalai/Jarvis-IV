@@ -1108,30 +1108,26 @@ fn handle_command(
                             .as_ref()
                             .is_some_and(|c| c.enabled && c.auto_screenshot_after_action);
                     if attach_screen
-                        && let Some(cfg) = desktop_cfg
-                        && let Ok((jpeg, img_w, img_h, screen_w, screen_h)) =
-                            desktop_control::capture_screen_jpeg(if cfg.screenshot_max_width > 0 {
-                                cfg.screenshot_max_width.min(1280)
-                            } else {
-                                1280
-                            })
+                        && desktop_cfg.is_some()
+                        && let Ok((bytes, mime, img_w, img_h, screen_w, screen_h)) =
+                            desktop_control::capture_screen_image(0)
                     {
                         use base64::Engine as _;
                         use rig_core::message::{ImageMediaType, UserContent};
                         use rig_ecs::inbox::{Attachment, MessagePart};
 
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        let (media_type, ext) = match mime {
+                            "image/webp" => (ImageMediaType::WEBP, "webp"),
+                            _ => (ImageMediaType::JPEG, "jpg"),
+                        };
                         user_text.push_str(&format!(
-                            "\n[Current screen attached ({img_w}x{img_h}); use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly from the top/left ruler.]"
+                            "\n[Current screen attached ({img_w}x{img_h}, 80% of {screen_w}x{screen_h}); use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly from the top/left ruler.]"
                         ));
                         let mut incoming = Incoming::new(user_text, DeliveryMode::Steer);
                         incoming.parts.push(MessagePart::Attachment(Attachment {
-                            label: format!("screen_{screen_w}x{screen_h}.jpg"),
-                            content: UserContent::image_base64(
-                                b64,
-                                Some(ImageMediaType::JPEG),
-                                None,
-                            ),
+                            label: format!("screen_{screen_w}x{screen_h}.{ext}"),
+                            content: UserContent::image_base64(b64, Some(media_type), None),
                         }));
                         world.spawn((incoming, ForAgent(agent)));
                     } else {

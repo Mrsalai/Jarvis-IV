@@ -848,22 +848,15 @@ fn view_safety_desktop<'a>(
         .padding(14)
         .width(Length::Fill)
         .style(elevated_style),
-        row![
-            text(format!(
-                "Screenshot Max Width: {} px",
-                config.desktop.screenshot_max_width
-            ))
-            .size(13)
-            .width(240),
-            slider(
-                640.0..=1920.0,
-                config.desktop.screenshot_max_width as f32,
-                Message::ScreenshotWidthChanged,
-            )
-            .step(64.0_f32),
+        column![
+            text("Screenshot Resolution: 80% of host display")
+                .size(13)
+                .color(TEXT_PRIMARY),
+            text("Screenshots sent to the model are scaled to 80% of your monitor resolution and compressed with WebP/JPEG (whichever is smaller). Clicks are scaled back to real screen coordinates automatically.")
+                .size(11)
+                .color(TEXT_MUTED),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        .spacing(4),
         column![
             text("App Allowlist (comma-separated, empty = allow all)")
                 .size(12)

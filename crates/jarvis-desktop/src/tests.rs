@@ -459,6 +459,66 @@ fn som_overlay_and_window_crop_and_context_work() {
 }
 
 #[test]
+fn screenshot_resolution_is_80_percent_and_clicks_scale_back() {
+    assert_eq!(
+        desktop_control::scale_dimensions_percent(1920, 1080, 80),
+        (1536, 864)
+    );
+    assert_eq!(
+        desktop_control::scale_dimensions_percent(2560, 1440, 80),
+        (2048, 1152)
+    );
+    assert_eq!(
+        desktop_control::scale_dimensions_percent(1366, 768, 80),
+        (1093, 614)
+    );
+
+    let geom = desktop_control::ScreenshotGeometry {
+        img_w: 1536,
+        img_h: 864,
+        region: desktop_control::ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+    };
+    assert_eq!(
+        desktop_control::map_screenshot_point(100, 200, geom),
+        (125, 250)
+    );
+    assert_eq!(
+        desktop_control::map_screenshot_point(768, 432, geom),
+        (960, 540)
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn screenshots_use_smallest_webp_or_jpeg_encoding() {
+    let width = 96u32;
+    let height = 64u32;
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            rgb.push(((x * 2) % 255) as u8);
+            rgb.push(((y * 4) % 255) as u8);
+            rgb.push((((x + y) * 3) % 255) as u8);
+        }
+    }
+    let encoded = desktop_control::encode_rgb_screenshot(rgb.clone(), width, height, 65);
+    let Ok((bytes, mime, w, h)) = encoded else {
+        assert!(encoded.is_ok(), "encoding failed: {encoded:?}");
+        return;
+    };
+    assert_eq!((w, h), (width, height));
+    let valid_webp = mime == "image/webp" && bytes.starts_with(b"RIFF");
+    let valid_jpeg = mime == "image/jpeg" && bytes.starts_with(&[0xFF, 0xD8]);
+    assert!(valid_webp || valid_jpeg, "unexpected mime/magic: {mime}");
+    assert!(bytes.len() < rgb.len());
+}
+
+#[test]
 fn map_screenshot_point_scales_image_and_cropped_coords() {
     let full = desktop_control::ScreenshotGeometry {
         img_w: 1280,

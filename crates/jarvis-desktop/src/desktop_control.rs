@@ -1192,9 +1192,27 @@ pub fn downscale_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u3
     (target_w, target_h)
 }
 
-const AUTO_SCREENSHOT_MAX_WIDTH: u32 = 1280;
-const AUTO_SCREENSHOT_JPEG_QUALITY: u8 = 70;
-const EXPLICIT_SCREENSHOT_JPEG_QUALITY: u8 = 75;
+/// Percentage of the host screen resolution used for every screenshot sent to the model.
+pub const SCREENSHOT_RESOLUTION_PERCENT: u32 = 80;
+
+/// Scales dimensions to `percent`% of the source resolution, rounding to nearest pixel.
+pub fn scale_dimensions_percent(width: u32, height: u32, percent: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || percent == 0 {
+        return (width, height);
+    }
+    let scale = |value: u32| -> u32 {
+        (((u64::from(value) * u64::from(percent) + 50) / 100).max(1)) as u32
+    };
+    (scale(width), scale(height))
+}
+
+/// Screenshot dimensions at 80% of the source region/host resolution.
+fn screenshot_dimensions(width: u32, height: u32) -> (u32, u32) {
+    scale_dimensions_percent(width, height, SCREENSHOT_RESOLUTION_PERCENT)
+}
+
+const AUTO_SCREENSHOT_QUALITY: u8 = 60;
+const EXPLICIT_SCREENSHOT_QUALITY: u8 = 65;
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(ScreenRect, Vec<u8>, Instant)>>> =
@@ -1386,29 +1404,32 @@ pub fn should_auto_screenshot_tool(name: &str) -> bool {
     )
 }
 
+/// Encodes an RGB screenshot using the smallest of lossy WebP and JPEG at the
+/// requested quality. Returns `(bytes, mime_type, width, height)`.
 #[cfg(target_os = "windows")]
-fn encode_rgb_to_jpeg(rgb_bytes: Vec<u8>, width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
-    encode_rgb_to_jpeg_with_quality(rgb_bytes, width, height, EXPLICIT_SCREENSHOT_JPEG_QUALITY)
-}
-
-#[cfg(target_os = "windows")]
-fn encode_rgb_to_jpeg_with_quality(
+pub(crate) fn encode_rgb_screenshot(
     rgb_bytes: Vec<u8>,
     width: u32,
     height: u32,
     quality: u8,
-) -> Result<(Vec<u8>, u32, u32)> {
+) -> Result<(Vec<u8>, &'static str, u32, u32)> {
     if width == 0 || height == 0 {
         bail!("cannot encode an empty image");
     }
     let rgb = image::RgbImage::from_raw(width, height, rgb_bytes)
         .ok_or_else(|| anyhow!("failed to build RgbImage from captured pixels"))?;
+    let raw = rgb.as_raw();
+    let webp_bytes = webp::Encoder::from_rgb(raw, width, height).encode(f32::from(quality));
     let mut jpeg_bytes = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
     encoder
-        .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .encode(raw, width, height, image::ExtendedColorType::Rgb8)
         .context("failed to encode screenshot to JPEG")?;
-    Ok((jpeg_bytes, width, height))
+    if webp_bytes.len() <= jpeg_bytes.len() {
+        Ok((webp_bytes.to_vec(), "image/webp", width, height))
+    } else {
+        Ok((jpeg_bytes, "image/jpeg", width, height))
+    }
 }
 
 /// Returns true for window-scoped actions whose auto-screenshot should crop to the active window.
@@ -1710,7 +1731,8 @@ pub fn draw_som_overlay(
 
 enum AutoScreenshotResult {
     Changed {
-        jpeg: Vec<u8>,
+        bytes: Vec<u8>,
+        mime: &'static str,
         img_w: u32,
         img_h: u32,
         region: ScreenRect,
@@ -1770,7 +1792,7 @@ fn root_hwnd_at_point(x: i32, y: i32) -> Option<isize> {
 
 #[cfg(target_os = "windows")]
 fn capture_screen_if_changed(
-    max_width: u32,
+    _max_width: u32,
     quality: u8,
     crop_rect: Option<ScreenRect>,
     annotate: bool,
@@ -1810,7 +1832,7 @@ fn capture_screen_if_changed(
         }
         _ => fallback_rect,
     };
-    let (target_w, target_h) = downscale_dimensions(region.width as u32, region.height as u32, max_width);
+    let (target_w, target_h) = screenshot_dimensions(region.width as u32, region.height as u32);
     let mut rgb = capture_rgb_rect_scaled(
         region.x,
         region.y,
@@ -1838,10 +1860,12 @@ fn capture_screen_if_changed(
     if let Some((cx, cy)) = click_marker {
         draw_click_marker(&mut rgb, target_w, target_h, region, cx, cy);
     }
-    let (jpeg, img_w, img_h) = encode_rgb_to_jpeg_with_quality(rgb, target_w, target_h, quality)?;
+    let (bytes, mime, img_w, img_h) =
+        encode_rgb_screenshot(rgb, target_w, target_h, quality)?;
     update_screenshot_geometry(img_w, img_h, region);
     Ok(AutoScreenshotResult::Changed {
-        jpeg,
+        bytes,
+        mime,
         img_w,
         img_h,
         region,
@@ -2039,13 +2063,14 @@ pub fn virtual_screen_rect() -> Result<ScreenRect> {
     bail!("desktop_control is only supported on Windows")
 }
 
-/// Capture the primary display as a JPEG image (quality 75) with optional Set-of-Mark
-/// interactive element overlays. Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend)`.
+/// Capture the primary display at 80% of host resolution with optional Set-of-Mark
+/// interactive element overlays, encoded with the smallest of WebP/JPEG.
+/// Returns `(bytes, mime, img_w, img_h, screen_w, screen_h, som_legend)`.
 #[cfg(target_os = "windows")]
-pub fn capture_screen_jpeg_annotated(
-    max_width: u32,
+pub fn capture_screen_image_annotated(
+    _max_width: u32,
     annotate: bool,
-) -> Result<(Vec<u8>, u32, u32, u32, u32, String)> {
+) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32, String)> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
     };
@@ -2062,7 +2087,7 @@ pub fn capture_screen_jpeg_annotated(
     }
     let screen_w = screen_w_i as u32;
     let screen_h = screen_h_i as u32;
-    let (target_w, target_h) = downscale_dimensions(screen_w, screen_h, max_width);
+    let (target_w, target_h) = screenshot_dimensions(screen_w, screen_h);
     let mut rgb = capture_rgb_rect_scaled(
         0,
         0,
@@ -2091,28 +2116,44 @@ pub fn capture_screen_jpeg_annotated(
         String::new()
     };
     draw_coordinate_ruler(&mut rgb, target_w, target_h, region);
-    let (jpeg_bytes, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
+    let (bytes, mime, img_w, img_h) =
+        encode_rgb_screenshot(rgb, target_w, target_h, EXPLICIT_SCREENSHOT_QUALITY)?;
     update_screenshot_geometry(img_w, img_h, region);
-    Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h, som_legend))
+    Ok((bytes, mime, img_w, img_h, screen_w, screen_h, som_legend))
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_screen_jpeg_annotated(
+pub fn capture_screen_image_annotated(
     _max_width: u32,
     _annotate: bool,
-) -> Result<(Vec<u8>, u32, u32, u32, u32, String)> {
+) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32, String)> {
     bail!("desktop_control is only supported on Windows")
 }
 
-/// Capture the primary display as a JPEG image (quality 75) for fast upload and encoding.
-/// Returns `(jpeg_bytes, img_w, img_h, screen_w, screen_h)`.
-/// If `max_width > 0` and the screen is wider than `max_width`, the JPEG is downscaled
-/// proportionally while preserving aspect ratio.
+/// Capture the primary display at 80% of host resolution for fast upload and encoding.
+/// Returns `(bytes, mime, img_w, img_h, screen_w, screen_h)`.
+#[cfg(target_os = "windows")]
+pub fn capture_screen_image(
+    max_width: u32,
+) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32)> {
+    let (bytes, mime, img_w, img_h, screen_w, screen_h, _) =
+        capture_screen_image_annotated(max_width, false)?;
+    Ok((bytes, mime, img_w, img_h, screen_w, screen_h))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_screen_image(
+    _max_width: u32,
+) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32)> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Backwards-compatible alias returning the same compressed screenshot bytes from
+/// [`capture_screen_image`] (kept as a 5-tuple for existing callers).
 #[cfg(target_os = "windows")]
 pub fn capture_screen_jpeg(max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32)> {
-    let (jpeg_bytes, img_w, img_h, screen_w, screen_h, _) =
-        capture_screen_jpeg_annotated(max_width, false)?;
-    Ok((jpeg_bytes, img_w, img_h, screen_w, screen_h))
+    let (bytes, _mime, img_w, img_h, screen_w, screen_h) = capture_screen_image(max_width)?;
+    Ok((bytes, img_w, img_h, screen_w, screen_h))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2120,13 +2161,14 @@ pub fn capture_screen_jpeg(_max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u
     bail!("desktop_control is only supported on Windows")
 }
 
-/// Capture a screen region as a JPEG image (quality 75), clamping the requested rectangle to the
-/// virtual screen bounds. Returns `(jpeg_bytes, img_w, img_h, clamped_rect)`.
+/// Capture a screen region at 80% of the region resolution, clamping the requested
+/// rectangle to the virtual screen bounds.
+/// Returns `(bytes, mime, img_w, img_h, clamped_rect)`.
 #[cfg(target_os = "windows")]
-pub fn capture_region_jpeg(
+pub fn capture_region_image(
     region: ScreenRect,
-    max_width: u32,
-) -> Result<(Vec<u8>, u32, u32, ScreenRect)> {
+    _max_width: u32,
+) -> Result<(Vec<u8>, &'static str, u32, u32, ScreenRect)> {
     if region.width <= 0 || region.height <= 0 {
         bail!(
             "screen region is empty: {}x{}",
@@ -2148,11 +2190,7 @@ pub fn capture_region_jpeg(
             bounds.y
         )
     })?;
-    let (target_w, target_h) = downscale_dimensions(
-        clamped.width as u32,
-        clamped.height as u32,
-        max_width,
-    );
+    let (target_w, target_h) = screenshot_dimensions(clamped.width as u32, clamped.height as u32);
     let mut rgb = capture_rgb_rect_scaled(
         clamped.x,
         clamped.y,
@@ -2168,14 +2206,33 @@ pub fn capture_region_jpeg(
         )
     })?;
     draw_coordinate_ruler(&mut rgb, target_w, target_h, clamped);
-    let (jpeg, img_w, img_h) = encode_rgb_to_jpeg(rgb, target_w, target_h)?;
+    let (bytes, mime, img_w, img_h) =
+        encode_rgb_screenshot(rgb, target_w, target_h, EXPLICIT_SCREENSHOT_QUALITY)?;
     update_screenshot_geometry(img_w, img_h, clamped);
     if let Some(som_cell) = LAST_SOM_MARKS.get()
         && let Ok(mut guard) = som_cell.lock()
     {
         guard.clear();
     }
-    Ok((jpeg, img_w, img_h, clamped))
+    Ok((bytes, mime, img_w, img_h, clamped))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_region_image(
+    _region: ScreenRect,
+    _max_width: u32,
+) -> Result<(Vec<u8>, &'static str, u32, u32, ScreenRect)> {
+    bail!("desktop_control is only supported on Windows")
+}
+
+/// Backwards-compatible alias returning the compressed region screenshot bytes.
+#[cfg(target_os = "windows")]
+pub fn capture_region_jpeg(
+    region: ScreenRect,
+    max_width: u32,
+) -> Result<(Vec<u8>, u32, u32, ScreenRect)> {
+    let (bytes, _mime, img_w, img_h, clamped) = capture_region_image(region, max_width)?;
+    Ok((bytes, img_w, img_h, clamped))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -4976,13 +5033,13 @@ fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "capture_screen",
-            description: "Capture a JPEG screenshot of the primary desktop monitor (or an optional x/y/width/height region) so you can see what is currently on screen. Pass image pixel coordinates (x: 0..img_w, y: 0..img_h) directly matching the top/left ruler to mouse tools — J.A.R.V.I.S. automatically scales them to your monitor.",
+            description: "Capture a compressed screenshot of the primary desktop monitor (or an optional x/y/width/height region) at 80% of the host display resolution so you can see what is currently on screen. Pass image pixel coordinates (x: 0..img_w, y: 0..img_h) directly matching the top/left ruler to mouse tools — J.A.R.V.I.S. automatically scales them to your monitor.",
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "max_width": {
                         "type": "integer",
-                        "description": "Optional maximum image width in pixels (default 1024). Mouse tools default to image pixels matching the ruler; pass coord_space='screen' for absolute screen pixels."
+                        "description": "Deprecated and ignored; screenshots are always sent at 80% of host resolution. Mouse tools default to image pixels matching the ruler; pass coord_space='screen' for absolute screen pixels."
                     },
                     "x": { "type": "integer", "description": "Optional left edge of a capture region in screen pixels." },
                     "y": { "type": "integer", "description": "Optional top edge of a capture region in screen pixels." },
@@ -5864,11 +5921,6 @@ fn execute_tool_with_config_inner(
         };
         std::thread::sleep(Duration::from_millis(settle_ms));
         if !emergency_stop_requested() && !action_call_cancelled() {
-            let auto_max_w = if cfg.screenshot_max_width > 0 {
-                cfg.screenshot_max_width.min(AUTO_SCREENSHOT_MAX_WIDTH)
-            } else {
-                AUTO_SCREENSHOT_MAX_WIDTH
-            };
             let crop_rect = if should_crop_auto_screenshot_to_window(name) {
                 foreground_window_rect()
             } else {
@@ -5904,15 +5956,16 @@ fn execute_tool_with_config_inner(
                 None
             };
             match capture_screen_if_changed(
-                auto_max_w,
-                AUTO_SCREENSHOT_JPEG_QUALITY,
+                0,
+                AUTO_SCREENSHOT_QUALITY,
                 crop_rect,
                 false,
                 click_marker,
             )
             {
                 Ok(AutoScreenshotResult::Changed {
-                    jpeg,
+                    bytes,
+                    mime,
                     img_w,
                     img_h,
                     region,
@@ -5920,9 +5973,9 @@ fn execute_tool_with_config_inner(
                     screen_h,
                     som_legend,
                 }) => {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     out.image_base64 = Some(b64);
-                    out.image_mime = Some("image/jpeg");
+                    out.image_mime = Some(mime);
                     if region.x == 0
                         && region.y == 0
                         && region.width as u32 == screen_w
@@ -5963,30 +6016,23 @@ fn execute_tool_inner(
 ) -> Result<ToolExecutionOutput> {
     match name {
         "capture_screen" => {
-            let cfg_max = cfg.screenshot_max_width;
-            let req = opt_i32(args, "max_width").map(|v| v.max(0) as u32);
-            let max_width = match (req, cfg_max) {
-                (Some(0), c) if c > 0 => c,
-                (Some(r), c) if c > 0 => r.min(c),
-                (Some(r), _) => r,
-                (None, c) if c > 0 => c,
-                (None, _) => 1024,
-            };
+            let _ = (cfg.screenshot_max_width, opt_i32(args, "max_width"));
             let rx = opt_i32(args, "x");
             let ry = opt_i32(args, "y");
             let rw = opt_i32(args, "width");
             let rh = opt_i32(args, "height");
             if let (Some(x), Some(y), Some(w), Some(h)) = (rx, ry, rw, rh) {
                 let region = ScreenRect { x, y, width: w, height: h };
-                let (jpeg, img_w, img_h, clamped) = capture_region_jpeg(region, max_width)?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                let (bytes, mime, img_w, img_h, clamped) =
+                    capture_region_image(region, 0)?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 return Ok(ToolExecutionOutput {
                     text: format!(
-                        "Captured region ({},{} {}x{}; image resized to {img_w}x{img_h}).",
+                        "Captured region ({},{} {}x{}; image at 80% resolution {img_w}x{img_h}).",
                         clamped.x, clamped.y, clamped.width, clamped.height
                     ),
                     image_base64: Some(b64),
-                    image_mime: Some("image/jpeg"),
+                    image_mime: Some(mime),
                 });
             }
             if rx.is_some() || ry.is_some() || rw.is_some() || rh.is_some() {
@@ -5996,11 +6042,11 @@ fn execute_tool_inner(
                 .get("annotate")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (jpeg, img_w, img_h, screen_w, screen_h, som_legend) =
-                capture_screen_jpeg_annotated(max_width, annotate)?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            let (bytes, mime, img_w, img_h, screen_w, screen_h, som_legend) =
+                capture_screen_image_annotated(0, annotate)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let mut text = format!(
-                "Captured primary screen ({img_w}x{img_h}; real screen {screen_w}x{screen_h}). Use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly matching the top/left ruler — J.A.R.V.I.S. automatically scales them to your screen."
+                "Captured primary screen ({img_w}x{img_h}; 80% of {screen_w}x{screen_h}). Use image pixel coordinates (x: 0..{img_w}, y: 0..{img_h}) directly matching the top/left ruler — J.A.R.V.I.S. automatically scales them to your screen."
             );
             if !som_legend.is_empty() {
                 text.push_str(&format!("\n[Marks] {som_legend}"));
@@ -6008,7 +6054,7 @@ fn execute_tool_inner(
             Ok(ToolExecutionOutput {
                 text,
                 image_base64: Some(b64),
-                image_mime: Some("image/jpeg"),
+                image_mime: Some(mime),
             })
         }
         "mouse_move" => {
