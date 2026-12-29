@@ -292,7 +292,6 @@ impl WakePromptController {
         };
     }
 
-    #[cfg(test)]
     pub(crate) fn arm_awaiting_transcript(&mut self) {
         self.state = WakePromptState::AwaitingTranscript;
     }
@@ -1204,29 +1203,59 @@ fn run_audio_loop(
                         if let Some(det) = wake_detector.as_mut() {
                             det.mark_triggered();
                         }
+                        let prior_audio = standby_recorder
+                            .is_recording()
+                            .then(|| standby_recorder.current_audio().to_vec());
                         standby_recorder.reset();
                         standby_peeks_done = 0;
                         standby_visual_wake_emitted = false;
-                        vad_buf.clear();
-                        // Start fresh right after the wake phrase so "Hey Jarvis" itself
-                        // is never copied into `recorder`, transcribed, or sent to the AI.
-                        wake_prompt.arm_grace(now, wake_prompt_grace);
-                        emit(&evt_tx, &wake, VoiceEvent::Wake { label, score_pct });
-                        set_listen_state(
-                            &mut state,
-                            &mut last_listening_emitted,
-                            &listening_flag,
-                            ListenState::Listening,
-                            &evt_tx,
-                            &wake,
-                        );
-                        recorder.reset();
-                        last_listen_peek_len = 0;
-                        recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
-                        vad.reset_state();
-                        follow_up_deadline =
-                            Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
                         arm_follow_up_after_speech = false;
+                        if let Some(prior) = prior_audio {
+                            // User is still talking after "Hey Jarvis"; carry the buffered
+                            // audio and warm Silero VAD state straight into Listening so no
+                            // opening syllables are clipped.
+                            wake_prompt.arm_awaiting_transcript();
+                            emit(&evt_tx, &wake, VoiceEvent::Wake { label, score_pct });
+                            set_listen_state(
+                                &mut state,
+                                &mut last_listening_emitted,
+                                &listening_flag,
+                                ListenState::Listening,
+                                &evt_tx,
+                                &wake,
+                            );
+                            recorder.reset();
+                            recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                            recorder.seed_from_ongoing(&prior);
+                            last_listen_peek_len = prior.len();
+                            follow_up_deadline =
+                                Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
+                        } else {
+                            vad_buf.clear();
+                            vad.reset_state();
+                            if let WakePhraseMatch::WakeWithCommand(cmd) = wake_match
+                                && !cmd.trim().is_empty()
+                            {
+                                emit(&evt_tx, &wake, VoiceEvent::Wake { label, score_pct });
+                                emit(&evt_tx, &wake, VoiceEvent::Utterance(cmd));
+                            } else {
+                                wake_prompt.arm_grace(now, wake_prompt_grace);
+                                emit(&evt_tx, &wake, VoiceEvent::Wake { label, score_pct });
+                                set_listen_state(
+                                    &mut state,
+                                    &mut last_listening_emitted,
+                                    &listening_flag,
+                                    ListenState::Listening,
+                                    &evt_tx,
+                                    &wake,
+                                );
+                                recorder.reset();
+                                last_listen_peek_len = 0;
+                                recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                                follow_up_deadline =
+                                    Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
+                            }
+                        }
                     }
                 }
                 SttResult::StandbyPeek { text, epoch } => {
@@ -1319,12 +1348,13 @@ fn run_audio_loop(
                         emit(&evt_tx, &wake, VoiceEvent::Sleep(text.to_owned()));
                         continue;
                     }
-                    if !text.is_empty() {
-                        emit(
-                            &evt_tx,
-                            &wake,
-                            VoiceEvent::PartialUtterance(text.to_owned()),
-                        );
+                    let partial_text = match match_wake_phrase(text) {
+                        Some(WakePhraseMatch::WakeOnly) => String::new(),
+                        Some(WakePhraseMatch::WakeWithCommand(cmd)) => cmd,
+                        None => text.to_owned(),
+                    };
+                    if !partial_text.trim().is_empty() {
+                        emit(&evt_tx, &wake, VoiceEvent::PartialUtterance(partial_text));
                     }
                 }
                 SttResult::StandbyFinal {
@@ -2198,12 +2228,14 @@ fn run_audio_loop(
                 let score_pct = (event.score.clamp(0.0, 1.0) * 100.0).round() as u8;
                 let now = Instant::now();
                 last_wake_at = Some(now);
+                let prior_audio = (!is_speaking && standby_recorder.is_recording())
+                    .then(|| standby_recorder.current_audio().to_vec());
                 standby_recorder.reset();
                 standby_peeks_done = 0;
                 standby_visual_wake_emitted = false;
-                vad_buf.clear();
-                wake_prompt.arm_grace(now, wake_prompt_grace);
                 if is_speaking {
+                    wake_prompt.arm_grace(now, wake_prompt_grace);
+                    vad_buf.clear();
                     tts_generation.fetch_add(1, Ordering::AcqRel);
                     player.stop();
                     last_speaking = false;
@@ -2218,6 +2250,19 @@ fn run_audio_loop(
                             label: event.label.clone(),
                         },
                     );
+                    set_listen_state(
+                        &mut state,
+                        &mut last_listening_emitted,
+                        &listening_flag,
+                        ListenState::Listening,
+                        &evt_tx,
+                        &wake,
+                    );
+                    recorder.reset();
+                    last_listen_peek_len = 0;
+                    recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                    vad.reset_state();
+                    skip_samples_for_listen = true;
                 } else {
                     // Visual-only wake: do not play a chime here so we never flip
                     // `player.is_speaking` or interrupt the user's speech mid-sentence.
@@ -2229,23 +2274,36 @@ fn run_audio_loop(
                             score_pct,
                         },
                     );
+                    set_listen_state(
+                        &mut state,
+                        &mut last_listening_emitted,
+                        &listening_flag,
+                        ListenState::Listening,
+                        &evt_tx,
+                        &wake,
+                    );
+                    recorder.reset();
+                    recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
+                    if let Some(prior) = prior_audio {
+                        // Carry ongoing standby speech and warm Silero VAD state straight
+                        // into Listening so immediate post-wake commands never clip.
+                        recorder.seed_from_ongoing(&prior);
+                        last_listen_peek_len = prior.len();
+                        wake_prompt.arm_awaiting_transcript();
+                    } else {
+                        let pre_len = recent_audio.len().saturating_sub(samples.len());
+                        let start = pre_len.saturating_sub(listen_pre_roll_samples);
+                        let tail: Vec<f32> = recent_audio
+                            .iter()
+                            .skip(start)
+                            .take(pre_len.saturating_sub(start))
+                            .copied()
+                            .collect();
+                        recorder.seed_pre_roll(&tail);
+                        last_listen_peek_len = 0;
+                        wake_prompt.arm_grace(now, wake_prompt_grace);
+                    }
                 }
-                set_listen_state(
-                    &mut state,
-                    &mut last_listening_emitted,
-                    &listening_flag,
-                    ListenState::Listening,
-                    &evt_tx,
-                    &wake,
-                );
-                // Always start `recorder` clean after the wake phrase so "Hey Jarvis"
-                // is never transcribed and sent to the AI as a user prompt.
-                recorder.reset();
-                last_listen_peek_len = 0;
-                vad_buf.clear();
-                recorder.set_initial_wait_ms(vad_cfg.initial_wait_ms);
-                vad.reset_state();
-                skip_samples_for_listen = true;
                 follow_up_deadline =
                     Some(now + Duration::from_millis(vad_cfg.initial_wait_ms));
                 arm_follow_up_after_speech = false;
