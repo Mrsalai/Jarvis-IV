@@ -1190,6 +1190,81 @@ fn fast_commands_parse_and_reject_compound_or_questions() {
     assert!(parse_fast_command("what song is playing?").is_none());
     assert!(parse_fast_command("open notepad then write hello").is_none());
     assert!(parse_fast_command("focus").is_none());
+    assert!(parse_fast_command("minimize and open chrome").is_none());
+    assert!(parse_fast_command("scroll down then click").is_none());
+
+    assert!(matches!(
+        parse_fast_command("minimize this window"),
+        Some(FastCommand::Tool {
+            tool: "minimize_window",
+            use_foreground_title: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("maximize window"),
+        Some(FastCommand::Tool {
+            tool: "maximize_window",
+            use_foreground_title: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("snap left"),
+        Some(FastCommand::Tool {
+            tool: "snap_window",
+            use_foreground_title: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("scroll down"),
+        Some(FastCommand::Tool {
+            tool: "mouse_scroll",
+            use_foreground_title: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("refresh page"),
+        Some(FastCommand::Tool {
+            tool: "keyboard_press",
+            use_foreground_title: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("new tab"),
+        Some(FastCommand::Tool {
+            tool: "keyboard_press",
+            use_foreground_title: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("undo"),
+        Some(FastCommand::Tool {
+            tool: "keyboard_press",
+            use_foreground_title: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("move to next monitor"),
+        Some(FastCommand::Tool {
+            tool: "move_window_to_monitor",
+            use_foreground_title: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_fast_command("focus mode"),
+        Some(FastCommand::Tool {
+            tool: "hide_other_windows",
+            use_foreground_title: false,
+            ..
+        })
+    ));
 }
 
 #[test]

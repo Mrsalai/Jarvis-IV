@@ -586,3 +586,61 @@ fn app_index_parses_deduplicates_and_matches_apps() {
         Some("Visual Studio Code".to_owned())
     );
 }
+
+#[test]
+fn dxgi_crop_and_scale_bgra_to_rgb_swaps_channels_and_validates_bounds() {
+    // 2x2 BGRA image:
+    // (0,0) = blue (B=255, G=0, R=0, A=255)
+    // (1,0) = green (B=0, G=255, R=0, A=255)
+    // (0,1) = red (B=0, G=0, R=255, A=255)
+    // (1,1) = white (B=255, G=255, R=255, A=255)
+    let bgra = vec![
+        255, 0, 0, 255, // (0,0) blue
+        0, 255, 0, 255, // (1,0) green
+        0, 0, 255, 255, // (0,1) red
+        255, 255, 255, 255, // (1,1) white
+    ];
+
+    // 1:1 full copy
+    let rgb = crate::dxgi_capture::crop_and_scale_bgra_to_rgb(&bgra, 2, 2, 0, 0, 2, 2, 2, 2)
+        .unwrap_or_default();
+    assert_eq!(
+        rgb,
+        vec![
+            0, 0, 255, // red/green/blue swapped -> blue
+            0, 255, 0, // green
+            255, 0, 0, // red
+            255, 255, 255, // white
+        ]
+    );
+
+    // 1:1 crop bottom-left pixel (red)
+    let cropped = crate::dxgi_capture::crop_and_scale_bgra_to_rgb(&bgra, 2, 2, 0, 1, 1, 1, 1, 1)
+        .unwrap_or_default();
+    assert_eq!(cropped, vec![255, 0, 0]);
+
+    // 2x downscale to 1x1
+    let scaled = crate::dxgi_capture::crop_and_scale_bgra_to_rgb(&bgra, 2, 2, 0, 0, 2, 2, 1, 1)
+        .unwrap_or_default();
+    assert_eq!(scaled.len(), 3);
+
+    // Out-of-bounds crop rejected
+    assert!(crate::dxgi_capture::crop_and_scale_bgra_to_rgb(&bgra, 2, 2, 1, 1, 2, 2, 2, 2).is_err());
+    // Buffer too small rejected
+    assert!(crate::dxgi_capture::crop_and_scale_bgra_to_rgb(&[0u8; 4], 2, 2, 0, 0, 2, 2, 2, 2).is_err());
+}
+
+#[test]
+fn warm_turn1_screenshot_cache_invalidates_cleanly() {
+    desktop_control::store_warm_screenshot_for_test(vec![1, 2, 3], "image/jpeg", 10, 10, 20, 20);
+    assert!(desktop_control::has_warm_screenshot_for_test());
+
+    desktop_control::invalidate_warm_screenshot();
+    assert!(!desktop_control::has_warm_screenshot_for_test());
+
+    desktop_control::store_warm_screenshot_for_test(vec![4, 5, 6], "image/webp", 10, 10, 20, 20);
+    assert!(desktop_control::has_warm_screenshot_for_test());
+
+    desktop_control::reset_screenshot_cache();
+    assert!(!desktop_control::has_warm_screenshot_for_test());
+}

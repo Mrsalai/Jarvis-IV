@@ -4486,6 +4486,7 @@ impl JarvisGuiApp {
                         self.reactor_phase = ReactorPhase::Listening;
                         self.hud_status_text = "Listening...".to_owned();
                         self.hud_last_activity = Instant::now();
+                        self.maybe_warm_turn1_screenshot();
                     }
                     self.push_log(format!("Wake: {label} ({score_pct}%)"));
                     tasks.push(self.show_hud_window());
@@ -4595,6 +4596,7 @@ impl JarvisGuiApp {
                         self.hud_user_text = text;
                         self.hud_caption_updated_at = Some(Instant::now());
                         self.hud_caption_alpha = 1.0;
+                        self.maybe_warm_turn1_screenshot();
                     }
                 }
                 VoiceEvent::Resume => {
@@ -4609,6 +4611,7 @@ impl JarvisGuiApp {
                         if listening {
                             self.reactor_phase = ReactorPhase::Listening;
                             self.hud_status_text = "Listening...".to_owned();
+                            self.maybe_warm_turn1_screenshot();
                             tasks.push(self.show_hud_window());
                         } else if self.reactor_phase == ReactorPhase::Listening {
                             self.reactor_phase = self.idle_phase();
@@ -4619,6 +4622,16 @@ impl JarvisGuiApp {
             }
         }
         Task::batch(tasks)
+    }
+
+    fn maybe_warm_turn1_screenshot(&self) {
+        if !self.emergency_stop
+            && !self.paused
+            && self.config.desktop.enabled
+            && self.config.desktop.auto_screenshot_after_action
+        {
+            desktop_control::warm_turn1_screenshot_async();
+        }
     }
 
     fn submit_user_message(&mut self, text: String, source: &str) -> Task<Message> {

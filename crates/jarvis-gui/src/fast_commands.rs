@@ -22,6 +22,14 @@ pub enum FastCommand {
     LaunchApp { target: String },
     /// Bring a visible window matching `query` to the foreground.
     FocusWindow { query: String },
+    /// Execute a deterministic tool call directly. When `use_foreground_title`
+    /// is true, `title_query` is populated from the current foreground window.
+    Tool {
+        tool: &'static str,
+        args: serde_json::Value,
+        use_foreground_title: bool,
+        reply: &'static str,
+    },
 }
 
 fn normalize_command(raw: &str) -> String {
@@ -107,6 +115,158 @@ pub fn parse_fast_command(raw: &str) -> Option<FastCommand> {
                 reply: "Turned the volume down.",
             });
         }
+        "minimize" | "minimize window" | "minimize this window" => {
+            return Some(FastCommand::Tool {
+                tool: "minimize_window",
+                args: json!({ "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Window minimized, sir.",
+            });
+        }
+        "maximize" | "maximize window" | "maximize this window" => {
+            return Some(FastCommand::Tool {
+                tool: "maximize_window",
+                args: json!({ "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Window maximized, sir.",
+            });
+        }
+        "snap left" | "snap window left" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "left", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped left, sir.",
+            });
+        }
+        "snap right" | "snap window right" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "right", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped right, sir.",
+            });
+        }
+        "snap top left" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "top_left", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped to the top left.",
+            });
+        }
+        "snap top right" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "top_right", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped to the top right.",
+            });
+        }
+        "snap bottom left" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "bottom_left", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped to the bottom left.",
+            });
+        }
+        "snap bottom right" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "bottom_right", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Snapped to the bottom right.",
+            });
+        }
+        "center window" | "center this window" => {
+            return Some(FastCommand::Tool {
+                tool: "snap_window",
+                args: json!({ "edge": "center", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Window centered, sir.",
+            });
+        }
+        "move window to next monitor" | "move to next monitor" | "move to other monitor" => {
+            return Some(FastCommand::Tool {
+                tool: "move_window_to_monitor",
+                args: json!({ "direction": "next", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Moved to the next monitor.",
+            });
+        }
+        "move window to previous monitor" | "move to previous monitor" => {
+            return Some(FastCommand::Tool {
+                tool: "move_window_to_monitor",
+                args: json!({ "direction": "previous", "include_screenshot": false }),
+                use_foreground_title: true,
+                reply: "Moved to the previous monitor.",
+            });
+        }
+        "hide other windows" | "focus mode" => {
+            return Some(FastCommand::Tool {
+                tool: "hide_other_windows",
+                args: json!({ "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Other windows minimized, sir.",
+            });
+        }
+        "scroll down" => {
+            return Some(FastCommand::Tool {
+                tool: "mouse_scroll",
+                args: json!({ "delta": -5, "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Scrolled down.",
+            });
+        }
+        "scroll up" => {
+            return Some(FastCommand::Tool {
+                tool: "mouse_scroll",
+                args: json!({ "delta": 5, "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Scrolled up.",
+            });
+        }
+        "go back" | "navigate back" => {
+            return Some(FastCommand::Tool {
+                tool: "keyboard_press",
+                args: json!({ "combo": "Alt+Left", "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Going back.",
+            });
+        }
+        "go forward" | "navigate forward" => {
+            return Some(FastCommand::Tool {
+                tool: "keyboard_press",
+                args: json!({ "combo": "Alt+Right", "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Going forward.",
+            });
+        }
+        "refresh" | "reload" | "refresh page" | "reload page" => {
+            return Some(FastCommand::Tool {
+                tool: "keyboard_press",
+                args: json!({ "combo": "Ctrl+R", "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Refreshed, sir.",
+            });
+        }
+        "new tab" | "open new tab" => {
+            return Some(FastCommand::Tool {
+                tool: "keyboard_press",
+                args: json!({ "combo": "Ctrl+T", "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Opened a new tab.",
+            });
+        }
+        "undo" => {
+            return Some(FastCommand::Tool {
+                tool: "keyboard_press",
+                args: json!({ "combo": "Ctrl+Z", "include_screenshot": false }),
+                use_foreground_title: false,
+                reply: "Undone, sir.",
+            });
+        }
         _ => {}
     }
 
@@ -181,6 +341,23 @@ pub fn try_execute_fast_command(
             }),
             format!("Switched to {query}, sir."),
         ),
+        FastCommand::Tool {
+            tool,
+            mut args,
+            use_foreground_title,
+            reply,
+        } => {
+            if use_foreground_title {
+                let title = desktop_control::foreground_window_title()?;
+                if title.trim().is_empty() {
+                    return None;
+                }
+                if let Some(obj) = args.as_object_mut() {
+                    obj.insert("title_query".to_owned(), json!(title));
+                }
+            }
+            (tool, args, reply.to_owned())
+        }
     };
 
     let args_map = args.as_object().cloned().unwrap_or_default();

@@ -5,6 +5,7 @@ pub mod app_index;
 pub mod config;
 pub mod creative;
 pub mod desktop_control;
+pub(crate) mod dxgi_capture;
 pub mod song_recognition;
 pub mod system_tools;
 pub mod tools;

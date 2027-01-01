@@ -1110,7 +1110,7 @@ fn handle_command(
                     if attach_screen
                         && desktop_cfg.is_some()
                         && let Ok((bytes, mime, img_w, img_h, screen_w, screen_h)) =
-                            desktop_control::capture_screen_image(0)
+                            desktop_control::take_warm_or_capture_screen_image(0)
                     {
                         use base64::Engine as _;
                         use rig_core::message::{ImageMediaType, UserContent};

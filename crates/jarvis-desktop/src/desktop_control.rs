@@ -263,7 +263,7 @@ fn current_foreground_window() -> isize {
 }
 
 #[cfg(target_os = "windows")]
-fn foreground_window_title() -> Option<String> {
+pub fn foreground_window_title() -> Option<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
     let hwnd = current_foreground_window();
     if hwnd == 0 {
@@ -290,7 +290,7 @@ fn foreground_window_title() -> Option<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn foreground_window_title() -> Option<String> {
+pub fn foreground_window_title() -> Option<String> {
     None
 }
 
@@ -1214,10 +1214,25 @@ fn screenshot_dimensions(width: u32, height: u32) -> (u32, u32) {
 const AUTO_SCREENSHOT_QUALITY: u8 = 60;
 const EXPLICIT_SCREENSHOT_QUALITY: u8 = 65;
 const SCREENSHOT_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const WARM_SCREENSHOT_TTL: Duration = Duration::from_millis(2500);
+const WARM_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(1200);
+
+struct WarmScreenshot {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    img_w: u32,
+    img_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+    captured_at: Instant,
+}
 
 static LAST_SCREENSHOT_FINGERPRINT: OnceLock<Mutex<Option<(ScreenRect, Vec<u8>, Instant)>>> =
     OnceLock::new();
 static LAST_SCREENSHOT_GEOMETRY: OnceLock<Mutex<Option<ScreenshotGeometry>>> = OnceLock::new();
+static WARM_TURN1_SCREENSHOT: OnceLock<Mutex<Option<WarmScreenshot>>> = OnceLock::new();
+static WARM_CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WARM_LAST_STARTED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
 /// Dimensions and screen region of the most recent screenshot sent to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1336,6 +1351,127 @@ pub fn reset_screenshot_cache() {
     {
         guard.clear();
     }
+    invalidate_warm_screenshot();
+}
+
+/// Clears any pre-captured Turn-1 screenshot so stale frames are never attached.
+pub fn invalidate_warm_screenshot() {
+    if let Some(cell) = WARM_TURN1_SCREENSHOT.get()
+        && let Ok(mut guard) = cell.lock()
+    {
+        *guard = None;
+    }
+}
+
+/// Pre-captures the primary screen on a background thread while the user is
+/// speaking so Turn-1 vision attachment skips capture latency.
+#[cfg(target_os = "windows")]
+pub fn warm_turn1_screenshot_async() {
+    if emergency_stop_requested() || cloud_screenshot_guard_enabled() {
+        return;
+    }
+    let last_cell = WARM_LAST_STARTED.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = last_cell.lock()
+        && let Some(prev) = *guard
+        && prev.elapsed() < WARM_CAPTURE_MIN_INTERVAL
+    {
+        return;
+    }
+    if WARM_CAPTURE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(mut guard) = last_cell.lock() {
+        *guard = Some(Instant::now());
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("jarvis-warm-capture".to_owned())
+        .spawn(|| {
+            struct InFlightGuard;
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    WARM_CAPTURE_IN_FLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _guard = InFlightGuard;
+            if emergency_stop_requested() || cloud_screenshot_guard_enabled() {
+                return;
+            }
+            if let Ok((bytes, mime, img_w, img_h, screen_w, screen_h)) = capture_screen_image(0) {
+                let cell = WARM_TURN1_SCREENSHOT.get_or_init(|| Mutex::new(None));
+                if let Ok(mut guard) = cell.lock() {
+                    *guard = Some(WarmScreenshot {
+                        bytes,
+                        mime,
+                        img_w,
+                        img_h,
+                        screen_w,
+                        screen_h,
+                        captured_at: Instant::now(),
+                    });
+                }
+            }
+        });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn warm_turn1_screenshot_async() {}
+
+/// Returns a fresh pre-captured Turn-1 screenshot if available within
+/// [`WARM_SCREENSHOT_TTL`], otherwise captures synchronously.
+pub fn take_warm_or_capture_screen_image(
+    max_width: u32,
+) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32)> {
+    if max_width == 0
+        && let Some(cell) = WARM_TURN1_SCREENSHOT.get()
+        && let Ok(mut guard) = cell.lock()
+        && let Some(warm) = guard.take()
+        && warm.captured_at.elapsed() < WARM_SCREENSHOT_TTL
+    {
+        return Ok((
+            warm.bytes,
+            warm.mime,
+            warm.img_w,
+            warm.img_h,
+            warm.screen_w,
+            warm.screen_h,
+        ));
+    }
+    capture_screen_image(max_width)
+}
+
+#[cfg(test)]
+pub(crate) fn store_warm_screenshot_for_test(
+    bytes: Vec<u8>,
+    mime: &'static str,
+    img_w: u32,
+    img_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+) {
+    let cell = WARM_TURN1_SCREENSHOT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(WarmScreenshot {
+            bytes,
+            mime,
+            img_w,
+            img_h,
+            screen_w,
+            screen_h,
+            captured_at: Instant::now(),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn has_warm_screenshot_for_test() -> bool {
+    WARM_TURN1_SCREENSHOT
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .is_some_and(|guard| guard.is_some())
 }
 
 fn update_screenshot_cache(region: ScreenRect, fp: Vec<u8>) {
@@ -1372,6 +1508,29 @@ pub(crate) fn check_point_policy(
     #[cfg(not(target_os = "windows"))]
     let _ = (x, y, cfg);
     Ok(())
+}
+
+fn wait_for_post_action_settle(max_wait_ms: u64) {
+    let max_wait = Duration::from_millis(max_wait_ms);
+    #[cfg(target_os = "windows")]
+    if crate::dxgi_capture::wait_for_frame_change(max_wait, Duration::from_millis(25), || {
+        emergency_stop_requested() || action_call_cancelled()
+    })
+    .is_some()
+    {
+        return;
+    }
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if emergency_stop_requested() || action_call_cancelled() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(40)));
+    }
 }
 
 /// Returns true for UI-changing desktop tools that benefit from an automatic post-action screenshot.
@@ -1955,6 +2114,12 @@ fn capture_rgb_rect_scaled(
         .ok_or_else(|| anyhow!("screen capture RGB length overflow: {target_w}x{target_h}"))?;
 
     ensure_dpi_aware();
+
+    if let Ok(rgb) =
+        crate::dxgi_capture::capture_rgb_rect_scaled(x, y, width, height, target_w, target_h)
+    {
+        return Ok(rgb);
+    }
 
     unsafe {
         let screen_dc = GetDC(0);
@@ -5896,9 +6061,14 @@ fn execute_tool_with_config_inner(
         }
         _ => {}
     }
+    #[cfg(target_os = "windows")]
+    if should_auto_screenshot_tool(name) {
+        crate::dxgi_capture::drain_pending_frame();
+    }
     let mut res = execute_tool_inner(name, args, cfg);
     if res.is_ok() && should_auto_screenshot_tool(name) {
         crate::ui_automation::invalidate_uia_cache();
+        invalidate_warm_screenshot();
     }
     if let Ok(out) = res.as_mut()
         && allow_auto_screenshot
@@ -5919,7 +6089,7 @@ fn execute_tool_with_config_inner(
         } else {
             120
         };
-        std::thread::sleep(Duration::from_millis(settle_ms));
+        wait_for_post_action_settle(settle_ms);
         if !emergency_stop_requested() && !action_call_cancelled() {
             let crop_rect = if should_crop_auto_screenshot_to_window(name) {
                 foreground_window_rect()
